@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::connections::LimitedListener;
 use super::{Application, LoggingError, shutdown_signal};
 use crate::config::dotenv;
@@ -12,6 +13,7 @@ use crate::console::{CommandsInternals as _, Console};
 use crate::context::{App, Context, Internals};
 use crate::error::ErrorInternals as _;
 use crate::errors::panic;
+#[cfg(not(target_arch = "wasm32"))]
 use axum::serve::ListenerExt as _;
 use futures_util::{FutureExt, future::FusedFuture};
 
@@ -73,7 +75,12 @@ impl Application {
             }
         };
 
-        let runtime = match tokio::runtime::Runtime::new() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let runtime = tokio::runtime::Runtime::new();
+        // wasm32 has one thread.
+        #[cfg(target_arch = "wasm32")]
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        let runtime = match runtime {
             Ok(runtime) => runtime,
             Err(error) => {
                 Console::terminal().error(format!("failed to start the async runtime: {error}"));
@@ -189,10 +196,12 @@ impl Application {
     /// # Errors
     ///
     /// Returns an error when the application fails to boot, or when the server can't bind its address.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn serve(self, address: impl tokio::net::ToSocketAddrs) -> std::io::Result<()> {
         self.serve_with_output(address, &mut Console::terminal()).await
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) async fn serve_with_output(
         self,
         address: impl tokio::net::ToSocketAddrs,
@@ -213,6 +222,7 @@ impl Application {
         result
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     async fn serve_on(
         self,
         listener: tokio::net::TcpListener,

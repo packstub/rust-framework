@@ -1,9 +1,9 @@
+use crate::wasm::Instant;
 use std::fmt;
 use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use futures_util::TryStreamExt;
 use futures_util::future::BoxFuture;

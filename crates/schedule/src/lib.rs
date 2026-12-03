@@ -7,7 +7,13 @@
 extern crate self as laravel;
 
 pub mod process;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use tokio::process as tokio_process;
 pub mod schedule;
+#[cfg(target_arch = "wasm32")]
+#[path = "tokio_process_wasm.rs"]
+pub(crate) mod tokio_process;
 
 #[doc(hidden)]
 pub use laravel_cache::cache;

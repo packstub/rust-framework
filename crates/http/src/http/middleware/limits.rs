@@ -367,6 +367,11 @@ where
         match unsafe { std::pin::Pin::new_unchecked(&mut this.fut) }.poll(cx) {
             std::task::Poll::Ready(response) => std::task::Poll::Ready(response),
             std::task::Poll::Pending => {
+                // A Worker has no Tokio timer (its clock panics) and the platform limits each
+                // request's time itself, so wasm32 builds skip the request timeout.
+                #[cfg(target_arch = "wasm32")]
+                let _ = (&this.after, &this.sleep);
+                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(after) = this.after {
                     let sleep = this.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(after)));
                     if sleep.as_mut().poll(cx).is_ready() {

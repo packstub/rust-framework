@@ -29,15 +29,21 @@ getrandom.workspace = true
 hex.workspace = true
 indexmap.workspace = true
 md-5.workspace = true
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
 tokio-rustls.workspace = true
 url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+# Native only, or with fewer features on wasm32 (Cloudflare Workers).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
+rustls.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 # The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them

@@ -6,11 +6,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::tokio_process::Command;
 use jiff::civil::{self, Time};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime, ZonedDateTimeArithmetic};
 use sha2::{Digest, Sha256};
-use tokio::process::Command;
 use tokio::time::Instant;
 
 use super::expression::Expression;

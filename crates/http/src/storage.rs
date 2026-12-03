@@ -4,6 +4,8 @@ mod bucket;
 mod disk;
 mod error;
 mod laravel_cloud;
+// A Worker has no filesystem: on wasm32 the local driver keeps its API and refuses every operation.
+#[cfg_attr(target_arch = "wasm32", path = "storage/local_wasm.rs")]
 mod local;
 #[cfg(feature = "s3")]
 mod s3;

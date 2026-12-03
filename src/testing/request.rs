@@ -614,9 +614,13 @@ impl TestRequest {
             .map_or("/", http::uri::PathAndQuery::as_str)
             .to_owned();
 
-        request
-            .extensions_mut()
-            .insert(axum::extract::ConnectInfo(SocketAddr::new(self.ip, 0)));
+        request.extensions_mut().insert({
+            #[cfg(target_arch = "wasm32")]
+            use crate::wasm::ConnectInfo;
+            #[cfg(not(target_arch = "wasm32"))]
+            use axum::extract::ConnectInfo;
+            ConnectInfo(SocketAddr::new(self.ip, 0))
+        });
         let reports = RecordReports::default();
         request.extensions_mut().insert(reports.clone());
         let root = RecordRoot::default();

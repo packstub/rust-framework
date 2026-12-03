@@ -37,7 +37,7 @@ pub fn now() -> ZonedDateTime {
 }
 
 pub fn system_now() -> SystemTime {
-    Context::current().map_or_else(SystemTime::now, |context| context.clock().now())
+    Context::current().map_or_else(crate::wasm::system_time, |context| context.clock().now())
 }
 
 /// [`system_now`] as a [`Timestamp`].
@@ -69,7 +69,7 @@ pub struct Clock {
 impl Clock {
     pub fn now(&self) -> SystemTime {
         match self.stopped_at.load(Ordering::Relaxed) {
-            0 => SystemTime::now(),
+            0 => crate::wasm::system_time(),
             stored => UNIX_EPOCH + Duration::from_nanos(stored - 1),
         }
     }

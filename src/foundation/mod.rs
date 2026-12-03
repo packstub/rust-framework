@@ -12,6 +12,7 @@
 
 mod boot;
 mod commands;
+#[cfg(not(target_arch = "wasm32"))]
 mod connections;
 mod console;
 mod inspiring;

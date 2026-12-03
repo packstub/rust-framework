@@ -1,3 +1,5 @@
+> **This is the `wasm32` branch of a fork.** It is Laravel for Rust 0.1.5, patched to build for `wasm32-unknown-unknown` so an application runs on Cloudflare Workers through workers-rs. Native builds are unchanged. See [`wasm/README.md`](wasm/README.md) for the patched third-party crates and [packstub/laravel-rust-workers-demo](https://github.com/packstub/laravel-rust-workers-demo) for an application using it.
+
 <p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
 
 ## About Laravel

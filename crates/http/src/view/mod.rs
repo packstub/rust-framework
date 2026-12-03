@@ -212,7 +212,7 @@ impl View {
         let data = self.data.values()?;
         let (file, engine) = views.find(&self.name)?;
 
-        let started = std::time::Instant::now();
+        let started = crate::wasm::Instant::now();
         let html = engine.render(&Template {
             name: &self.name,
             file: &file,

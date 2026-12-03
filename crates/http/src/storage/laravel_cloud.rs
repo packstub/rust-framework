@@ -2,6 +2,8 @@
 //! S3-compatible API. Requests are signed with AWS Signature Version 4 and sent with `reqwest`,
 //! so the driver needs neither the AWS SDK nor a Cargo feature.
 
+use std::future::Future;
+
 use super::bucket::{Bucket, Head, ListPage, Object, Range, backend, invalid_response};
 use super::{Metadata, error};
 use crate::Result;
@@ -176,28 +178,31 @@ impl LaravelCloud {
         self.config.public_url.clone()
     }
 
-    pub async fn copy_from(&self, source: &Self, path: &str, destination: &str) -> Result<bool> {
-        if self.config.endpoint != source.config.endpoint {
-            return Ok(false);
-        }
-        if source.metadata(path).await?.size > 5 * 1024 * 1024 * 1024 {
-            return Ok(false);
-        }
-        let mut headers = HeaderMap::new();
-        let copy_source = format!("/{}/{}", encode(&source.config.bucket), encode_path(path));
-        headers.insert(
-            "x-amz-copy-source",
-            HeaderValue::from_str(&copy_source).map_err(backend)?,
-        );
-        let result = match self.send(Method::PUT, destination, &[], headers, Bytes::new()).await {
-            Ok(response) => succeeded(response).await,
-            Err(error) => Err(error),
-        };
-        match result {
-            Ok(()) => Ok(true),
-            Err(error) if matches!(service_code(&error), Some("AccessDenied" | "NotImplemented")) => Ok(false),
-            Err(error) => Err(error),
-        }
+    pub fn copy_from(&self, source: &Self, path: &str, destination: &str) -> impl Future<Output = Result<bool>> + Send {
+        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
+        crate::wasm::assert_send(async move {
+            if self.config.endpoint != source.config.endpoint {
+                return Ok(false);
+            }
+            if source.metadata(path).await?.size > 5 * 1024 * 1024 * 1024 {
+                return Ok(false);
+            }
+            let mut headers = HeaderMap::new();
+            let copy_source = format!("/{}/{}", encode(&source.config.bucket), encode_path(path));
+            headers.insert(
+                "x-amz-copy-source",
+                HeaderValue::from_str(&copy_source).map_err(backend)?,
+            );
+            let result = match self.send(Method::PUT, destination, &[], headers, Bytes::new()).await {
+                Ok(response) => succeeded(response).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => Ok(true),
+                Err(error) if matches!(service_code(&error), Some("AccessDenied" | "NotImplemented")) => Ok(false),
+                Err(error) => Err(error),
+            }
+        })
     }
 
     pub fn presign(&self, path: &str, expires: SystemTime, upload: bool) -> Result<super::web::SignedRequest> {
@@ -253,113 +258,154 @@ impl LaravelCloud {
 }
 
 impl Bucket for LaravelCloud {
-    async fn head(&self, key: &str) -> Result<Head> {
-        let response = self
-            .send(Method::HEAD, key, &[], HeaderMap::new(), Bytes::new())
-            .await?;
-        Ok(Head {
-            metadata: response_metadata(response.headers()),
-            etag: text(response.headers(), header::ETAG).map(str::to_owned),
+    fn head(&self, key: &str) -> impl Future<Output = Result<Head>> + Send {
+        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
+        crate::wasm::assert_send(async move {
+            let response = self
+                .send(Method::HEAD, key, &[], HeaderMap::new(), Bytes::new())
+                .await?;
+            Ok(Head {
+                metadata: response_metadata(response.headers()),
+                etag: text(response.headers(), header::ETAG).map(str::to_owned),
+            })
         })
     }
 
-    async fn get(&self, key: &str, range: Option<&Range>) -> Result<Object> {
-        let mut headers = HeaderMap::new();
-        if let Some(range) = range {
-            headers.insert(header::RANGE, HeaderValue::from_str(&range.header()).map_err(backend)?);
-            headers.insert(header::IF_MATCH, HeaderValue::from_str(&range.etag).map_err(backend)?);
-        }
-        let response = self.send(Method::GET, key, &[], headers, Bytes::new()).await?;
-        let content_range = (response.status() == StatusCode::PARTIAL_CONTENT)
-            .then(|| text(response.headers(), header::CONTENT_RANGE).map(str::to_owned))
-            .flatten();
-        Ok(Object {
-            metadata: response_metadata(response.headers()),
-            content_range,
-            stream: Box::pin(response.bytes_stream().map(|chunk| chunk.map_err(backend))),
+    fn get(&self, key: &str, range: Option<&Range>) -> impl Future<Output = Result<Object>> + Send {
+        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
+        crate::wasm::assert_send(async move {
+            let mut headers = HeaderMap::new();
+            if let Some(range) = range {
+                headers.insert(header::RANGE, HeaderValue::from_str(&range.header()).map_err(backend)?);
+                headers.insert(header::IF_MATCH, HeaderValue::from_str(&range.etag).map_err(backend)?);
+            }
+            let response = self.send(Method::GET, key, &[], headers, Bytes::new()).await?;
+            let content_range = (response.status() == StatusCode::PARTIAL_CONTENT)
+                .then(|| text(response.headers(), header::CONTENT_RANGE).map(str::to_owned))
+                .flatten();
+            Ok(Object {
+                metadata: response_metadata(response.headers()),
+                content_range,
+                stream: Box::pin(crate::wasm::assert_send_stream(
+                    response.bytes_stream().map(|chunk| chunk.map_err(backend)),
+                )),
+            })
         })
     }
 
-    async fn put(&self, key: &str, body: Bytes) -> Result<()> {
-        self.send(Method::PUT, key, &[], content_type(key), body).await?;
-        Ok(())
-    }
-
-    async fn delete(&self, key: &str) -> Result<()> {
-        self.send(Method::DELETE, key, &[], HeaderMap::new(), Bytes::new())
-            .await?;
-        Ok(())
-    }
-
-    async fn list_page(&self, prefix: &str, delimiter: bool, max_keys: u16, token: Option<&str>) -> Result<ListPage> {
-        let max_keys = max_keys.to_string();
-        let mut query = vec![("list-type", "2"), ("prefix", prefix), ("max-keys", max_keys.as_str())];
-        if delimiter {
-            query.push(("delimiter", "/"));
-        }
-        if let Some(token) = token {
-            query.push(("continuation-token", token));
-        }
-        let response = self
-            .send(Method::GET, "", &query, HeaderMap::new(), Bytes::new())
-            .await?;
-        let xml = response.text().await.map_err(backend)?;
-        Ok(ListPage {
-            keys: elements(&xml, "Contents")
-                .filter_map(|contents| element(contents, "Key"))
-                .collect(),
-            prefixes: elements(&xml, "CommonPrefixes")
-                .filter_map(|prefixes| element(prefixes, "Prefix"))
-                .collect(),
-            token: element(&xml, "NextContinuationToken").filter(|token| !token.is_empty()),
+    fn put(&self, key: &str, body: Bytes) -> impl Future<Output = Result<()>> + Send {
+        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
+        crate::wasm::assert_send(async move {
+            self.send(Method::PUT, key, &[], content_type(key), body).await?;
+            Ok(())
         })
     }
 
-    async fn start_upload(&self, key: &str) -> Result<String> {
-        let response = self
-            .send(Method::POST, key, &[("uploads", "")], content_type(key), Bytes::new())
-            .await?;
-        let xml = response.text().await.map_err(backend)?;
-        element(&xml, "UploadId").ok_or_else(|| invalid_response("didn't return a multipart upload ID"))
+    fn delete(&self, key: &str) -> impl Future<Output = Result<()>> + Send {
+        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
+        crate::wasm::assert_send(async move {
+            self.send(Method::DELETE, key, &[], HeaderMap::new(), Bytes::new())
+                .await?;
+            Ok(())
+        })
     }
 
-    async fn upload_part(&self, key: &str, id: &str, number: usize, body: Bytes) -> Result<String> {
-        let number = number.to_string();
-        let response = self
-            .send(
-                Method::PUT,
-                key,
-                &[("partNumber", &number), ("uploadId", id)],
-                HeaderMap::new(),
-                body,
-            )
-            .await?;
-        text(response.headers(), header::ETAG)
-            .map(str::to_owned)
-            .ok_or_else(|| invalid_response("didn't return a part ETag"))
+    fn list_page(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        max_keys: u16,
+        token: Option<&str>,
+    ) -> impl Future<Output = Result<ListPage>> + Send {
+        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
+        crate::wasm::assert_send(async move {
+            let max_keys = max_keys.to_string();
+            let mut query = vec![("list-type", "2"), ("prefix", prefix), ("max-keys", max_keys.as_str())];
+            if delimiter {
+                query.push(("delimiter", "/"));
+            }
+            if let Some(token) = token {
+                query.push(("continuation-token", token));
+            }
+            let response = self
+                .send(Method::GET, "", &query, HeaderMap::new(), Bytes::new())
+                .await?;
+            let xml = response.text().await.map_err(backend)?;
+            Ok(ListPage {
+                keys: elements(&xml, "Contents")
+                    .filter_map(|contents| element(contents, "Key"))
+                    .collect(),
+                prefixes: elements(&xml, "CommonPrefixes")
+                    .filter_map(|prefixes| element(prefixes, "Prefix"))
+                    .collect(),
+                token: element(&xml, "NextContinuationToken").filter(|token| !token.is_empty()),
+            })
+        })
     }
 
-    async fn complete_upload(&self, key: &str, id: &str, etags: &[String]) -> Result<()> {
-        let mut xml = String::from("<CompleteMultipartUpload>");
-        for (number, etag) in etags.iter().enumerate() {
-            let _ = write!(
-                xml,
-                "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
-                number + 1,
-                escape(etag)
-            );
-        }
-        xml.push_str("</CompleteMultipartUpload>");
-        let response = self
-            .send(Method::POST, key, &[("uploadId", id)], HeaderMap::new(), xml.into())
-            .await?;
-        succeeded(response).await
+    fn start_upload(&self, key: &str) -> impl Future<Output = Result<String>> + Send {
+        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
+        crate::wasm::assert_send(async move {
+            let response = self
+                .send(Method::POST, key, &[("uploads", "")], content_type(key), Bytes::new())
+                .await?;
+            let xml = response.text().await.map_err(backend)?;
+            element(&xml, "UploadId").ok_or_else(|| invalid_response("didn't return a multipart upload ID"))
+        })
     }
 
-    async fn abort_upload(&self, key: &str, id: &str) -> Result<()> {
-        self.send(Method::DELETE, key, &[("uploadId", id)], HeaderMap::new(), Bytes::new())
-            .await?;
-        Ok(())
+    fn upload_part(
+        &self,
+        key: &str,
+        id: &str,
+        number: usize,
+        body: Bytes,
+    ) -> impl Future<Output = Result<String>> + Send {
+        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
+        crate::wasm::assert_send(async move {
+            let number = number.to_string();
+            let response = self
+                .send(
+                    Method::PUT,
+                    key,
+                    &[("partNumber", &number), ("uploadId", id)],
+                    HeaderMap::new(),
+                    body,
+                )
+                .await?;
+            text(response.headers(), header::ETAG)
+                .map(str::to_owned)
+                .ok_or_else(|| invalid_response("didn't return a part ETag"))
+        })
+    }
+
+    fn complete_upload(&self, key: &str, id: &str, etags: &[String]) -> impl Future<Output = Result<()>> + Send {
+        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
+        crate::wasm::assert_send(async move {
+            let mut xml = String::from("<CompleteMultipartUpload>");
+            for (number, etag) in etags.iter().enumerate() {
+                let _ = write!(
+                    xml,
+                    "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
+                    number + 1,
+                    escape(etag)
+                );
+            }
+            xml.push_str("</CompleteMultipartUpload>");
+            let response = self
+                .send(Method::POST, key, &[("uploadId", id)], HeaderMap::new(), xml.into())
+                .await?;
+            succeeded(response).await
+        })
+    }
+
+    fn abort_upload(&self, key: &str, id: &str) -> impl Future<Output = Result<()>> + Send {
+        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
+        crate::wasm::assert_send(async move {
+            self.send(Method::DELETE, key, &[("uploadId", id)], HeaderMap::new(), Bytes::new())
+                .await?;
+            Ok(())
+        })
     }
 }
 

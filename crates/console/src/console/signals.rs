@@ -591,10 +591,14 @@ pub async fn shutdown_signal() {
         }
     };
 
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), not(target_arch = "wasm32")))]
     let interrupt = async {
         let _ = tokio::signal::ctrl_c().await;
     };
+
+    // A Worker gets no signals; the runtime ends it.
+    #[cfg(target_arch = "wasm32")]
+    let interrupt = std::future::pending::<()>();
 
     #[cfg(unix)]
     let terminate = async {

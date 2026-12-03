@@ -2629,6 +2629,7 @@ dependencies = [
  "indexmap",
  "inventory",
  "jiff 1.0.0",
+ "js-sys",
  "laravel-rust",
  "laravel-rust-macros",
  "log",
@@ -2651,6 +2652,7 @@ dependencies = [
  "ulid",
  "url",
  "uuid",
+ "web-time",
  "zeroize",
 ]
 

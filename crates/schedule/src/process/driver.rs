@@ -1,8 +1,8 @@
 use std::future::pending;
 use std::time::Duration;
 
+use crate::tokio_process::Child;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 

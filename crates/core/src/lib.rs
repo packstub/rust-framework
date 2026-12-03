@@ -50,6 +50,8 @@ pub mod tls;
 pub mod type_map;
 #[doc(hidden)]
 pub mod validation;
+#[doc(hidden)]
+pub mod wasm;
 
 #[doc(hidden)]
 pub use inventory as __inventory;

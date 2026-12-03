@@ -230,7 +230,7 @@ fn validate(settings: &Reverb) -> Result<(), String> {
         );
     }
 
-    if settings.timeout.is_zero() || std::time::Instant::now().checked_add(*settings.timeout).is_none() {
+    if settings.timeout.is_zero() || crate::wasm::Instant::now().checked_add(*settings.timeout).is_none() {
         return Err("Reverb requires a finite, nonzero request timeout".into());
     }
 

@@ -1,4 +1,4 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use ulid::Ulid;
 use uuid::Uuid;
@@ -144,7 +144,9 @@ pub fn ulid() -> Ulid {
 }
 
 fn milliseconds() -> u64 {
-    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let since_epoch = crate::wasm::system_time()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
 
     u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX)
 }

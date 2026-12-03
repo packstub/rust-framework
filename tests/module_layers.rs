@@ -22,6 +22,7 @@ const LAYERS: &[(&str, &[&[&str]])] = &[
     (
         "core",
         &[
+            &["wasm"],
             &["str"],
             &["type_map"],
             &["embed"],
@@ -83,7 +84,7 @@ const LAYERS: &[(&str, &[&[&str]])] = &[
     ("events", &[&["broadcast"], &["event"]]),
     ("feature", &[&["feature"]]),
     ("notifications", &[&["mail"], &["sms"], &["slack"], &["notification"]]),
-    ("schedule", &[&["process"], &["schedule"]]),
+    ("schedule", &[&["tokio_process_wasm"], &["process"], &["schedule"]]),
     ("search", &[&["search"]]),
     ("workflow", &[&["workflow"]]),
 ];

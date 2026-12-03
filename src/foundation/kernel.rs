@@ -1,10 +1,10 @@
+use crate::wasm::Instant;
 use std::convert::Infallible;
 use std::future::Future;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{self, Poll};
-use std::time::Instant;
 
 use axum::body::{Body, Bytes};
 use axum::extract::DefaultBodyLimit;

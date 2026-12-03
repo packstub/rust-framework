@@ -50,7 +50,30 @@ pub(super) enum Body {
     Read(Bytes),
     /// The response, its idle timeout, and the request's span, which each read of the body
     /// enters so the span ends when the body does.
-    Network(reqwest::Response, Duration, tracing::Span),
+    Network(NetworkBody, Duration, tracing::Span),
+}
+
+/// The network response whose body is still unread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type NetworkBody = reqwest::Response;
+
+/// The network response whose body is still unread: on wasm32 reqwest goes through `fetch`, whose
+/// body is a JavaScript stream, read here as a stream of chunks.
+#[cfg(target_arch = "wasm32")]
+pub(super) struct NetworkBody(crate::wasm::AssertSend<std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>>>>>);
+
+#[cfg(target_arch = "wasm32")]
+impl From<reqwest::Response> for NetworkBody {
+    fn from(response: reqwest::Response) -> Self {
+        Self(crate::wasm::AssertSend(Box::pin(response.bytes_stream())))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl NetworkBody {
+    pub(super) fn chunk(&mut self) -> impl Future<Output = reqwest::Result<Option<Bytes>>> + Send + '_ {
+        crate::wasm::assert_send(async move { self.0.0.next().await.transpose() })
+    }
 }
 
 impl StreamedResponse {

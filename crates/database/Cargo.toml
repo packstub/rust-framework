@@ -48,11 +48,17 @@ sqlx-core = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 time = { workspace = true, optional = true }
-tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 ulid.workspace = true
 uuid.workspace = true
+
+# Native only, or with fewer features on wasm32 (Cloudflare Workers).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 # The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them

@@ -3,8 +3,12 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
+#[cfg(target_arch = "wasm32")]
+use crate::wasm::ConnectInfo;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, FromRequest, OriginalUri};
+#[cfg(not(target_arch = "wasm32"))]
+use axum::extract::ConnectInfo;
+use axum::extract::{FromRequest, OriginalUri};
 use bytes::Bytes;
 use http::request::Parts;
 use http::{HeaderMap, Method, StatusCode, Uri, header};

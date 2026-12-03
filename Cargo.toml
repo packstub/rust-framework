@@ -137,7 +137,6 @@ anyhow.workspace = true
 aws-sdk-s3 = { workspace = true, optional = true }
 aws-sdk-sqs = { workspace = true, optional = true }
 aws-smithy-http-client = { workspace = true, optional = true }
-axum.workspace = true
 base64.workspace = true
 bcrypt.workspace = true
 bytes.workspace = true
@@ -164,7 +163,6 @@ opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
 percent-encoding.workspace = true
 regex.workspace = true
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded.workspace = true
@@ -174,7 +172,6 @@ shlex.workspace = true
 sqlx = { workspace = true, optional = true }
 subtle.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
 tower.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
@@ -190,6 +187,16 @@ signal-hook.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
+
+# Native only, or with fewer features on wasm32 (Cloudflare Workers).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
+axum.workspace = true
+rustls.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+axum = { version = "0.8", default-features = false, features = ["form", "json", "matched-path", "original-uri", "query", "tracing"] }
 
 [dev-dependencies]
 laravel_workflow = { workspace = true, features = ["testing"] }
@@ -213,6 +220,8 @@ libc.workspace = true
 
 [workspace]
 members = ["crates/*", "macros/*"]
+# Third-party crates patched for wasm32; applications use them through [patch.crates-io].
+exclude = ["wasm"]
 
 [workspace.package]
 version = "0.1.5"

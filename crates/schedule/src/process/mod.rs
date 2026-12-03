@@ -545,7 +545,7 @@ pub enum OutputKind {
     Stderr,
 }
 
-fn spawn(invocation: &Invocation) -> Result<tokio::process::Child> {
+fn spawn(invocation: &Invocation) -> Result<crate::tokio_process::Child> {
     if invocation.program.is_empty() {
         return Err(crate::error::fail("a process needs a program to run"));
     }
@@ -553,7 +553,7 @@ fn spawn(invocation: &Invocation) -> Result<tokio::process::Child> {
     let mut command = if invocation.shell {
         shell(&invocation.command)
     } else {
-        let mut command = tokio::process::Command::new(&invocation.program);
+        let mut command = crate::tokio_process::Command::new(&invocation.program);
         command.args(&invocation.arguments);
         command
     };
@@ -587,9 +587,9 @@ fn spawn(invocation: &Invocation) -> Result<tokio::process::Child> {
 const SHELL: (&str, &str) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
 
 /// A command that runs `script` with the system's shell: `sh -c` on Unix, `cmd /S /C` on Windows.
-pub(crate) fn shell(script: &str) -> tokio::process::Command {
+pub(crate) fn shell(script: &str) -> crate::tokio_process::Command {
     let (program, flag) = SHELL;
-    let mut command = tokio::process::Command::new(program);
+    let mut command = crate::tokio_process::Command::new(program);
     #[cfg(windows)]
     command.raw_arg(cmd_arguments(flag, script));
     #[cfg(not(windows))]

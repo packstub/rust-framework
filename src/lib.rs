@@ -140,6 +140,9 @@ mod tests;
 pub use axum;
 #[doc(hidden)]
 pub use laravel_core::__inventory;
+/// Helpers for serving the application from a Cloudflare Worker (wasm32).
+#[doc(hidden)]
+pub use laravel_core::wasm;
 pub(crate) use laravel_core::*;
 
 pub use crate::config::config;

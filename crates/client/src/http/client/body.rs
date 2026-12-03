@@ -108,10 +108,16 @@ impl Outgoing {
             }
             Self::Bytes(body) => builder.body(body.clone()),
             Self::File(path) => {
-                let (file, length) = open(path).await?;
+                #[cfg(not(target_arch = "wasm32"))]
+                let builder = {
+                    let (file, length) = open(path).await?;
+                    builder
+                        .header(header::CONTENT_LENGTH, length)
+                        .body(reqwest::Body::from(file))
+                };
+                #[cfg(target_arch = "wasm32")]
+                let builder = builder.body(read(path).await?);
                 builder
-                    .header(header::CONTENT_LENGTH, length)
-                    .body(reqwest::Body::from(file))
             }
             Self::Multipart { fields, parts } => {
                 let mut form = Form::new();
@@ -122,11 +128,24 @@ impl Outgoing {
                     let attachment = &part.attachment;
                     let body = match &attachment.source {
                         Source::Data(bytes) => {
-                            multipart::Part::stream_with_length(reqwest::Body::from(bytes.clone()), bytes.len() as u64)
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let part = multipart::Part::stream_with_length(
+                                reqwest::Body::from(bytes.clone()),
+                                bytes.len() as u64,
+                            );
+                            #[cfg(target_arch = "wasm32")]
+                            let part = multipart::Part::bytes(bytes.to_vec());
+                            part
                         }
                         Source::Path(path) => {
-                            let (file, length) = open(path).await?;
-                            multipart::Part::stream_with_length(reqwest::Body::from(file), length)
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let part = {
+                                let (file, length) = open(path).await?;
+                                multipart::Part::stream_with_length(reqwest::Body::from(file), length)
+                            };
+                            #[cfg(target_arch = "wasm32")]
+                            let part = multipart::Part::bytes(read(path).await?.to_vec());
+                            part
                         }
                     };
                     let body = body
@@ -190,6 +209,7 @@ pub(super) fn encode(fields: &[(String, String)]) -> String {
     encoded.finish()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn open(path: &Path) -> Result<(tokio::fs::File, u64), Error> {
     let file = tokio::fs::File::open(path)
         .await
@@ -199,6 +219,15 @@ async fn open(path: &Path) -> Result<(tokio::fs::File, u64), Error> {
     Ok((file, length))
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn read(path: &Path) -> Result<Bytes, Error> {
+    Err(unreadable(
+        path,
+        std::io::Error::new(std::io::ErrorKind::Unsupported, "a Worker has no filesystem"),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn read(path: &Path) -> Result<Bytes, Error> {
     tokio::fs::read(path)
         .await

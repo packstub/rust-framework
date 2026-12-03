@@ -865,7 +865,7 @@ impl<DB: Backend> Locked<DB> {
         };
         let span = super::query::span(driver, sql.as_str());
         let connection: &mut DB::Connection = &mut self.physical.connection;
-        let started = std::time::Instant::now();
+        let started = crate::wasm::Instant::now();
         let result = tracing::Instrument::instrument(
             async {
                 match command {

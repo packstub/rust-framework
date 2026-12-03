@@ -1,7 +1,8 @@
+use crate::wasm::Instant;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use jiff::ZonedDateTimeArithmetic;
 use serde::Serialize;

@@ -37,8 +37,6 @@ async-stream.workspace = true
 aws-config = { workspace = true, optional = true }
 aws-sdk-s3 = { workspace = true, optional = true }
 aws-smithy-http-client = { workspace = true, optional = true }
-cap-std.workspace = true
-axum.workspace = true
 backtrace.workspace = true
 base64.workspace = true
 bytes.workspace = true
@@ -80,7 +78,6 @@ subtle.workspace = true
 sync_wrapper.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
@@ -88,6 +85,16 @@ url.workspace = true
 ulid.workspace = true
 uuid.workspace = true
 laravel-vite-rust.workspace = true
+
+# Native only, or with fewer features on wasm32 (Cloudflare Workers).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
+axum.workspace = true
+cap-std.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+axum = { version = "0.8", default-features = false, features = ["form", "json", "matched-path", "original-uri", "query", "tracing"] }
 
 [dev-dependencies]
 # The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them

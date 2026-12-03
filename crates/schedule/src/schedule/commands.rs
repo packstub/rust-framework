@@ -656,8 +656,8 @@ impl Work {
     }
 }
 
-fn spawn_run(quiet: bool) -> std::io::Result<tokio::process::Child> {
-    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+fn spawn_run(quiet: bool) -> std::io::Result<crate::tokio_process::Child> {
+    let mut command = crate::tokio_process::Command::new(std::env::current_exe()?);
     command
         .arg("schedule:run")
         .arg("--no-interaction")

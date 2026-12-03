@@ -91,11 +91,15 @@ impl Client {
     /// provider, and that the transport never retries, so a queued delivery's tries are the only ones.
     #[doc(hidden)]
     pub fn for_provider() -> Self {
-        Self::new().configure_transport(|transport| {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Self::new().configure_transport(|transport| {
             transport
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
-        })
+        });
+        // `fetch` in a Worker has no redirect policy or transport retries of its own to turn off.
+        #[cfg(target_arch = "wasm32")]
+        Self::new()
     }
 
     /// Start a `GET` request using this client's settings, hooks, and shared connections.
@@ -322,6 +326,7 @@ impl Client {
         }
 
         let mut builder = reqwest::Client::builder();
+        #[cfg(not(target_arch = "wasm32"))]
         if !self.connect_timeout.is_zero() {
             builder = builder.connect_timeout(self.connect_timeout);
         }

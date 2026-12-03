@@ -37,7 +37,6 @@ jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
 ulid.workspace = true
 uuid.workspace = true
 
@@ -45,6 +44,13 @@ uuid.workspace = true
 # features to `cargo publish`.
 [package.metadata.docs.rs]
 features = ["database-sqlite"]
+
+# Native only, or with fewer features on wasm32 (Cloudflare Workers).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 # The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them

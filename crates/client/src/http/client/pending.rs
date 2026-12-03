@@ -599,7 +599,7 @@ impl PendingRequest {
     pub fn send(self) -> impl Future<Output = Result<Response, Error>> + Send + 'static {
         let caller = Location::caller();
 
-        async move { open(self, caller, false).await?.into_response().await }
+        crate::wasm::assert_send(async move { open(self, caller, false).await?.into_response().await })
     }
 
     /// Send the request, and return a [`StreamedResponse`] as soon as the response begins, so you
@@ -625,7 +625,7 @@ impl PendingRequest {
     /// request and the application's [`Client`] isn't registered as an instance.
     #[track_caller]
     pub fn stream(self) -> impl Future<Output = Result<StreamedResponse, Error>> + Send + 'static {
-        open(self, Location::caller(), true)
+        crate::wasm::assert_send(open(self, Location::caller(), true))
     }
 
     fn invalidate(&mut self, error: InvalidRequest) {

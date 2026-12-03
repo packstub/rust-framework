@@ -59,14 +59,24 @@ impl Serve {
         let host = self.host.unwrap_or_else(|| app.config().server.host.clone());
         let port = self.port.unwrap_or_else(|| app.config().server.port);
 
-        use crate::ErrorContext as _;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::ErrorContext as _;
 
-        app.clone()
-            .serve_with_output((host.as_str(), port), console)
-            .await
-            .with_context(|| format!("failed to serve on `{host}:{port}`"))?;
+            app.clone()
+                .serve_with_output((host.as_str(), port), console)
+                .await
+                .with_context(|| format!("failed to serve on `{host}:{port}`"))?;
 
-        Ok(0)
+            Ok(0)
+        }
+        // On Cloudflare Workers the Worker's fetch handler serves the router.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (app, host, port);
+            console.error("the `serve` command can't run on Cloudflare Workers; the Worker serves the application");
+            Ok(1)
+        }
     }
 }
 

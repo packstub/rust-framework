@@ -3,6 +3,9 @@
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
+#[cfg(target_arch = "wasm32")]
+use crate::wasm::ConnectInfo;
+#[cfg(not(target_arch = "wasm32"))]
 use axum::extract::ConnectInfo;
 use http::HeaderName;
 use ipnet::IpNet;

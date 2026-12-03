@@ -1,5 +1,7 @@
+use crate::wasm::Instant;
+use std::future::Future;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use http::StatusCode;
@@ -214,35 +216,44 @@ impl Prepared {
     }
 
     /// Send the request over the network, waiting up to `limit` for the response, or for a streamed one to begin.
-    async fn dispatch(&self, client: &Client, head: &Request, limit: Duration) -> Result<StreamedResponse, Error> {
-        let (url, timeout) = (&head.url, self.timeout);
-        let transport = client
-            .transport(self)
-            .map_err(|invalid| Error::Invalid(invalid.clone()))?;
+    fn dispatch<'a>(
+        &'a self,
+        client: &'a Client,
+        head: &'a Request,
+        limit: Duration,
+    ) -> impl Future<Output = Result<StreamedResponse, Error>> + Send + 'a {
+        crate::wasm::assert_send(async move {
+            let (url, timeout) = (&head.url, self.timeout);
+            let transport = client
+                .transport(self)
+                .map_err(|invalid| Error::Invalid(invalid.clone()))?;
 
-        let builder = transport
-            .request(head.method.clone(), url.clone())
-            .headers(head.headers.clone());
-        let builder = self.body.apply(head, builder).await?;
+            let builder = transport
+                .request(head.method.clone(), url.clone())
+                .headers(head.headers.clone());
+            let builder = self.body.apply(head, builder).await?;
 
-        // A stream's body is handed over unread, and its timeout limits each wait for more...
-        within(limit, url, async {
-            let response = builder.send().await?;
-            let (status, headers, url) = (response.status(), response.headers().clone(), response.url().clone());
-            let body = if self.streaming {
-                Body::Network(response, timeout, tracing::Span::none())
-            } else {
-                Body::Read(response.bytes().await?)
-            };
+            // A stream's body is handed over unread, and its timeout limits each wait for more...
+            within(limit, url, async {
+                let response = builder.send().await?;
+                let (status, headers, url) = (response.status(), response.headers().clone(), response.url().clone());
+                // On wasm32 the network body wraps the response, so `into` converts there.
+                #[allow(clippy::useless_conversion)]
+                let body = if self.streaming {
+                    Body::Network(response.into(), timeout, tracing::Span::none())
+                } else {
+                    Body::Read(response.bytes().await?)
+                };
 
-            Ok(StreamedResponse {
-                status,
-                headers,
-                url,
-                body,
+                Ok(StreamedResponse {
+                    status,
+                    headers,
+                    url,
+                    body,
+                })
             })
+            .await
         })
-        .await
     }
 
     fn rejects(&self, response: &StreamedResponse) -> bool {

@@ -215,9 +215,11 @@ impl IntoResponse for EventStream {
             None => events.boxed(),
         };
 
-        let mut response = Sse::new(events)
-            .keep_alive(KeepAlive::new().interval(self.keep_alive))
-            .into_response();
+        let sse = Sse::new(events);
+        // axum's keep-alive needs its tokio feature, which wasm32 builds without.
+        #[cfg(not(target_arch = "wasm32"))]
+        let sse = sse.keep_alive(KeepAlive::new().interval(self.keep_alive));
+        let mut response = sse.into_response();
         response
             .headers_mut()
             .insert("x-accel-buffering", HeaderValue::from_static("no"));

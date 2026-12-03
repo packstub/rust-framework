@@ -30,7 +30,6 @@ laravel_console.workspace = true
 laravel_database.workspace = true
 laravel_http.workspace = true
 laravel_queue.workspace = true
-axum.workspace = true
 clap.workspace = true
 comfy-table.workspace = true
 futures-util.workspace = true
@@ -42,10 +41,18 @@ serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+
+# Native only, or with fewer features on wasm32 (Cloudflare Workers).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
+axum.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+axum = { version = "0.8", default-features = false, features = ["form", "json", "matched-path", "original-uri", "query", "tracing"] }
 
 [dev-dependencies]
 # The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them

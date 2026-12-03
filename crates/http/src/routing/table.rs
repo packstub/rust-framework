@@ -12,6 +12,7 @@ use http::{Method, StatusCode};
 use indexmap::IndexMap;
 use serde::Serialize;
 use tower::ServiceExt;
+#[cfg(not(target_arch = "wasm32"))]
 use tower_http::services::ServeDir;
 
 use super::assets::{Assets, ServeAssets};
@@ -770,9 +771,17 @@ fn compile_paths<B: BoundaryLayer>(
         fallback.fallback_service(root_fallback.unwrap_or_else(|| axum::routing::get(not_found).fallback(not_found)));
 
     let unmatched = serving.unmatched;
+    #[cfg(not(target_arch = "wasm32"))]
     let static_files = ServeDir::new(public_path)
         .call_fallback_on_method_not_allowed(true)
         .fallback(ServeAssets { assets, fallback });
+    // A Worker has no `public` directory to read (Workers Static Assets serve those files), so
+    // unmatched requests go straight to the embedded assets and the fallback routes.
+    #[cfg(target_arch = "wasm32")]
+    let static_files = {
+        let _ = public_path;
+        ServeAssets { assets, fallback }
+    };
 
     router
         .fallback_service(axum::routing::any(move |request: axum::extract::Request| {
