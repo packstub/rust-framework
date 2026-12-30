@@ -244,12 +244,7 @@ impl ConsoleInternals for Console {
             .load_preset(NOTHING)
             .force_no_tty()
             .set_header(headers.into_iter().map(|header| Cell::new(header).fg(muted)));
-
-        if self.stdout_is_terminal() {
-            table
-                .set_content_arrangement(ContentArrangement::Dynamic)
-                .set_width(console::Term::stdout().size().1);
-        }
+        self.fit_to_terminal(&mut table);
         if self.stdout_colors() != Colors::Plain {
             table.enforce_styling();
         }
@@ -269,11 +264,13 @@ impl ConsoleInternals for Console {
     }
 
     fn expect_prompts(&mut self, expected: Vec<super::prompt::ExpectedPrompt>) {
-        self.set_expected_prompts(expected);
+        if !expected.is_empty() {
+            self.script = Some(Script::new(expected));
+        }
     }
 
     fn unmet_prompts(&self) -> Vec<String> {
-        self.collect_unmet_prompts()
+        self.script.as_ref().map(Script::unmet).unwrap_or_default()
     }
 }
 
@@ -528,12 +525,17 @@ impl Console {
     }
 
     /// Whether stderr is a terminal that shows markers. `NO_COLOR` keeps them, uncolored.
-    pub(super) fn marks_stderr(&self) -> bool {
+    fn marks_stderr(&self) -> bool {
         !self.is_captured() && io::stderr().is_terminal() && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
     }
 
-    fn stdout_is_terminal(&self) -> bool {
-        !self.is_captured() && io::stdout().is_terminal()
+    /// Wrap a table to the terminal's width. Tests and redirected stdout get the content's full width.
+    fn fit_to_terminal(&self, table: &mut Table) {
+        if !self.is_captured() && io::stdout().is_terminal() {
+            table
+                .set_content_arrangement(ContentArrangement::Dynamic)
+                .set_width(console::Term::stdout().size().1);
+        }
     }
 
     fn stderr_colors(&self) -> Colors {
@@ -633,12 +635,7 @@ impl Console {
         table
             .load_preset(UTF8_FULL_CONDENSED)
             .set_header(headers.map(|cell| cell.as_ref().to_owned()));
-
-        if self.stdout_is_terminal() {
-            table
-                .set_content_arrangement(ContentArrangement::Dynamic)
-                .set_width(console::Term::stdout().size().1);
-        }
+        self.fit_to_terminal(&mut table);
 
         for row in rows {
             table.add_row(row.map(|cell| cell.as_ref().to_owned()));

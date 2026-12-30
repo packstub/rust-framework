@@ -2,94 +2,81 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 
-use super::{Claim, Created, Delivery, Entry, Filter, Lease, NewRun, Outcome, RunRecord, Waited};
+use super::{Claim, Created, Delivery, Entry, Filter, Lease, NewRun, Outcome, RunRecord, Store, Waited};
 use crate::Result;
 use crate::container::LazyDriver;
-use crate::workflow::ErasedStore;
-use crate::workflow::{RunId, StoreDefinition};
+use crate::workflow::{ErasedStore, RunId, StoreDefinition};
 
 pub(crate) type LazyStore = LazyDriver<StoreDefinition, Arc<dyn ErasedStore>>;
 
-impl ErasedStore for LazyStore {
-    fn create(&self, run: NewRun) -> BoxFuture<'_, Result<Created>> {
-        Box::pin(async move { self.get().await?.create(run).await })
+impl Store for LazyStore {
+    async fn create(&self, run: NewRun) -> Result<Created> {
+        self.get().await?.create(run).await
     }
 
-    fn claim(&self, id: RunId, lease: Duration) -> BoxFuture<'_, Result<Claim>> {
-        Box::pin(async move { self.get().await?.claim(id, lease).await })
+    async fn claim(&self, id: RunId, lease: Duration) -> Result<Claim> {
+        self.get().await?.claim(id, lease).await
     }
 
-    fn record<'a>(&'a self, id: RunId, lease: &'a Lease, entry: Entry) -> BoxFuture<'a, Result<bool>> {
-        Box::pin(async move { self.get().await?.record(id, lease, entry).await })
+    async fn record(&self, id: RunId, lease: &Lease, entry: Entry) -> Result<bool> {
+        self.get().await?.record(id, lease, entry).await
     }
 
-    fn wait<'a>(&'a self, id: RunId, lease: &'a Lease, token: &'a str, number: u32) -> BoxFuture<'a, Result<Waited>> {
-        Box::pin(async move { self.get().await?.wait(id, lease, token, number).await })
+    async fn wait(&self, id: RunId, lease: &Lease, token: &str, number: u32) -> Result<Waited> {
+        self.get().await?.wait(id, lease, token, number).await
     }
 
-    fn stop_waiting<'a>(&'a self, id: RunId, lease: &'a Lease, token: &'a str) -> BoxFuture<'a, Result<bool>> {
-        Box::pin(async move { self.get().await?.stop_waiting(id, lease, token).await })
+    async fn stop_waiting(&self, id: RunId, lease: &Lease, token: &str) -> Result<bool> {
+        self.get().await?.stop_waiting(id, lease, token).await
     }
 
-    fn resume<'a>(&'a self, token: &'a str, value: String) -> BoxFuture<'a, Result<Delivery>> {
-        Box::pin(async move { self.get().await?.resume(token, value).await })
+    async fn resume(&self, token: &str, value: String) -> Result<Delivery> {
+        self.get().await?.resume(token, value).await
     }
 
-    fn waiting<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Option<RunId>>> {
-        Box::pin(async move { self.get().await?.waiting(token).await })
+    async fn waiting(&self, token: &str) -> Result<Option<RunId>> {
+        self.get().await?.waiting(token).await
     }
 
-    fn set_attributes<'a>(
-        &'a self,
-        id: RunId,
-        lease: &'a Lease,
-        attributes: BTreeMap<String, String>,
-    ) -> BoxFuture<'a, Result<bool>> {
-        Box::pin(async move { self.get().await?.set_attributes(id, lease, attributes).await })
+    async fn set_attributes(&self, id: RunId, lease: &Lease, attributes: BTreeMap<String, String>) -> Result<bool> {
+        self.get().await?.set_attributes(id, lease, attributes).await
     }
 
-    fn renew<'a>(&'a self, id: RunId, lease: &'a Lease, duration: Duration) -> BoxFuture<'a, Result<bool>> {
-        Box::pin(async move { self.get().await?.renew(id, lease, duration).await })
+    async fn renew(&self, id: RunId, lease: &Lease, duration: Duration) -> Result<bool> {
+        self.get().await?.renew(id, lease, duration).await
     }
 
-    fn release<'a>(
-        &'a self,
-        id: RunId,
-        lease: &'a Lease,
-        outcome: Outcome,
-        now: Timestamp,
-    ) -> BoxFuture<'a, Result<bool>> {
-        Box::pin(async move { self.get().await?.release(id, lease, outcome, now).await })
+    async fn release(&self, id: RunId, lease: &Lease, outcome: Outcome, now: Timestamp) -> Result<bool> {
+        self.get().await?.release(id, lease, outcome, now).await
     }
 
-    fn find(&self, id: RunId) -> BoxFuture<'_, Result<Option<RunRecord>>> {
-        Box::pin(async move { self.get().await?.find(id).await })
+    async fn find(&self, id: RunId) -> Result<Option<RunRecord>> {
+        self.get().await?.find(id).await
     }
 
-    fn entries(&self, id: RunId) -> BoxFuture<'_, Result<Vec<Entry>>> {
-        Box::pin(async move { self.get().await?.entries(id).await })
+    async fn entries(&self, id: RunId) -> Result<Vec<Entry>> {
+        self.get().await?.entries(id).await
     }
 
-    fn list(&self, filter: Filter) -> BoxFuture<'_, Result<Vec<RunRecord>>> {
-        Box::pin(async move { self.get().await?.list(filter).await })
+    async fn list(&self, filter: Filter) -> Result<Vec<RunRecord>> {
+        self.get().await?.list(filter).await
     }
 
-    fn cancel(&self, id: RunId, reason: Option<String>, now: Timestamp) -> BoxFuture<'_, Result<bool>> {
-        Box::pin(async move { self.get().await?.cancel(id, reason, now).await })
+    async fn cancel(&self, id: RunId, reason: Option<String>, now: Timestamp) -> Result<bool> {
+        self.get().await?.cancel(id, reason, now).await
     }
 
-    fn retry(&self, id: RunId, now: Timestamp) -> BoxFuture<'_, Result<bool>> {
-        Box::pin(async move { self.get().await?.retry(id, now).await })
+    async fn retry(&self, id: RunId, now: Timestamp) -> Result<bool> {
+        self.get().await?.retry(id, now).await
     }
 
-    fn overdue(&self, now: Timestamp) -> BoxFuture<'_, Result<Vec<RunRecord>>> {
-        Box::pin(async move { self.get().await?.overdue(now).await })
+    async fn overdue(&self, now: Timestamp) -> Result<Vec<RunRecord>> {
+        self.get().await?.overdue(now).await
     }
 
-    fn prune(&self, before: Timestamp) -> BoxFuture<'_, Result<u64>> {
-        Box::pin(async move { self.get().await?.prune(before).await })
+    async fn prune(&self, before: Timestamp) -> Result<u64> {
+        self.get().await?.prune(before).await
     }
 }

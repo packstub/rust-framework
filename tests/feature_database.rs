@@ -23,9 +23,10 @@ fn app_on(url: &str) -> Application {
     with_features_table(configure().with_envs([("FEATURE_STORE", "database"), ("DATABASE_URL", url)])).create()
 }
 
+db::migrations!(fn features = "tests/fixtures/migrations/features");
+
 fn with_features_table(app: ApplicationBuilder) -> ApplicationBuilder {
-    app.with_migrations(db::migrations!("tests/fixtures/migrations/features"))
-        .refresh_database()
+    app.with_migrations(features()).refresh_database()
 }
 
 async fn statement(app: &Application, sql: &'static str) -> laravel::Result<()> {

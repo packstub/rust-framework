@@ -200,14 +200,10 @@ impl SerdeRename {
             Self::Pascal | Self::Camel => {
                 let mut name = String::with_capacity(renamed.len() + 4);
                 for character in renamed.chars() {
-                    if character.is_ascii_uppercase() {
-                        if !name.is_empty() {
-                            name.push('_');
-                        }
-                        name.push(character.to_ascii_lowercase());
-                    } else {
-                        name.push(character);
+                    if character.is_ascii_uppercase() && !name.is_empty() {
+                        name.push('_');
                     }
+                    name.push(character.to_ascii_lowercase());
                 }
                 name
             }
@@ -231,10 +227,7 @@ impl RelationKeys {
     /// Returns the key made of the field's name followed by `suffix`, such as `posts_count`.
     fn key(&self, suffix: &str) -> Cow<'static, str> {
         if suffix.is_empty() {
-            return match self.rename.apply(self.field) {
-                Cow::Borrowed(_) => Cow::Borrowed(self.field),
-                Cow::Owned(key) => Cow::Owned(key),
-            };
+            return self.rename.apply(self.field);
         }
         Cow::Owned(self.rename.apply(&format!("{}{suffix}", self.field)).into_owned())
     }
@@ -411,11 +404,17 @@ macro_rules! single {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
         pub struct $name<T> {
-            /// Boxed, so a model can refer to its own type, as in a tree of categories...
+            // Boxed, so a model can refer to its own type, as in a tree of categories...
             value: Option<Box<T>>,
             aggregates: Aggregates,
             relation: &'static str,
         }
+
+        // SAFETY: a `Model` is `Send + Sync`, and so are the other fields...
+        unsafe impl<T: Model> Send for $name<T> {}
+        unsafe impl<T: Model> Sync for $name<T> {}
+        unsafe impl<T: Model> Send for $name<Option<T>> {}
+        unsafe impl<T: Model> Sync for $name<Option<T>> {}
 
         impl<T> $name<T> {
             #[doc(hidden)]
@@ -567,17 +566,15 @@ macro_rules! single {
             fn fill(&mut self, related: Vec<(N, ())>, relation: &'static str) -> Result<()> {
                 let Some((model, ())) = related.into_iter().next() else {
                     return Err(crate::error::fail(format!(
-                            "{relation} found no `{}`; declare the field `{}<Option<{}>>` if it can be empty",
-                            N::META.name,
-                            stringify!($name),
-                            N::META.name,
-                        ),
-                    ));
+                        "{relation} found no `{}`; declare the field `{}<Option<{}>>` if it can be empty",
+                        N::META.name,
+                        stringify!($name),
+                        N::META.name,
+                    )));
                 };
                 self.value = Some(Box::new(model));
                 Ok(())
             }
-
 
             fn loaded_mut(&mut self) -> Option<Vec<&mut N>> {
                 self.value.as_deref_mut().map(|model| vec![model])
@@ -600,7 +597,6 @@ macro_rules! single {
                 self.value = Some(Box::new(related.into_iter().next().map(|(model, ())| model)));
                 Ok(())
             }
-
 
             fn loaded_mut(&mut self) -> Option<Vec<&mut N>> {
                 self.value.as_deref_mut().map(|model| model.iter_mut().collect())
@@ -629,6 +625,10 @@ macro_rules! list {
             aggregates: Aggregates,
             relation: &'static str,
         }
+
+        // SAFETY: a `JoinItem`'s item is `Send + Sync`, and so are the other fields...
+        unsafe impl<T: Model $(, $join: JoinItem<T>)?> Send for $name<T $(, $join)?> {}
+        unsafe impl<T: Model $(, $join: JoinItem<T>)?> Sync for $name<T $(, $join)?> {}
 
         impl<T $(, $join: JoinItem<T>)?> $name<T $(, $join)?> {
             #[doc(hidden)]
@@ -795,10 +795,7 @@ macro_rules! list {
             }
         }
 
-        impl<N: Model $(, $join: JoinItem<N>)?> Slot<N> for $name<N $(, $join)?>
-        where
-            list!(@item N $($join)?): Send + Sync,
-        {
+        impl<N: Model $(, $join: JoinItem<N>)?> Slot<N> for $name<N $(, $join)?> {
             type Join = list!(@join $($join)?);
 
             fn fill(&mut self, related: Vec<(N, Self::Join)>, _relation: &'static str) -> Result<()> {
@@ -806,7 +803,6 @@ macro_rules! list {
                 self.models = Some(items.collect());
                 Ok(())
             }
-
 
             fn loaded_mut(&mut self) -> Option<Vec<&mut N>> {
                 let models = self.models.as_mut()?;

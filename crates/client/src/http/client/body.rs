@@ -24,7 +24,6 @@ pub(super) struct FilePart {
     pub(super) attachment: Attachment,
 }
 
-#[derive(Clone)]
 pub(super) enum Outgoing {
     Bytes(Bytes),
     File(PathBuf),
@@ -36,21 +35,21 @@ pub(super) enum Outgoing {
 
 impl Outgoing {
     pub(super) fn prepare(
-        payload: &Payload,
-        attachments: &[FilePart],
+        payload: Payload,
+        mut parts: Vec<FilePart>,
         headers: &mut HeaderMap,
         base_path: &Path,
     ) -> Result<Self, Error> {
-        if attachments.is_empty() {
+        if parts.is_empty() {
             return Ok(match payload {
                 Payload::Empty => Self::Bytes(Bytes::new()),
-                Payload::Bytes(body) => Self::Bytes(body.clone()),
+                Payload::Bytes(body) => Self::Bytes(body),
                 Payload::Form(fields) => {
                     headers.insert(
                         header::CONTENT_TYPE,
                         HeaderValue::from_static("application/x-www-form-urlencoded"),
                     );
-                    Self::Bytes(encode(fields).into())
+                    Self::Bytes(encode(&fields).into())
                 }
                 Payload::File(path) => Self::File(base_path.join(path)),
             });
@@ -58,33 +57,25 @@ impl Outgoing {
 
         let fields = match payload {
             Payload::Empty => Vec::new(),
-            Payload::Form(fields) => fields.clone(),
+            Payload::Form(fields) => fields,
             Payload::Bytes(_) | Payload::File(_) => {
                 return Err(Error::Invalid(InvalidRequest::new(
                     "files can't be attached to a JSON or raw body: give the other fields to `form` instead",
                 )));
             }
         };
-        // The multipart encoder leaves line breaks in file names, which would let one rewrite its part's headers...
-        if let Some(part) = attachments
-            .iter()
-            .find(|part| part.attachment.file_name.contains(char::is_control))
-        {
-            return Err(Error::Invalid(InvalidRequest::new(format!(
-                "the file name of the `{}` attachment can't hold a line break or other control character",
-                part.name
-            ))));
+        for part in &mut parts {
+            // The multipart encoder leaves line breaks in file names, which would let one rewrite its part's headers...
+            if part.attachment.file_name.contains(char::is_control) {
+                return Err(Error::Invalid(InvalidRequest::new(format!(
+                    "the file name of the `{}` attachment can't hold a line break or other control character",
+                    part.name
+                ))));
+            }
+            if let Source::Path(path) = &mut part.attachment.source {
+                *path = base_path.join(&*path);
+            }
         }
-        let parts = attachments
-            .iter()
-            .map(|part| {
-                let mut part = part.clone();
-                if let Source::Path(path) = &part.attachment.source {
-                    part.attachment.source = Source::Path(base_path.join(path));
-                }
-                part
-            })
-            .collect();
         // The multipart content type carries its boundary, so it's set as the body is built...
         headers.remove(header::CONTENT_TYPE);
 
@@ -108,59 +99,36 @@ impl Outgoing {
             }
             Self::Bytes(body) => builder.body(body.clone()),
             Self::File(path) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                let builder = {
-                    let (file, length) = open(path).await?;
-                    builder
-                        .header(header::CONTENT_LENGTH, length)
-                        .body(reqwest::Body::from(file))
-                };
-                #[cfg(target_arch = "wasm32")]
-                let builder = builder.body(read(path).await?);
-                builder
+                let (body, length) = file_body(path).await?;
+                builder.header(header::CONTENT_LENGTH, length).body(body)
             }
             Self::Multipart { fields, parts } => {
                 let mut form = Form::new();
                 for (name, value) in fields {
                     form = form.text(name.clone(), value.clone());
                 }
-                for part in parts {
-                    let attachment = &part.attachment;
-                    let body = match &attachment.source {
-                        Source::Data(bytes) => {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            let part = multipart::Part::stream_with_length(
-                                reqwest::Body::from(bytes.clone()),
-                                bytes.len() as u64,
-                            );
-                            #[cfg(target_arch = "wasm32")]
-                            let part = multipart::Part::bytes(bytes.to_vec());
-                            part
-                        }
-                        Source::Path(path) => {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            let part = {
-                                let (file, length) = open(path).await?;
-                                multipart::Part::stream_with_length(reqwest::Body::from(file), length)
-                            };
-                            #[cfg(target_arch = "wasm32")]
-                            let part = multipart::Part::bytes(read(path).await?.to_vec());
-                            part
-                        }
+
+                for FilePart { name, attachment } in parts {
+                    let (body, length) = match &attachment.source {
+                        Source::Data(bytes) => (reqwest::Body::from(bytes.clone()), bytes.len() as u64),
+                        Source::Path(path) => file_body(path).await?,
                     };
-                    let body = body
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let part = multipart::Part::stream_with_length(body, length);
+                    // `fetch` works out the length of a form itself.
+                    #[cfg(target_arch = "wasm32")]
+                    let part = {
+                        let _ = length;
+                        multipart::Part::stream(body)
+                    };
+                    let part = part
                         .file_name(attachment.file_name.clone())
                         .mime_str(&attachment.content_type())
                         .map_err(|error| {
-                            Error::Invalid(
-                                InvalidRequest::new(format!(
-                                    "the content type of `{}` isn't valid",
-                                    attachment.file_name
-                                ))
-                                .with_source(error),
-                            )
+                            let message = format!("the content type of `{}` isn't valid", attachment.file_name);
+                            Error::Invalid(InvalidRequest::new(message).with_source(error))
                         })?;
-                    form = form.part(part.name.clone(), body);
+                    form = form.part(name.clone(), part);
                 }
                 builder.multipart(form)
             }
@@ -176,14 +144,13 @@ impl Outgoing {
                     .headers
                     .insert(header::CONTENT_TYPE, HeaderValue::from_static("multipart/form-data"));
                 let mut files = Vec::with_capacity(parts.len());
-                for part in parts {
-                    let attachment = &part.attachment;
+                for FilePart { name, attachment } in parts {
                     let contents = match &attachment.source {
                         Source::Data(bytes) => bytes.clone(),
                         Source::Path(path) => read(path).await?,
                     };
                     files.push(SentFile {
-                        name: part.name.clone(),
+                        name: name.clone(),
                         file_name: attachment.file_name.clone(),
                         content_type: attachment.content_type(),
                         contents,
@@ -201,22 +168,27 @@ impl Outgoing {
 }
 
 pub(super) fn encode(fields: &[(String, String)]) -> String {
-    let mut encoded = url::form_urlencoded::Serializer::new(String::new());
-    for (name, value) in fields {
-        encoded.append_pair(name, value);
-    }
-
-    encoded.finish()
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(fields)
+        .finish()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn open(path: &Path) -> Result<(tokio::fs::File, u64), Error> {
+async fn file_body(path: &Path) -> Result<(reqwest::Body, u64), Error> {
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|error| unreadable(path, error))?;
     let length = file.metadata().await.map_err(|error| unreadable(path, error))?.len();
 
-    Ok((file, length))
+    Ok((reqwest::Body::from(file), length))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn file_body(path: &Path) -> Result<(reqwest::Body, u64), Error> {
+    let contents = read(path).await?;
+    let length = contents.len() as u64;
+
+    Ok((reqwest::Body::from(contents), length))
 }
 
 #[cfg(target_arch = "wasm32")]

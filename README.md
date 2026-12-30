@@ -1,4 +1,4 @@
-> **This is the `wasm32` branch of a fork.** It is Laravel for Rust 0.1.5, patched to build for `wasm32-unknown-unknown` so an application runs on Cloudflare Workers through workers-rs. Native builds are unchanged. See [`wasm/README.md`](wasm/README.md) for the patched third-party crates and [packstub/laravel-rust-workers-demo](https://github.com/packstub/laravel-rust-workers-demo) for an application using it.
+> **This is the `wasm32` branch of a fork.** It is Laravel for Rust 0.7.0, patched to build for `wasm32-unknown-unknown` so an application runs on Cloudflare Workers through workers-rs. Native builds are unchanged. See [`wasm/README.md`](wasm/README.md) for the patched third-party crates and [packstub/laravel-rust-workers-demo](https://github.com/packstub/laravel-rust-workers-demo) for an application using it.
 
 <p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
 
@@ -24,6 +24,10 @@ Laravel is accessible, yet powerful, providing tools needed for large, robust ap
 ## Learning Laravel
 
 Laravel for Rust has extensive and thorough [documentation](https://laravel.com/rust/docs), making it a breeze to get started with the framework. If you're new to Laravel for Rust, start with the [installation guide](https://laravel.com/rust/docs/installation).
+
+## Contributing
+
+We welcome bug reports and feature ideas as [issues](https://github.com/laravel/rust-framework/issues). This repository doesn't accept pull requests from outside contributors. Instead, once the Laravel team approves an issue, an agent makes the change and opens the pull request. To learn what makes a good issue and what happens after you open one, check out the [contribution guide](CONTRIBUTING.md).
 
 ## Code of Conduct
 

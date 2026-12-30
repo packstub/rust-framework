@@ -97,19 +97,23 @@ pub fn expand(input: Input) -> syn::Result<TokenStream> {
         let mut #sql = ::std::string::String::new();
         let mut #empty = false;
         #(#steps)*
-        #query.__finish_template(::laravel::db::sqlx::AssertSqlSafe(#sql), #empty)
+        #query.__finish_template(::laravel::db::AssertSqlSafe(#sql), #empty)
     }})
 }
 
 /// Expand `db::raw!`. A literal follows `query!`'s template rules, binding `{value}` and
 /// `{...values}`. Any other expression is SQL the caller vouches for, such as `AssertSqlSafe(..)`.
-pub fn expand_raw(input: Expr) -> syn::Result<TokenStream> {
+pub fn expand_raw(mut input: Expr) -> syn::Result<TokenStream> {
+    // A `macro_rules!` fragment, such as `$sql:literal`, arrives in an invisible group...
+    while let Expr::Group(group) = input {
+        input = *group.expr;
+    }
     let Expr::Lit(syn::ExprLit {
         lit: Lit::Str(literal), ..
     }) = input
     else {
         return Ok(quote! {
-            ::laravel::db::Raw::__verbatim(::laravel::db::sqlx::SqlSafeStr::into_sql_str(#input))
+            ::laravel::db::Raw::__verbatim(::laravel::db::SqlSafeStr::into_sql_str(#input))
         });
     };
     let raw = Ident::new("__laravel_raw", Span::mixed_site());
@@ -138,8 +142,8 @@ pub fn expand_raw(input: Expr) -> syn::Result<TokenStream> {
         })
         .collect::<syn::Result<Vec<_>>>()?;
 
-    // A bare block would coerce to the type an operator expects of it, so `a | !db::raw!(..)`
-    // would expect `Raw` from the `!`.
+    // A bare block would coerce to the type an operator expects of it, so `a | !db::raw!(..)`...
+    // would expect `Raw` from the `!`...
     Ok(quote! {
         ::core::convert::identity::<::laravel::db::Raw>({
             let mut #raw = ::laravel::db::Raw::__template();
@@ -278,7 +282,9 @@ fn is_dollar_quote_tag(tag: &str) -> bool {
 
 fn parse_binding(hole: &str, span: Span) -> syn::Result<Part> {
     let (capture, spread) = hole.strip_prefix("...").map_or((hole, false), |name| (name, true));
-    let expression = syn::parse_str::<Expr>(capture).map_err(|_| binding_error(span))?;
+    let expression = LitStr::new(capture, span)
+        .parse::<Expr>()
+        .map_err(|_| binding_error(span))?;
     if !spread {
         if !is_field_path(&expression) {
             return Err(binding_error(span));

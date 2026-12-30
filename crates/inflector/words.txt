@@ -1,0 +1,272 @@
+abuse	abuses
+advice
+aircraft
+alga	algae
+alias	aliases
+alumnus	alumni
+amoyese
+analysis	analyses
+aquarium	aquaria
+art
+atlas	atlases
+audio
+avalanche	avalanches
+axe	axes
+axis	axes
+bacillus	bacilli
+bacterium	bacteria
+baggage
+basis	bases
+beef	beefs
+bison
+blouse	blouses
+borghese
+bream
+breeches
+britches
+brother	brothers
+brownie	brownies
+buffalo
+bureau	bureaus
+bus	buses
+butter
+cache	caches
+cactus	cacti
+cafe	cafes
+campus	campuses
+cantus
+canvas	canvases
+carp
+categoria	categorias
+cattle
+cave	caves
+chassis
+chateau	chateaux
+child	children
+circus	circuses
+clippers
+clothing
+coal
+cod
+coitus
+compensation
+congoese
+contretemps
+cookie	cookies
+coreopsis
+corps
+corpus	corpuses
+cotton
+cow	cows
+crisis	crises
+criterion	criteria
+curriculum	curricula
+curve	curves
+data
+debris
+deer
+demo	demos
+diabetes
+diagnosis	diagnoses
+die	dice
+djinn
+domino	dominoes
+echo	echoes
+education
+eland
+elk
+emoji
+emphasis	emphases
+epoch	epochs
+equipment
+evidence
+excuse	excuses
+faroese
+feedback
+fish
+flounder
+flour
+focus	foci
+foe	foes
+foochowese
+food
+foot	feet
+fungus	fungi
+furniture
+gallows
+ganglion	ganglions
+gas	gases
+genevese
+genie	genies
+genoese
+genus	genera
+gilbertese
+gold
+goose	geese
+graffito	graffiti
+grave	graves
+headquarters
+herpes
+hijinks
+hippopotamus	hippopotami
+hoax	hoaxes
+homework
+hoof	hoofs
+hottentotese
+human	humans
+impatience
+information
+innings
+iris	irises
+is	are
+jackanapes
+jeans
+jedi
+kin
+kiplingese
+knowledge
+kongoese
+larva	larvae
+leaf	leaves
+leather
+lens	lenses
+loaf	loaves
+louse	lice
+love
+lucchese
+luggage
+mackerel
+maltese
+man	men
+management
+medium	media
+memorandum	memoranda
+menu	menus
+metadata
+mews
+money
+mongoose	mongooses
+moose
+motto	mottoes
+mouse	mice
+move	moves
+mumps
+music
+mythos	mythoi
+nankingese
+neurosis	neuroses
+news
+nexus
+niasese
+niche	niches
+niveau	niveaux
+nucleus	nuclei
+numen	numina
+nursery	nurseries
+nutrition
+oasis	oases
+occiput	occiputs
+octopus	octopuses
+offspring
+oil
+opus	opuses
+ox	oxen
+pactum	pacta
+passerby	passersby
+pasta	pastas
+patience
+pekingese
+penis	penises
+person	people
+phenomenon	phenomena
+piedmontese
+pincers
+pistoiese
+plankton
+plateau	plateaux
+pliers
+pokemon
+police
+polish
+portuguese
+proceedings
+progress
+rabies
+radius	radii
+rain
+recommended
+related
+research
+reuse	reuses
+rhinoceros
+rice
+runner-up	runners-up
+safe	safes
+salmon
+sand
+sarawakese
+save	saves
+scissors
+sea bass
+sea-bass
+series
+sex	sexes
+shavese
+shears
+sheep
+siemens
+sieve	sieves
+silk
+sku	skus
+slice	slices
+sms
+soap
+social media
+soliloquy	soliloquies
+son-in-law	sons-in-law
+spam
+species
+specimen	specimens
+stadium	stadiums
+staff
+status	statuses
+stimulus	stimuli
+stratum	strata
+sugar
+swine
+syllabus	syllabi
+talent
+taxi	taxis
+taxon	taxa
+terminus	termini
+testis	testes
+thesis	theses
+thief	thieves
+tooth	teeth
+toothpaste
+tornado	tornadoes
+traffic
+travel
+trilby	trilbys
+trousers
+trout
+tuna
+turf	turfs
+us
+use	uses
+valve	valves
+vermontese
+vinegar
+virus	viri
+volcano	volcanoes
+wave	waves
+weather
+wenchowese
+wheat
+whiting
+wildebeest
+wildlife
+wood
+wool
+yengeese
+zombie	zombies

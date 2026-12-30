@@ -1,29 +1,29 @@
 use laravel::config::database::{ConnectionConfig, Database};
 use laravel::db::schema::{Blueprint, Change, Lock, ReferentialAction, TypeKind};
-use laravel::db::{self, AnyConnection, DatabaseManager, Driver, col, values};
+use laravel::db::{self, Connection, DatabaseManager, Driver, col, values};
 
-fn connect(url: &str) -> AnyConnection {
+fn connect(url: &str) -> Connection {
     DatabaseManager::new(&Database::default(), "/tmp")
         .connect(ConnectionConfig::new(url))
         .unwrap()
 }
 
-fn sqlite() -> AnyConnection {
+fn sqlite() -> Connection {
     connect("sqlite::memory:")
 }
 
 #[cfg(feature = "database-postgres")]
-fn postgres() -> AnyConnection {
+fn postgres() -> Connection {
     connect("postgres://localhost/laravel")
 }
 
 #[cfg(feature = "database-mysql")]
-fn mysql() -> AnyConnection {
+fn mysql() -> Connection {
     connect("mysql://localhost/laravel")
 }
 
 #[cfg(feature = "database-mysql")]
-fn mariadb() -> AnyConnection {
+fn mariadb() -> Connection {
     connect("mariadb://localhost/laravel")
 }
 
@@ -79,11 +79,29 @@ fn borrowed_index_columns_keep_the_conventional_name() {
 }
 
 #[test]
+fn constrained_uses_the_same_english_table_names_as_models() {
+    for (column, target) in [
+        ("medium_id", "media"),
+        ("feedback_id", "feedback"),
+        ("camera_lens_id", "camera_lenses"),
+    ] {
+        assert_eq!(
+            sql(&sqlite().schema().create("notes", |table| {
+                table.foreign_id(column).constrained();
+            })),
+            [format!(
+                "create table `notes` (`{column}` integer not null, constraint `notes_{column}_foreign` foreign key (`{column}`) references `{target}` (`id`))"
+            )]
+        );
+    }
+}
+
+#[test]
 fn creating_a_table_compiles_for_sqlite() {
     assert_eq!(
         sql(&sqlite().schema().create("posts", posts)),
         [
-            "create table `posts` (`id` integer primary key autoincrement not null, `user_id` integer not null, `title` varchar not null, `slug` varchar not null, `body` text null, `status` varchar not null default 'draft', `votes` integer not null default 0, `price` numeric not null default (-1.5), `featured` tinyint(1) not null default 0, `tags` text null, `quantity` integer not null default 1, `total` integer generated always as (`price` * `quantity`) stored, `published_at` datetime null default current_timestamp, `created_at` datetime null, `updated_at` datetime null, `deleted_at` datetime null, constraint `posts_user_id_foreign` foreign key (`user_id`) references `users` (`id`) on delete cascade, constraint `posts_votes_check` check (`votes` >= 0))",
+            "create table `posts` (`id` integer primary key autoincrement not null, `user_id` integer not null, `title` varchar not null, `slug` varchar not null, `body` text null, `status` varchar not null default 'draft', `votes` integer not null default 0, `price` numeric not null default -1.5, `featured` tinyint(1) not null default 0, `tags` text null, `quantity` integer not null default 1, `total` integer generated always as (`price` * `quantity`) stored, `published_at` datetime null default current_timestamp, `created_at` datetime null, `updated_at` datetime null, `deleted_at` datetime null, constraint `posts_user_id_foreign` foreign key (`user_id`) references `users` (`id`) on delete cascade, constraint `posts_votes_check` check (`votes` >= 0))",
             "create unique index `posts_slug_unique` on `posts` (`slug`)",
             "create index `posts_user_id_published_at_index` on `posts` (`user_id`, `published_at`)",
         ]
@@ -96,7 +114,7 @@ fn creating_a_table_compiles_for_postgres() {
     assert_eq!(
         sql(&postgres().schema().create("posts", posts)),
         [
-            r#"create table "posts" ("id" bigserial not null primary key, "user_id" bigint not null, "title" varchar(255) not null, "slug" varchar(100) not null, "body" text null, "status" varchar(255) not null default E'draft', "votes" integer not null default 0, "price" decimal(8, 2) not null default (-1.5), "featured" boolean not null default FALSE, "tags" json null, "quantity" integer not null default 1, "total" integer generated always as ("price" * "quantity") stored, "published_at" timestamp(6) without time zone null default current_timestamp, "created_at" timestamp(6) without time zone null, "updated_at" timestamp(6) without time zone null, "deleted_at" timestamp(6) without time zone null, constraint "posts_user_id_foreign" foreign key ("user_id") references "users" ("id") on delete cascade, constraint "posts_votes_check" check ("votes" >= 0))"#,
+            r#"create table "posts" ("id" bigserial not null primary key, "user_id" bigint not null, "title" varchar(255) not null, "slug" varchar(100) not null, "body" text null, "status" varchar(255) not null default E'draft', "votes" integer not null default 0, "price" decimal(8, 2) not null default -1.5, "featured" boolean not null default FALSE, "tags" json null, "quantity" integer not null default 1, "total" integer generated always as ("price" * "quantity") stored, "published_at" timestamp(6) without time zone null default current_timestamp, "created_at" timestamp(6) without time zone null, "updated_at" timestamp(6) without time zone null, "deleted_at" timestamp(6) without time zone null, constraint "posts_user_id_foreign" foreign key ("user_id") references "users" ("id") on delete cascade, constraint "posts_votes_check" check ("votes" >= 0))"#,
             r#"comment on column "posts"."body" is E'The post''s body'"#,
             r#"alter table "posts" add constraint "posts_slug_unique" unique ("slug")"#,
             r#"create index "posts_user_id_published_at_index" on "posts" ("user_id", "published_at")"#,
@@ -109,7 +127,7 @@ fn creating_a_table_compiles_for_postgres() {
 #[test]
 fn creating_a_table_compiles_for_mysql_and_mariadb() {
     let expected = [
-        "create table `posts` (`id` bigint unsigned not null auto_increment primary key, `user_id` bigint unsigned not null, `title` varchar(255) not null, `slug` varchar(100) not null, `body` text null comment 'The post''s body', `status` varchar(255) not null default _utf8mb4 X'6472616674', `votes` int unsigned not null default 0, `price` decimal(8, 2) not null default (-1.5), `featured` tinyint(1) not null default 0, `tags` json null, `quantity` int not null default 1, `total` int generated always as (`price` * `quantity`) stored, `published_at` datetime(6) null default current_timestamp(6), `created_at` datetime(6) null, `updated_at` datetime(6) null, `deleted_at` datetime(6) null, constraint `posts_user_id_foreign` foreign key (`user_id`) references `users` (`id`) on delete cascade, constraint `posts_votes_check` check (`votes` >= 0)) comment = 'Blog posts'",
+        "create table `posts` (`id` bigint unsigned not null auto_increment primary key, `user_id` bigint unsigned not null, `title` varchar(255) not null, `slug` varchar(100) not null, `body` text null comment 'The post''s body', `status` varchar(255) not null default _utf8mb4 X'6472616674', `votes` int unsigned not null default 0, `price` decimal(8, 2) not null default -1.5, `featured` tinyint(1) not null default 0, `tags` json null, `quantity` int not null default 1, `total` int generated always as (`price` * `quantity`) stored, `published_at` datetime(6) null default current_timestamp(6), `created_at` datetime(6) null, `updated_at` datetime(6) null, `deleted_at` datetime(6) null, constraint `posts_user_id_foreign` foreign key (`user_id`) references `users` (`id`) on delete cascade, constraint `posts_votes_check` check (`votes` >= 0)) comment = 'Blog posts'",
         "alter table `posts` add unique `posts_slug_unique`(`slug`)",
         "alter table `posts` add index `posts_user_id_published_at_index`(`user_id`, `published_at`)",
     ];
@@ -121,7 +139,7 @@ fn creating_a_table_compiles_for_mysql_and_mariadb() {
 #[cfg(feature = "database-mysql")]
 #[test]
 fn mysql_options_apply_to_created_tables() {
-    let change = |db: AnyConnection| {
+    let change = |db: Connection| {
         sql(&db.schema().create("events", |table| {
             table.id();
             table.json("payload").default(db::raw!("json_object()"));
@@ -160,7 +178,7 @@ fn types(table: &mut Blueprint) {
     table.timestamp("p");
     table.time("q");
     table.time_tz("r");
-    table.timestamp("s");
+    table.timestamp_tz("s");
     table.year("t");
     table.binary("u");
     table.binary("v").length(16);
@@ -191,16 +209,72 @@ fn column_types_compile_for_postgres() {
     assert_eq!(
         sql(&postgres().schema().create("types", types)),
         [
-            r#"create table "types" ("a" serial not null primary key, "b" smallint not null, "c" smallint not null, "d" integer not null, "e" bigint not null, "f" float(53) not null, "g" double precision not null, "h" char(2) not null, "i" text not null, "j" text not null, "k" text not null, "l" varchar(255) check ("l" in (E'x', E'y')) not null, "m" jsonb not null, "n" date not null, "o" timestamp(3) without time zone not null, "p" timestamp(6) without time zone not null, "q" time(6) without time zone not null, "r" time(6) with time zone not null, "s" timestamp(6) without time zone not null, "t" integer not null, "u" bytea not null, "v" bytea not null, "w" uuid not null, "x" varchar(26) not null, "y" varchar(45) not null, "z" varchar(17) not null, "aa" uuid not null, "ab" bytea not null, "taggable_type" varchar(255) not null, "taggable_id" bigint not null, "remember_token" varchar(100) null)"#,
+            r#"create table "types" ("a" serial not null primary key, "b" smallint not null, "c" smallint not null, "d" integer not null, "e" bigint not null, "f" float(53) not null, "g" double precision not null, "h" char(2) not null, "i" text not null, "j" text not null, "k" text not null, "l" varchar(255) check ("l" in (E'x', E'y')) not null, "m" jsonb not null, "n" date not null, "o" timestamp(3) without time zone not null, "p" timestamp(6) without time zone not null, "q" time(6) without time zone not null, "r" time(6) with time zone not null, "s" timestamp(6) with time zone not null, "t" integer not null, "u" bytea not null, "v" bytea not null, "w" uuid not null, "x" varchar(26) not null, "y" inet not null, "z" varchar(17) not null, "aa" uuid not null, "ab" bytea not null, "taggable_type" varchar(255) not null, "taggable_id" bigint not null, "remember_token" varchar(100) null)"#,
             r#"create index "types_taggable_type_taggable_id_index" on "types" ("taggable_type", "taggable_id")"#,
         ]
+    );
+}
+
+#[cfg(all(feature = "database-postgres", feature = "database-mysql"))]
+#[test]
+fn raw_columns_write_their_type_into_the_statement() {
+    let change = |table: &mut Blueprint| {
+        table.raw_column("path", "varchar(40)").nullable();
+        table.raw_column("code", "varchar(8)").default("none").change();
+    };
+
+    assert_eq!(
+        sql(&postgres().schema().alter("posts", change)),
+        [
+            r#"alter table "posts" add column "path" varchar(40) null"#,
+            r#"alter table "posts" alter column "code" type varchar(8), alter column "code" set not null, alter column "code" drop default, alter column "code" set default E'none'"#,
+            r#"comment on column "posts"."code" is null"#,
+        ]
+    );
+    assert_eq!(
+        sql(&mysql().schema().alter("posts", change)),
+        [
+            "alter table `posts` add `path` varchar(40) null",
+            "alter table `posts` modify `code` varchar(8) not null default _utf8mb4 X'6e6f6e65'",
+        ]
+    );
+    assert_eq!(
+        sql(&sqlite().schema().create("posts", |table| {
+            table.raw_column("path", "varchar(40)");
+        })),
+        ["create table `posts` (`path` varchar(40) not null)"]
+    );
+}
+
+#[cfg(feature = "database-postgres")]
+#[test]
+fn timestamps_with_a_time_zone_compile_for_postgres() {
+    assert_eq!(
+        sql(&postgres().schema().create("events", |table| {
+            table.timestamps_tz().precision(3);
+            table.soft_deletes_tz();
+        })),
+        [
+            r#"create table "events" ("created_at" timestamp(3) with time zone null, "updated_at" timestamp(3) with time zone null, "deleted_at" timestamp(6) with time zone null)"#,
+        ]
+    );
+}
+
+#[test]
+fn timestamps_with_a_time_zone_are_timestamps_on_sqlite() {
+    assert_eq!(
+        sql(&sqlite().schema().create("events", |table| {
+            table.timestamps_tz();
+            table.soft_deletes_tz();
+        })),
+        ["create table `events` (`created_at` datetime null, `updated_at` datetime null, `deleted_at` datetime null)"]
     );
 }
 
 #[cfg(feature = "database-mysql")]
 #[test]
 fn column_types_compile_for_mysql_and_mariadb() {
-    // MariaDB has a `uuid` type, and MySQL stores UUIDs as text.
+    // MariaDB has a `uuid` type, and MySQL stores UUIDs as text...
     let expected = |uuid: &str| {
         vec![
             format!(
@@ -305,7 +379,7 @@ fn changing_columns_compiles_for_postgres() {
         sql(&postgres().schema().alter("users", changed_columns)),
         [
             r#"alter table "users" alter column "name" type varchar(50), alter column "name" drop not null, alter column "name" drop default"#,
-            r#"alter table "users" alter column "votes" type integer, alter column "votes" set not null, alter column "votes" set default 5"#,
+            r#"alter table "users" alter column "votes" type integer, alter column "votes" set not null, alter column "votes" drop default, alter column "votes" set default 5"#,
             r#"comment on column "users"."name" is null"#,
             r#"comment on column "users"."votes" is E'Up minus down'"#,
         ]
@@ -617,7 +691,7 @@ fn sqlite_has_no_vectors() {
 
 #[test]
 fn tables_drop_and_rename() {
-    let changes = |db: AnyConnection| {
+    let changes = |db: Connection| {
         [
             sql(&db.schema().drop("flights")),
             sql(&db.schema().drop_if_exists("analytics.flights")),
@@ -726,7 +800,7 @@ fn mysql_comments_and_mariadb_expressions_reject_backslashes() {
 
 /// Create, change, inspect, and drop tables on a real database. The tables start with `sb_`, and
 /// the contract drops them first, so it can run again on the same database.
-async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
+async fn execution_contract(db: Connection) -> laravel::Result<()> {
     let driver = db.driver();
     for table in ["sb_comments", "sb_articles", "sb_posts", "sb_users"] {
         db.schema().drop_if_exists(table).await?;
@@ -852,7 +926,7 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
         (&["user_id".to_owned()][..], "sb_users", &["id".to_owned()][..])
     );
     assert_eq!(key.on_delete, ReferentialAction::Cascade);
-    // MySQL and MariaDB restrict by default, and PostgreSQL and SQLite take no action.
+    // MySQL and MariaDB restrict by default, and PostgreSQL and SQLite take no action...
     assert!(
         matches!(key.on_update, ReferentialAction::NoAction | ReferentialAction::Restrict),
         "{key:?}"
@@ -895,7 +969,7 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
         ),
     }
 
-    // Child rows can come before their parents, and the checks are back on afterwards.
+    // Child rows can come before their parents, and the checks are back on afterwards...
     if driver != Driver::Postgres {
         db.schema()
             .without_foreign_key_constraints(async |_| {
@@ -917,8 +991,8 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
             .is_err(),
         "foreign key checks are on again"
     );
-    // Inside a transaction, such as a seeder's, the callback runs in a savepoint, and PostgreSQL
-    // checks the references it deferred when it ends.
+    // Inside a transaction, such as a seeder's, the callback runs in a savepoint, and PostgreSQL...
+    // checks the references it deferred when it ends...
     {
         db.transaction(async |_| {
             db.schema()
@@ -965,7 +1039,7 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
     posts().filter(col("user_id").eq(900)).delete().await?;
     db.table("sb_users").filter(col("id").eq(900)).delete().await?;
 
-    // SQLite rebuilds `sb_users` to change a column. Dropping the old table mustn't cascade to the post.
+    // SQLite rebuilds `sb_users` to change a column. Dropping the old table mustn't cascade to the post...
     db.schema()
         .alter("sb_users", |table| {
             table.string("name").length(100).nullable().change();
@@ -1017,10 +1091,14 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
     db.schema()
         .alter("sb_users", |table| {
             table.string("nickname").nullable().instant();
+            // A negative default is a literal too, which MySQL adds without copying the table...
+            table.integer("rank").default(-1).instant();
             table.rename_column("motto", "tagline");
             table.rename_index("sb_users_email_unique", "sb_users_mail_unique");
         })
         .await?;
+    let ranks = users().pluck::<i64>("rank").await?;
+    assert!(!ranks.is_empty() && ranks.iter().all(|rank| *rank == -1), "{ranks:?}");
     assert!(db.schema().has_column("sb_users", "tagline").await?);
     assert!(db.schema().has_index("sb_users", "sb_users_mail_unique").await?);
     assert!(!db.schema().has_index("sb_users", "sb_users_email_unique").await?);
@@ -1096,7 +1174,7 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
         );
     }
 
-    // Adding an enumeration value and widening an auto-incrementing key are common changes.
+    // Adding an enumeration value and widening an auto-incrementing key are common changes...
     db.schema().drop_if_exists("sb_tickets").await?;
     db.schema()
         .create("sb_tickets", |table| {
@@ -1121,6 +1199,30 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
         "the new values are still checked"
     );
     assert_eq!(tickets().pluck::<i64>("id").await?, [1, 2]);
+    // So is turning an integer flag into a boolean, whose old default PostgreSQL can't cast to it...
+    db.schema()
+        .alter("sb_tickets", |table| {
+            table.integer("urgent").default(1);
+        })
+        .await?;
+    db.schema()
+        .alter("sb_tickets", |table| {
+            table
+                .boolean("urgent")
+                .default(false)
+                .change()
+                .using(db::raw!("urgent <> 0"));
+        })
+        .await?;
+    tickets().insert(values! { status: "open" }).await?;
+    assert_eq!(tickets().filter(col("urgent").eq(true)).count().await?, 2);
+    assert_eq!(
+        tickets()
+            .filter(col("status").eq("open"))
+            .value::<bool>("urgent")
+            .await?,
+        Some(false)
+    );
 
     db.schema()
         .alter("sb_tickets", |table| {
@@ -1147,7 +1249,7 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
 }
 
 /// Changes in a transaction roll back with it on PostgreSQL and SQLite.
-async fn transaction_contract(db: AnyConnection) -> laravel::Result<()> {
+async fn transaction_contract(db: Connection) -> laravel::Result<()> {
     db.schema().drop_if_exists("sb_tags").await?;
     let failed = db
         .transaction(async |tx| {
@@ -1422,13 +1524,13 @@ async fn vector_columns_run_on_postgres_with_pgvector() -> laravel::Result<()> {
         .await?;
     db.table("sb_documents")
         .insert([
-            values! { embedding: db::vector(&[1.0, 0.0, 0.0]) },
-            values! { embedding: db::vector(&[0.0, 1.0, 0.0]) },
+            values! { embedding: db::vector([1.0, 0.0, 0.0]) },
+            values! { embedding: db::vector([0.0, 1.0, 0.0]) },
         ])
         .await?;
     let nearest: Vec<i64> = db
         .table("sb_documents")
-        .similar_to("embedding", &[0.9, 0.1, 0.0], 0.5)
+        .similar_to("embedding", [0.9, 0.1, 0.0], 0.5)
         .pluck("id")
         .await?;
     assert_eq!(nearest, [1]);
@@ -1456,18 +1558,18 @@ async fn ulid_lookups_use_the_columns_index_on_postgres() -> laravel::Result<()>
             table.ulid("code").unique();
         })
         .await?;
-    let id: ulid::Ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse()?;
+    let id: laravel::str::Ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse()?;
     db.table("sb_ulids").insert(values! { id: id, code: id }).await?;
     assert_eq!(
         db.table("sb_ulids")
             .filter(col("id").eq(id))
-            .value::<ulid::Ulid>("code")
+            .value::<laravel::str::Ulid>("code")
             .await?,
         Some(id)
     );
 
-    // With sequential scans off, the table's size doesn't decide the plan: an index the condition
-    // can use shows as an index condition, and one it can't as a filter.
+    // With sequential scans off, the table's size doesn't decide the plan: an index the condition...
+    // can use shows as an index condition, and one it can't as a filter...
     let plans = db
         .transaction(async |tx| {
             tx.query("SET LOCAL enable_seqscan = off").statement().await?;
@@ -1491,10 +1593,10 @@ async fn ulid_lookups_use_the_columns_index_on_postgres() -> laravel::Result<()>
 
 /// Each column type reads back as its Rust type on every database. Timestamps read as both
 /// `Timestamp` and `DateTime`, whether or not the column stores a time zone.
-async fn column_values_round_trip(db: AnyConnection) -> laravel::Result<()> {
+async fn column_values_round_trip(db: Connection) -> laravel::Result<()> {
     use laravel::numeric::Decimal;
     use laravel::time::Timestamp;
-    use laravel::time::civil::DateTime;
+    use laravel::time::civil::{DateTime, Time};
     use std::net::IpAddr;
 
     db.schema().drop_if_exists("sb_values").await?;
@@ -1504,12 +1606,17 @@ async fn column_values_round_trip(db: AnyConnection) -> laravel::Result<()> {
             table.date_time("starts_at");
             table.timestamp("ends_at");
             table.timestamps();
+            table.timestamp_tz("checked_at");
+            table.time("opens_at");
+            table.time_tz("closes_at");
             table.uuid("token");
             table.ip_address("ip");
+            table.string("legacy_ip").length(45);
             table.mac_address("mac");
         })
         .await?;
     let at: Timestamp = "2026-11-02T13:45:10Z".parse()?;
+    let (opens_at, closes_at): (Time, Time) = ("09:00:00".parse()?, "17:30:00.25".parse()?);
     db.table("sb_values")
         .insert(values! {
             price: "19.99".parse::<Decimal>()?,
@@ -1517,8 +1624,12 @@ async fn column_values_round_trip(db: AnyConnection) -> laravel::Result<()> {
             ends_at: at,
             created_at: at,
             updated_at: at,
+            checked_at: at,
+            opens_at: opens_at,
+            closes_at: closes_at,
             token: "67e55044-10b1-426f-9247-bb680e5fe0c8".parse::<uuid::Uuid>()?,
             ip: "192.168.1.1".parse::<IpAddr>()?,
+            legacy_ip: "2001:db8::1",
             mac: "00:1b:44:11:3a:b7",
         })
         .await?;
@@ -1526,16 +1637,23 @@ async fn column_values_round_trip(db: AnyConnection) -> laravel::Result<()> {
     let civil: DateTime = "2026-11-02T13:45:10".parse()?;
 
     assert_eq!(row().value::<Decimal>("price").await?, Some("19.99".parse()?));
-    for column in ["starts_at", "ends_at", "created_at", "updated_at"] {
+    row().increment("price", "0.20".parse::<Decimal>()?).await?;
+    assert_eq!(row().value::<Decimal>("price").await?, Some("20.19".parse()?));
+    for column in ["starts_at", "ends_at", "created_at", "updated_at", "checked_at"] {
         assert_eq!(row().value::<Timestamp>(column).await?, Some(at), "{column}");
         assert_eq!(row().value::<DateTime>(column).await?, Some(civil), "{column}");
     }
+    assert_eq!(row().value::<Time>("opens_at").await?, Some(opens_at));
+    assert_eq!(row().value::<Time>("closes_at").await?, Some(closes_at));
     assert_eq!(
         row().value::<String>("token").await?.as_deref(),
         Some("67e55044-10b1-426f-9247-bb680e5fe0c8")
     );
     assert_eq!(row().value::<IpAddr>("ip").await?, Some("192.168.1.1".parse()?));
-    assert_eq!(row().value::<String>("ip").await?.as_deref(), Some("192.168.1.1"));
+    assert_eq!(row().value::<IpAddr>("legacy_ip").await?, Some("2001:db8::1".parse()?));
+    if db.driver() != Driver::Postgres {
+        assert_eq!(row().value::<String>("ip").await?.as_deref(), Some("192.168.1.1"));
+    }
     assert_eq!(
         row().value::<String>("mac").await?.as_deref(),
         Some("00:1b:44:11:3a:b7")

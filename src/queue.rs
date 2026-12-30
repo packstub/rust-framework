@@ -64,9 +64,10 @@
 //! worker reports the job's error. A job that can't be decoded doesn't run its `failed` hook or
 //! dispatch events.
 //!
-//! `queue:retry` pushes a failed job back onto its queue with the same ID, all of its tries, and
-//! a fresh `retry_for`. When the retried job succeeds, its chain continues, and its batch stops
-//! counting it as failed. A retried job on an SQS FIFO queue gets a new deduplication ID.
+//! `queue:retry` and [`retry`] push a failed job back onto its queue with the same ID, all of its
+//! tries, and a fresh `retry_for`. When the retried job succeeds, its chain continues, and its
+//! batch stops counting it as failed. A retried job on an SQS FIFO queue gets a new deduplication
+//! ID.
 //!
 //! # Workers
 //!
@@ -97,9 +98,13 @@ pub use laravel_queue::queue::{
     Drivers, Failed, Finally, HEARTBEAT, IntoBatchJob, IntoBatchJobs, IntoJobs, IntoMiddleware, Job, JobId, JobList,
     JobOptions, JobResult, JobTimedOut, JobTypes, LEASE, Middleware, MiddlewareGroup, MissingModels, Next,
     ParseIdError, PendingBatch, PendingBulk, PendingChain, PendingDispatch, Pushed, PushedBatch, QueueFake,
-    QueueManager, QueueSizes, Queueable, Reservation, ReservedJob, Then, batch, bulk, callback, cancel_batch, chain,
-    dispatch, dispatch_sync, events, fake, find_batch, job, manager, middleware,
+    QueueManager, QueueSizes, Queueable, Refused, Reservation, ReservedJob, Then, batch, bulk, callback, cancel_batch,
+    chain, dispatch, dispatch_sync, events, fake, find_batch, job, manager, middleware,
 };
+
+#[cfg(feature = "database")]
+#[doc(inline)]
+pub use laravel_queue::queue::retry;
 
 /// Define a migration's `migrate` function to create the `database` queue driver's tables.
 ///

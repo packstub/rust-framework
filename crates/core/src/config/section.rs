@@ -20,13 +20,10 @@ static DEFAULT_CONFIG: LazyLock<Arc<Config>> = LazyLock::new(Arc::default);
 /// Returns the configuration of the application handling a request, or a default
 /// configuration when neither the request's extensions nor the active context hold one.
 pub fn config_of(extensions: &http::Extensions) -> Arc<Config> {
-    if let Some(config) = extensions.get::<Arc<Config>>() {
-        return Arc::clone(config);
-    }
-    if let Some(context) = crate::context::Context::current() {
-        return Arc::clone(crate::context::Internals::config(&context));
-    }
-    Arc::clone(&DEFAULT_CONFIG)
+    crate::context::from_request_or_context(extensions, |context| {
+        Arc::clone(crate::context::Internals::config(context))
+    })
+    .unwrap_or_else(|| Arc::clone(&DEFAULT_CONFIG))
 }
 
 /// A config section, taken as a handler argument.

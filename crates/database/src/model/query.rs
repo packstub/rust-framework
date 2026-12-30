@@ -8,12 +8,14 @@ use futures_util::TryStreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 
-use super::Loader;
 use super::relation::load_all;
-use super::{Column, ComparableTo, Model, ModelNotFound, QueryTable, Timestamps};
+use super::{Column, ComparableTo, InlineColumn, Loader, Model, ModelNotFound, QueryTable, Timestamps};
 use crate::Result;
-use crate::db::{AnyRow, Builder, ColumnName, Condition, Decode, Expr, ExprKind, IntoColumn, IntoExpr, RowReader, col};
-use crate::db::{On, Source, read};
+use crate::db::{
+    Builder, ColumnName, Condition, Decode, Expr, ExprKind, IntoColumn, IntoExpr, MultipleRecordsFound, On,
+    RecordNotFound, Row, Source, TransactionObserver, TransactionOutcome, col, read,
+};
+use crate::error::ErrorInternals as _;
 use crate::pagination::{CursorPaginator, Paginate, Paginator, SimplePaginator};
 
 /// Returns a new query of `M` on the model's connection.
@@ -33,26 +35,45 @@ pub(crate) fn on<M: Model>() -> On {
     }
 }
 
-/// The connection a model was read from.
+/// The connection a model was read from, and the transaction that last wrote or reloaded it.
 ///
 /// The model's writes and the queries of its relations run on the same connection. `#[model]`
 /// adds this value to the struct as a hidden field. It takes no part in comparing, ordering, or
 /// hashing models.
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
-pub struct __Connection(Option<Arc<str>>);
+pub struct __Connection {
+    name: Option<Arc<str>>,
+    synced_in: Option<TransactionObserver>,
+}
 
 impl __Connection {
     #[doc(hidden)]
     pub fn __read_from(name: &Arc<str>) -> Self {
-        Self(Some(Arc::clone(name)))
+        Self {
+            name: Some(Arc::clone(name)),
+            synced_in: None,
+        }
     }
 
     /// Returns the name of the connection the model was read from, or `None` when the model came
     /// from the default connection.
     #[doc(hidden)]
     pub fn name(&self) -> Option<&str> {
-        self.0.as_deref()
+        self.name.as_deref()
+    }
+
+    /// Records the transaction or savepoint that wrote or reloaded the model, if any.
+    pub(super) fn set_synced_in(&mut self, transaction: Option<TransactionObserver>) {
+        self.synced_in = transaction;
+    }
+
+    /// Returns whether the model may hold values that a rollback took out of its row.
+    pub(super) fn rolled_back(&self) -> bool {
+        self.synced_in
+            .as_ref()
+            .and_then(TransactionObserver::outcome)
+            .is_some_and(|outcome| outcome != TransactionOutcome::Committed)
     }
 
     /// Moves `query`, a query of a related model, onto this connection.
@@ -60,7 +81,7 @@ impl __Connection {
     /// A query that names its own connection, as a related model's `#[model(connection)]` does,
     /// keeps it.
     pub(crate) fn relate<N>(&self, mut query: Builder<N>) -> Builder<N> {
-        if let (Some(name), On::Default) = (&self.0, &query.on) {
+        if let (Some(name), On::Default) = (&self.name, &query.on) {
             query.on = On::Named(name.to_string());
         }
         query
@@ -71,12 +92,12 @@ impl __Connection {
 /// their writes go to the same connection.
 #[doc(hidden)]
 pub fn __is<M: Model>(model: &M, other: &M) -> bool {
-    let connection = |model: &M| model.__connection().name().or(M::META.connection).map(str::to_owned);
-    let same_connection = match (connection(model), connection(other)) {
+    let left = model.__connection().name().or(M::META.connection);
+    let right = other.__connection().name().or(M::META.connection);
+    let same_connection = match (left, right) {
         (Some(name), Some(other)) => name == other,
         (None, None) => true,
-        // A model that a cache or a request deserialized doesn't know its connection, so its writes
-        // go to the default one...
+        // A deserialized model doesn't know its connection, so its writes go to the default...
         (Some(name), None) | (None, Some(name)) => name == crate::db::manager().default_connection_name(),
     };
     same_connection && M::META.key.get(model) == M::META.key.get(other)
@@ -118,7 +139,7 @@ pub(crate) fn table_of<M: Model>() -> Builder {
 /// and reloads.
 pub fn query_of<M: Model>(model: &M) -> Builder<M> {
     let mut query = __query::<M>();
-    if let Some(name) = &model.__connection().0 {
+    if let Some(name) = &model.__connection().name {
         query.on = On::Named(name.to_string());
     }
     query
@@ -128,9 +149,10 @@ pub fn query_of<M: Model>(model: &M) -> Builder<M> {
 async fn loaded<M>(
     loaders: Vec<Arc<dyn Loader<M>>>,
     mut models: Vec<M>,
+    use_write_connection: bool,
     location: &'static Location<'static>,
 ) -> Result<Vec<M>> {
-    load_all(&loaders, &mut models, location).await?;
+    load_all(&loaders, &mut models, use_write_connection, location).await?;
     Ok(models)
 }
 
@@ -188,16 +210,11 @@ impl<M: Model> Builder<M> {
     #[track_caller]
     pub fn get(&self) -> impl Future<Output = Result<Vec<M>>> + Send + use<M> {
         let location = self.call_site();
-        let loaders = self.eager.clone();
-        let rows = self.model_rows().rows();
+        let query = self.clone();
         async move {
-            let (rows, reader) = rows.await?;
-            let mut models = Vec::with_capacity(rows.len());
-            for row in &rows {
-                models.push(reader.read(row)?);
-            }
-
-            loaded(loaders, models, location).await
+            let (query, plan) = prepared_rows(&query, location)?;
+            let (rows, reader) = query.rows().await?;
+            plan.many(rows, |row| reader.read(row)).await
         }
     }
 
@@ -279,27 +296,19 @@ impl<M: Model> Builder<M> {
     #[track_caller]
     pub fn cursor_paginate(&self, per_page: u64) -> Paginate<CursorPaginator<M>> {
         let location = self.call_site();
-        let loaders = self.eager.clone();
         let mut query = self.clone().called_at(location);
         if query.select.order_by.is_empty() {
             query.select.order_by.push(M::META.key.asc());
         }
         select_joined_orders::<M>(&mut query);
         let connection = query.connection_name();
-        crate::pagination::cursor_paginate(
-            query,
-            per_page,
-            |page| Box::pin(page.model_rows().into_query().select()),
-            move |rows| {
-                Box::pin(async move {
-                    let models = rows
-                        .iter()
-                        .map(|row| read(row, connection.as_ref()))
-                        .collect::<Result<Vec<_>>>()?;
-                    loaded(loaders, models, location).await
-                })
-            },
-        )
+
+        crate::pagination::cursor_paginate(query, per_page, move |page| {
+            let (rows, plan) = prepared_rows(&page, location)?;
+            let map = move |rows| plan.many(rows, move |row| read(row, connection.as_ref()));
+
+            Ok((rows, map))
+        })
     }
 
     /// Returns the first matching model, or `None` when no row matches.
@@ -310,16 +319,21 @@ impl<M: Model> Builder<M> {
     /// can't be read into the model.
     #[track_caller]
     pub fn first(&self) -> impl Future<Output = Result<Option<M>>> + Send + use<M> {
-        let location = self.call_site();
-        first_model(self.model_rows().first_row(), self.eager.clone(), location)
+        self.clone().into_first()
     }
 
     /// [`Self::first`], taking this query instead of copying it.
     #[track_caller]
-    fn into_first(mut self) -> impl Future<Output = Result<Option<M>>> + Send + use<M> {
+    fn into_first(self) -> impl Future<Output = Result<Option<M>>> + Send + use<M> {
         let location = self.call_site();
-        let loaders = std::mem::take(&mut self.eager);
-        first_model(self.into_model_rows().first_row(), loaders, location)
+        async move {
+            let (query, plan) = prepared_rows(&self, location)?;
+            let Some((row, reader)) = query.first_row().await? else {
+                return Ok(None);
+            };
+
+            plan.one(&row, reader.read(&row)?).await.map(Some)
+        }
     }
 
     /// Returns the first matching model, or an error when no row matches.
@@ -465,12 +479,17 @@ impl<M: Model> Builder<M> {
     #[track_caller]
     pub fn sole(&self) -> impl Future<Output = Result<M>> + Send + use<M> {
         let location = self.call_site();
-        let loaders = self.eager.clone();
-        let row = self.model_rows().sole::<M>();
+        let query = self.clone();
         async move {
-            let mut model = row.await?;
-            load_all(&loaders, std::slice::from_mut(&mut model), location).await?;
-            Ok(model)
+            let (mut query, plan) = prepared_rows(&query, location)?;
+            query.select.limit = Some(query.select.limit.unwrap_or(2).min(2));
+            let (rows, reader) = query.rows().await?;
+
+            match rows.as_slice() {
+                [] => Err(crate::Error::from(RecordNotFound).at(location)),
+                [row] => plan.one(row, reader.read(row)?).await,
+                _ => Err(crate::Error::from(MultipleRecordsFound).at(location)),
+            }
         }
     }
 
@@ -496,21 +515,95 @@ impl<M: Model> Builder<M> {
     pub(super) fn model_rows(&self) -> Builder {
         with_model_columns::<M>(self.retyped::<()>())
     }
+}
 
-    /// [`Self::model_rows`], taking this query instead of copying it.
-    fn into_model_rows(self) -> Builder {
-        with_model_columns::<M>(self.into_retyped::<()>())
+/// Selects the model's columns and any aggregates the query can compute inline. The plan
+/// reads those aggregates from each row and loads the remaining relations in separate queries.
+fn prepared_rows<M: Model>(
+    query: &Builder<M>,
+    location: &'static Location<'static>,
+) -> Result<(Builder, HydratePlan<M>)> {
+    let mut rows = query.model_rows().called_at(location);
+    let mut inlined = Vec::new();
+    let mut loaders = Vec::with_capacity(query.eager.len());
+    let mut next_alias = 0usize;
+    for loader in &query.eager {
+        let alias = loop {
+            let candidate = format!("laravel_aggregate_{next_alias}");
+            next_alias += 1;
+            if !M::META.columns.iter().any(|field| field.name == candidate) {
+                break candidate;
+            }
+        };
+        match loader.inline(query, alias, location)? {
+            Some(column) => {
+                rows.select.columns.push(column.selection.clone());
+                inlined.push(column);
+            }
+            None => loaders.push(Arc::clone(loader)),
+        }
+    }
+
+    let plan = HydratePlan {
+        inlined,
+        loaders,
+        use_write_connection: query.uses_write_connection(),
+        location,
+    };
+    Ok((rows, plan))
+}
+
+struct HydratePlan<M> {
+    inlined: Vec<InlineColumn<M>>,
+    loaders: Vec<Arc<dyn Loader<M>>>,
+    use_write_connection: bool,
+    location: &'static Location<'static>,
+}
+
+impl<M> HydratePlan<M> {
+    async fn one(self, row: &Row, mut model: M) -> Result<M> {
+        self.aggregates(row, &mut model)?;
+        load_all(
+            &self.loaders,
+            std::slice::from_mut(&mut model),
+            self.use_write_connection,
+            self.location,
+        )
+        .await?;
+        Ok(model)
+    }
+
+    async fn many(self, rows: Vec<Row>, read: impl Fn(&Row) -> Result<M>) -> Result<Vec<M>> {
+        let mut models = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut model = read(row)?;
+            self.aggregates(row, &mut model)?;
+            models.push(model);
+        }
+
+        loaded(self.loaders, models, self.use_write_connection, self.location).await
+    }
+
+    fn aggregates(&self, row: &Row, model: &mut M) -> Result<()> {
+        for column in &self.inlined {
+            (column.put)(model, row).map_err(|error| error.at(self.location))?;
+        }
+        Ok(())
     }
 }
 
 /// Selects `M`'s columns first in `query`.
 fn with_model_columns<M: Model>(mut query: Builder) -> Builder {
-    // Qualified, because a joined table's columns would replace the model's columns of the same
-    // names, such as `id`. Columns from `add_select` follow the model's.
-    query
-        .select
+    // Qualified, because a joined table's columns would replace the model's columns of the same...
+    // names, such as `id`. Named rather than `table.*`, so a column that a migration adds while...
+    // the application runs doesn't change a statement a connection already prepared, which...
+    // PostgreSQL refuses to run ("cached plan must not change result type")...
+    let table = M::META.table;
+    let columns = M::META
         .columns
-        .insert(0, Expr::qualified(M::META.table, "*").into());
+        .iter()
+        .map(|field| Expr::qualified(table, field.name).into());
+    query.select.columns.splice(0..0, columns);
     query
 }
 
@@ -544,7 +637,7 @@ impl<M: Model> Builder<M> {
         self.loading(self.model_rows().chunk::<M>(size))
     }
 
-    /// Streams pages of `size` models ordered by their integer key.
+    /// Streams pages of `size` models ordered by their key, such as an integer, UUID, or ULID.
     ///
     /// Each page starts after the last key of the previous page, so the pages stay correct when
     /// the loop body updates or deletes rows. The method replaces the query's ordering.
@@ -567,8 +660,7 @@ impl<M: Model> Builder<M> {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Builder::chunk_by_id`], and an error when the key isn't an
-    /// integer.
+    /// Returns the same errors as [`Builder::chunk_by_id`].
     #[track_caller]
     pub fn chunk_by_id(&self, size: u64) -> BoxStream<'static, Result<Vec<M>>> {
         self.loading(self.model_rows().chunk_by_id::<M>(size, M::META.key.expr()))
@@ -624,8 +716,9 @@ impl<M: Model> Builder<M> {
     #[track_caller]
     fn loading(&self, pages: BoxStream<'static, Result<Vec<M>>>) -> BoxStream<'static, Result<Vec<M>>> {
         let loaders = self.eager.clone();
+        let use_write_connection = self.uses_write_connection();
         let location = self.call_site();
-        Box::pin(pages.and_then(move |models| loaded(loaders.clone(), models, location)))
+        Box::pin(pages.and_then(move |models| loaded(loaders.clone(), models, use_write_connection, location)))
     }
 }
 
@@ -638,18 +731,4 @@ fn one_at_a_time<M: Send + 'static>(mut pages: BoxStream<'static, Result<Vec<M>>
             }
         }
     })
-}
-
-/// Reads the row that `row` finds into a model, then loads `loaders`' relations onto it.
-async fn first_model<M: Model>(
-    row: impl Future<Output = Result<Option<(AnyRow, RowReader)>>>,
-    loaders: Vec<Arc<dyn Loader<M>>>,
-    location: &'static Location<'static>,
-) -> Result<Option<M>> {
-    let mut model: Option<M> = match row.await? {
-        Some((row, reader)) => Some(reader.read(&row)?),
-        None => None,
-    };
-    load_all(&loaders, model.as_mut_slice(), location).await?;
-    Ok(model)
 }

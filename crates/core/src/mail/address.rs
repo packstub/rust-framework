@@ -1,4 +1,5 @@
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,11 +25,28 @@ use serde::{Deserialize, Serialize};
 /// ```
 ///
 /// Laravel checks addresses when it renders an email, not when you create them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Address {
     email: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip)]
+    locale: Option<String>,
+}
+
+/// Addresses are equal when their emails and names are, whatever language they prefer.
+impl PartialEq for Address {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.email, &self.name) == (&other.email, &other.name)
+    }
+}
+
+impl Eq for Address {}
+
+impl Hash for Address {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (&self.email, &self.name).hash(state);
+    }
 }
 
 impl Address {
@@ -37,6 +55,7 @@ impl Address {
         Self {
             email: email.into(),
             name: None,
+            locale: None,
         }
     }
 
@@ -45,6 +64,28 @@ impl Address {
     #[must_use]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Sets the language that the person at this address prefers, such as `es`.
+    ///
+    /// Email sent to the address with [`mail::to`](crate::mail::to) or a notification is built in
+    /// this language, unless the send chooses one with `locale`.
+    ///
+    /// ```
+    /// use laravel::mail::Address;
+    ///
+    /// struct User { email: String, locale: String }
+    ///
+    /// impl From<&User> for Address {
+    ///     fn from(user: &User) -> Self {
+    ///         Address::new(&user.email).with_locale(&user.locale)
+    ///     }
+    /// }
+    /// ```
+    #[must_use]
+    pub fn with_locale(mut self, locale: impl Into<String>) -> Self {
+        self.locale = Some(locale.into());
         self
     }
 
@@ -60,20 +101,26 @@ impl Address {
         self.name.as_deref()
     }
 
-    /// The address with an international domain in its ASCII form, as `user@xn--bcher-kva.de`,
-    /// which providers and MIME headers accept.
-    #[doc(hidden)]
+    /// Returns the language the person at this address prefers, or `None` when the address doesn't
+    /// say.
     #[must_use]
-    pub fn into_ascii(mut self) -> Self {
-        if let Some((local, domain)) = self.email.rsplit_once('@')
-            && let Ok(ascii) = idna::domain_to_ascii(domain)
-            && ascii != domain
-        {
-            self.email = format!("{local}@{ascii}");
-        }
-
-        self
+    pub fn locale(&self) -> Option<&str> {
+        self.locale.as_deref()
     }
+}
+
+/// The address with an international domain in its ASCII form, as `user@xn--bcher-kva.de`,
+/// which providers and MIME headers accept.
+#[must_use]
+pub fn into_ascii(mut address: Address) -> Address {
+    if let Some((local, domain)) = address.email.rsplit_once('@')
+        && let Ok(ascii) = idna::domain_to_ascii(domain)
+        && ascii != domain
+    {
+        address.email = format!("{local}@{ascii}");
+    }
+
+    address
 }
 
 /// Formats the address as a header value, such as `Taylor Otwell <taylor@laravel.com>`.

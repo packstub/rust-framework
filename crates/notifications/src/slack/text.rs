@@ -51,7 +51,7 @@ pub trait IntoMarkdown {
     fn into_markdown(self) -> Markdown;
 
     /// The value as Slack markdown, formatted by a `markdown!` placeholder's spec, such as
-    /// `{total:.2}`, before it's escaped...
+    /// `{total:.2}`, before it's escaped.
     #[doc(hidden)]
     fn __format(self, format: impl FnOnce(&dyn fmt::Display) -> String) -> Markdown
     where
@@ -93,7 +93,7 @@ impl<T: fmt::Display> IntoMarkdown for T {
     }
 }
 
-/// Escape the three characters Slack reads as markup, as its formatting guide asks...
+/// Escape the three characters Slack reads as markup, as its formatting guide asks.
 pub(super) fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
@@ -138,7 +138,7 @@ pub fn date(timestamp: impl Into<Timestamp>) -> Markdown {
     ))
 }
 
-/// Keep a value from closing the `<..>` it sits in or starting a label...
+/// Keep a value from closing the `<..>` it sits in or starting a label.
 fn link_part(value: &str) -> String {
     value.replace('|', "%7C").replace('<', "%3C").replace('>', "%3E")
 }

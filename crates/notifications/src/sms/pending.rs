@@ -12,6 +12,7 @@ use crate::config::sms::SenderConfig;
 use crate::context::{Context, Internals};
 use crate::queue::{Attempt, Job, JobOptions, Placement, delivery};
 use crate::time::Moment;
+use crate::time::MomentInternals as _;
 
 /// The recipient and sender of a text message that is waiting for its message.
 ///
@@ -198,8 +199,8 @@ impl PendingSms {
     /// Check the message for this recipient and sender.
     pub(crate) fn render(self, context: &Context, message: Message) -> Result<Rendered> {
         let config = &context.config().sms;
-        let sender = self.sender.unwrap_or_else(|| config.default.clone());
-        let sender_from = match config.sender(&sender)? {
+        let sender_name = self.sender.unwrap_or_else(|| config.default.clone());
+        let sender_from = match sender(config, &sender_name)? {
             SenderConfig::Telnyx(telnyx) => telnyx.from.as_deref(),
             SenderConfig::Log => None,
             _ => unreachable!("every SMS sender the configuration defines is handled above"),
@@ -207,7 +208,7 @@ impl PendingSms {
 
         Ok(Rendered {
             sms: message.render(&self.to, sender_from.or(config.from.as_deref()))?,
-            sender,
+            sender: sender_name,
         })
     }
 }
@@ -226,7 +227,7 @@ impl Rendered {
             recording.record(self.sender, Delivery::Sent(self.sms));
             return Ok(SentSms::default());
         }
-        let sender = context.config().sms.sender(&self.sender)?;
+        let sender = sender(&context.config().sms, &self.sender)?;
 
         super::deliver(&self.sender, sender, &self.sms).await
     }
@@ -256,7 +257,7 @@ impl Rendered {
             sender: self.sender,
             sms: self.sms.encrypt()?,
         };
-        delivery::dispatch(job, display_name, connection, queue, placement.delay).await
+        delivery::dispatch(job, display_name, connection, queue, placement.delay, None).await
     }
 }
 
@@ -291,10 +292,26 @@ impl Job for Deliver {
     async fn handle(self, attempt: &Attempt) -> Result<()> {
         let sms = Sms::decrypt(&self.sms)?;
         let config = crate::config();
-        let sender = config.sms.sender(&self.sender)?;
+        let sender = sender(&config.sms, &self.sender)?;
 
         delivery::settle(attempt, super::deliver(&self.sender, sender, &sms).await)
     }
 }
 
 inventory::submit! { crate::queue::__Registration::new::<Deliver>() }
+
+/// Decrypt a queued text message sealed by [`Deliver`], using the current key or a previous key.
+///
+/// # Errors
+///
+/// Fails when the payload can't be decrypted or deserialized.
+pub fn decrypt(payload: &str) -> Result<Sms> {
+    Sms::decrypt(payload)
+}
+
+fn sender<'a>(config: &'a crate::config::sms::Sms, name: &str) -> Result<&'a SenderConfig> {
+    config
+        .senders
+        .get(name)
+        .ok_or_else(|| crate::error::fail(format!("SMS sender `{name}` isn't defined")))
+}

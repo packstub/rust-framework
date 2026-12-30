@@ -3,7 +3,7 @@
 //! Use these macros through the `laravel` crate, which re-exports and documents them:
 //!
 //! - `laravel::db::{query!, raw!, migrations!, schema!, seeder, FromRow, Json, Enum, Newtype, Embed}`
-//! - `laravel::cache::tables!`, `laravel::feature::table!`, `laravel::queue::tables!`,
+//! - `laravel::auth::tokens_table!`, `laravel::cache::tables!`, `laravel::feature::table!`, `laravel::queue::tables!`,
 //!   `laravel::session::table!`, and `laravel::workflow::tables!`
 
 mod binding;
@@ -72,6 +72,11 @@ pub fn queue_tables(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn session_table(input: TokenStream) -> TokenStream {
     expand(input, |Nothing| Ok(tables::session()))
+}
+
+#[proc_macro]
+pub fn tokens_table(input: TokenStream) -> TokenStream {
+    expand(input, |Nothing| Ok(tables::tokens()))
 }
 
 #[proc_macro]

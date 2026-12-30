@@ -6,6 +6,7 @@
 //! matching the database.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -15,8 +16,6 @@ use sha2::{Digest, Sha256};
 
 use super::Searchable;
 use super::config::Search as Settings;
-use std::sync::Arc;
-
 use super::engine::{self, ErasedEngine};
 use super::index::{Document, EMBEDDING_COLUMN, Index, key_json, vector_json};
 use super::semantic;
@@ -24,7 +23,7 @@ use crate::Result;
 use crate::db::{Builder, Values, Vector, col};
 use crate::error::ErrorContext as _;
 use crate::event::{Dispatcher, Event};
-use crate::model::{Created, Deleted, Model, Updated};
+use crate::model::{Created, Deleted, Updated};
 use crate::queue::{Attempt, Job, JobOptions};
 use crate::time::ExactDuration;
 
@@ -193,7 +192,7 @@ impl<M: Searchable> IntoSync<M> for Builder<M> {
 #[derive(Debug)]
 pub struct __Registration {
     index: &'static str,
-    model: fn() -> &'static str,
+    model: &'static str,
     listen: fn(&mut Dispatcher),
     sync_row: fn(Json, Wait) -> BoxFuture<'static, Result<bool>>,
     sync_chunk: fn(Vec<Json>) -> BoxFuture<'static, Result<()>>,
@@ -208,7 +207,7 @@ impl __Registration {
     pub const fn new<M: Searchable>() -> Self {
         Self {
             index: M::__INDEX,
-            model: name::<M>,
+            model: M::META.name,
             listen: listen_to::<M>,
             sync_row: sync_row::<M>,
             sync_chunk: sync_chunk::<M>,
@@ -232,12 +231,12 @@ impl __Registration {
     /// the configured prefix, as the commands print it, or leave it out.
     pub(crate) fn named(name: &str) -> Option<&'static Self> {
         inventory::iter::<Self>.into_iter().find(|registration| {
-            (registration.model)() == name || registration.index == name || registration.index_of().name == name
+            registration.model == name || registration.index == name || registration.index_of().name == name
         })
     }
 
-    pub(crate) fn model(&self) -> &'static str {
-        (self.model)()
+    pub(crate) const fn model(&self) -> &'static str {
+        self.model
     }
 
     /// Index and embed every row that `indexed` returns, after flushing the index when `fresh`.
@@ -254,10 +253,6 @@ impl __Registration {
     pub(crate) fn all() -> impl Iterator<Item = &'static Self> {
         inventory::iter::<Self>.into_iter()
     }
-}
-
-fn name<M: Model>() -> &'static str {
-    M::META.name
 }
 
 /// Sync every searchable model's writes, as the search service provider does.
@@ -279,7 +274,7 @@ pub fn check_registrations() -> Result<()> {
         "#[model(searchable(index = \"..\"))]",
         inventory::iter::<__Registration>
             .into_iter()
-            .map(|registration| (registration.index, (registration.model)())),
+            .map(|registration| (registration.index, registration.model)),
     )
     .map_err(crate::error::fail)
 }
@@ -311,7 +306,8 @@ async fn deleted<M: Searchable>(event: Event<Deleted<M>>) -> Result<()> {
 /// Sync one written row once its transaction commits: inline under its lock, or from a job
 /// debounced by its index and key. A rollback discards the sync.
 ///
-/// The write is already saved, so a sync that fails doesn't fail it: the error is reported, and `search:import` or `search::sync` sends the index the rows it missed.
+/// The write is already saved, so a sync that fails doesn't fail it: the error is reported, and
+/// `search:import` or `search::sync` sends the index the rows it missed.
 async fn changed<M: Searchable>(model: &M) -> Result<()> {
     if muted() {
         return Ok(());
@@ -324,7 +320,7 @@ async fn changed<M: Searchable>(model: &M) -> Result<()> {
                 "the write of `{model}` {key} is saved, but syncing it failed, so the index may be stale; sync the \
                  row again with `search::sync`, or run `search:import {model}`"
             ));
-            crate::report(error);
+            crate::error::report_from_framework(error);
         }
         Ok(())
     })
@@ -445,7 +441,7 @@ async fn embed_rows<M: Searchable>(
     models: &[M],
     documents: &mut [Document],
 ) -> Result<()> {
-    if index.dimensions.is_none() || super::engine::discards() {
+    if index.dimensions.is_none() || engine::discards() {
         return Ok(());
     }
     let mut texts = Vec::new();
@@ -465,7 +461,7 @@ async fn embed_rows<M: Searchable>(
         return Ok(());
     }
 
-    let vectors = semantic::embed(index, M::META.name, "sync", texts).await?;
+    let vectors = semantic::embed(index, "sync", texts, false).await?;
     for (position, vector) in embedded.into_iter().zip(vectors) {
         if in_table {
             store(&models[position], Some(vector)).await?;
@@ -532,6 +528,7 @@ fn import<M: Searchable>(fresh: bool) -> BoxFuture<'static, Result<Imported>> {
                 page = page.filter(M::META.key.expr().gt(last));
             }
             let models = page
+                .unordered()
                 .order_by(M::META.key.expr().asc())
                 .limit(CHUNK as u64)
                 .get()

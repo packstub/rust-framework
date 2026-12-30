@@ -6,7 +6,7 @@ use futures_util::TryStreamExt;
 use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::{ConnectionConfig, Database};
-use laravel::db::{self, AnyConnection, DatabaseManager, Driver, sqlx::Sqlite};
+use laravel::db::{self, AssertSqlSafe, Connection, DatabaseError, DatabaseManager, Driver};
 use laravel::http::{Json, StatusCode};
 use laravel::numeric::Decimal;
 use laravel::routing::Router;
@@ -24,7 +24,7 @@ fn definition(url: impl Into<String>) -> ConnectionConfig {
 }
 
 /// Whether a MySQL connection's server is MariaDB, which supports `INSERT` and `DELETE` with `RETURNING`.
-async fn mariadb(connection: &AnyConnection) -> laravel::Result<bool> {
+async fn mariadb(connection: &Connection) -> laravel::Result<bool> {
     let mariadb = connection
         .query("SELECT VERSION() LIKE '%MariaDB%'")
         .scalar::<i64>()
@@ -32,9 +32,10 @@ async fn mariadb(connection: &AnyConnection) -> laravel::Result<bool> {
     Ok(mariadb == Some(1))
 }
 
-async fn primitive_and_transaction_contract(connection: AnyConnection) -> laravel::Result<()> {
+async fn primitive_and_transaction_contract(connection: Connection) -> laravel::Result<()> {
     row_mapping_contract(&connection).await?;
     temporal_and_decimal_contract(&connection).await?;
+    decimal_zero_scale_contract(&connection).await?;
     json_and_identifier_contract(&connection).await?;
     unsigned_contract(&connection).await?;
     insert_returning_contract(&connection).await?;
@@ -48,7 +49,7 @@ async fn primitive_and_transaction_contract(connection: AnyConnection) -> larave
         Driver::Postgres => "BYTEA",
         _ => "BLOB",
     };
-    connection.query(db::sqlx::AssertSqlSafe(format!(
+    connection.query(AssertSqlSafe(format!(
         "CREATE TEMPORARY TABLE neutral_records (id BIGINT PRIMARY KEY, email TEXT, active BOOLEAN, payload {binary_type}, rating DOUBLE PRECISION, optional_text TEXT)"
     ))).statement().await?;
     let id = 41_i64;
@@ -288,13 +289,13 @@ async fn primitive_and_transaction_contract(connection: AnyConnection) -> larave
         .select()
         .await
         .unwrap_err();
-    assert!(native_error.is::<db::sqlx::Error>());
+    assert!(native_error.is::<DatabaseError>());
     connection.close().await;
 
     Ok(())
 }
 
-async fn row_mapping_contract(connection: &AnyConnection) -> laravel::Result<()> {
+async fn row_mapping_contract(connection: &Connection) -> laravel::Result<()> {
     #[derive(Debug, PartialEq, db::FromRow)]
     struct Record<T> {
         id: T,
@@ -351,11 +352,11 @@ async fn row_mapping_contract(connection: &AnyConnection) -> laravel::Result<()>
         ),
     ] {
         let error = connection
-            .query(db::sqlx::AssertSqlSafe(sql))
+            .query(AssertSqlSafe(sql))
             .select_one_as::<Record<u8>>()
             .await
             .unwrap_err();
-        assert!(error.is::<db::sqlx::Error>());
+        assert!(error.is::<DatabaseError>());
         assert!(format!("{error:#}").contains(message), "{error:#}");
     }
     let mut cursor = connection.query(sql).cursor_as::<Record<i64>>();
@@ -468,7 +469,7 @@ async fn row_mapping_contract(connection: &AnyConnection) -> laravel::Result<()>
 
     struct Manual(i64);
     impl db::FromRow for Manual {
-        fn from_row(row: &db::AnyRow) -> laravel::Result<Self> {
+        fn from_row(row: &db::Row) -> laravel::Result<Self> {
             Ok(Self(row.try_get("id")?))
         }
     }
@@ -484,7 +485,7 @@ async fn row_mapping_contract(connection: &AnyConnection) -> laravel::Result<()>
     Ok(())
 }
 
-async fn typed_returning_contract(connection: &AnyConnection) -> laravel::Result<()> {
+async fn typed_returning_contract(connection: &Connection) -> laravel::Result<()> {
     #[derive(Debug, db::FromRow)]
     struct Record {
         id: i64,
@@ -499,7 +500,7 @@ async fn typed_returning_contract(connection: &AnyConnection) -> laravel::Result
         Driver::Sqlite => "TEXT",
     };
     connection
-        .query(db::sqlx::AssertSqlSafe(format!(
+        .query(AssertSqlSafe(format!(
             "CREATE TEMPORARY TABLE neutral_returned (id INTEGER PRIMARY KEY, label VARCHAR(255), roles {json_type})"
         )))
         .statement()
@@ -651,14 +652,14 @@ async fn typed_returning_contract(connection: &AnyConnection) -> laravel::Result
     Ok(())
 }
 
-async fn insert_returning_contract(connection: &AnyConnection) -> laravel::Result<()> {
+async fn insert_returning_contract(connection: &Connection) -> laravel::Result<()> {
     let identity = match connection.driver() {
         Driver::Postgres => "SERIAL PRIMARY KEY",
         Driver::MySql | Driver::MariaDb => "BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY",
         Driver::Sqlite => "INTEGER PRIMARY KEY",
     };
     connection
-        .query(db::sqlx::AssertSqlSafe(format!(
+        .query(AssertSqlSafe(format!(
             "CREATE TEMPORARY TABLE neutral_insert_ids (id {identity}, label VARCHAR(255) UNIQUE)"
         )))
         .statement()
@@ -730,7 +731,7 @@ async fn insert_returning_contract(connection: &AnyConnection) -> laravel::Resul
     Ok(())
 }
 
-async fn unsigned_contract(connection: &AnyConnection) -> laravel::Result<()> {
+async fn unsigned_contract(connection: &Connection) -> laravel::Result<()> {
     let byte = u8::MAX;
     let short = u16::MAX;
     let integer = u32::MAX;
@@ -789,8 +790,8 @@ async fn unsigned_contract(connection: &AnyConnection) -> laravel::Result<()> {
             .await?
             .unwrap_err();
             assert!(matches!(
-                error.downcast_ref::<db::sqlx::Error>(),
-                Some(db::sqlx::Error::Encode(_))
+                error.downcast_ref::<DatabaseError>(),
+                Some(DatabaseError::Encode(_))
             ));
         }
         tx.rollback().await?;
@@ -825,7 +826,7 @@ enum ContactStatus {
     Active,
 }
 
-async fn bulk_insert_contract(connection: &AnyConnection) -> laravel::Result<()> {
+async fn bulk_insert_contract(connection: &Connection) -> laravel::Result<()> {
     struct Profile {
         email: String,
     }
@@ -845,7 +846,7 @@ async fn bulk_insert_contract(connection: &AnyConnection) -> laravel::Result<()>
     } else {
         "DECIMAL(20,2)"
     };
-    connection.query(db::sqlx::AssertSqlSafe(format!(
+    connection.query(AssertSqlSafe(format!(
         "CREATE TEMPORARY TABLE neutral_bulk (id BIGINT PRIMARY KEY, email TEXT, status TEXT, ip TEXT, amount {decimal}, note TEXT)"
     ))).statement().await?;
     let mut batch = Batch {
@@ -930,8 +931,8 @@ async fn bulk_insert_contract(connection: &AnyConnection) -> laravel::Result<()>
     .await?
     .unwrap_err();
     assert!(matches!(
-        error.downcast_ref::<db::sqlx::Error>(),
-        Some(db::sqlx::Error::Encode(_))
+        error.downcast_ref::<DatabaseError>(),
+        Some(DatabaseError::Encode(_))
     ));
     tx.rollback().await?;
     assert_eq!(
@@ -1140,8 +1141,8 @@ async fn validated_contact_contract(definition: ConnectionConfig) -> laravel::Re
             .await?
             .unwrap_err();
         assert!(matches!(
-            error.downcast_ref::<db::sqlx::Error>(),
-            Some(db::sqlx::Error::Encode(_))
+            error.downcast_ref::<DatabaseError>(),
+            Some(DatabaseError::Encode(_))
         ));
     }
     tx.rollback().await?;
@@ -1170,7 +1171,7 @@ async fn validated_payment_contract(definition: ConnectionConfig) -> laravel::Re
         Driver::MySql | Driver::MariaDb => "DECIMAL(60,30)",
         Driver::Sqlite => "TEXT",
     };
-    connection.query(db::sqlx::AssertSqlSafe(format!(
+    connection.query(AssertSqlSafe(format!(
         "CREATE TEMPORARY TABLE neutral_payments (id BIGINT PRIMARY KEY, amount {decimal}, optional_amount {decimal}, quantity BIGINT, optional_quantity BIGINT)"
     ))).statement().await?;
     for (id, body) in [
@@ -1239,7 +1240,7 @@ async fn validated_payment_contract(definition: ConnectionConfig) -> laravel::Re
     Ok(())
 }
 
-async fn json_and_identifier_contract(connection: &AnyConnection) -> laravel::Result<()> {
+async fn json_and_identifier_contract(connection: &Connection) -> laravel::Result<()> {
     #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, db::Json)]
     struct Preferences {
         theme: String,
@@ -1247,7 +1248,7 @@ async fn json_and_identifier_contract(connection: &AnyConnection) -> laravel::Re
     }
     struct User {
         id: uuid::Uuid,
-        ulid: ulid::Ulid,
+        ulid: laravel::str::Ulid,
         preferences: Preferences,
         roles: Vec<String>,
     }
@@ -1261,7 +1262,7 @@ async fn json_and_identifier_contract(connection: &AnyConnection) -> laravel::Re
         Driver::MySql | Driver::MariaDb => ("VARCHAR(36)", "JSON"),
         Driver::Sqlite => ("TEXT", "TEXT"),
     };
-    connection.query(db::sqlx::AssertSqlSafe(format!(
+    connection.query(AssertSqlSafe(format!(
         "CREATE TEMPORARY TABLE neutral_json (id {uuid_type}, ulid VARCHAR(26), preferences {json_type}, roles {json_type})"
     ))).statement().await?;
     let mut user = User {
@@ -1284,7 +1285,15 @@ async fn json_and_identifier_contract(connection: &AnyConnection) -> laravel::Re
         .await?
         .unwrap();
     assert_eq!(row.try_get::<uuid::Uuid>("id")?, user.id);
-    assert_eq!(row.try_get::<ulid::Ulid>("ulid")?, user.ulid);
+    assert_eq!(row.try_get::<laravel::str::Ulid>("ulid")?, user.ulid);
+    assert_eq!(row.try_get::<String>("ulid")?, "01arz3ndektsv4rrffq69g5fav");
+    let uppercase = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    assert_eq!(
+        db::query!(connection, "SELECT {uppercase}")
+            .scalar::<laravel::str::Ulid>()
+            .await?,
+        Some(user.ulid)
+    );
     assert_eq!(row.try_get::<db::Json<Preferences>>("preferences")?.0, user.preferences);
     assert_eq!(row.try_get::<Preferences>("preferences")?, user.preferences);
     assert_eq!(
@@ -1331,7 +1340,7 @@ async fn json_and_identifier_contract(connection: &AnyConnection) -> laravel::Re
     let sql_null = None::<Vec<String>>;
     let null_struct = None::<Preferences>;
     let null_uuid = None::<uuid::Uuid>;
-    let null_ulid = None::<ulid::Ulid>;
+    let null_ulid = None::<laravel::str::Ulid>;
     let row = db::query!(
         connection,
         "SELECT {json_null}, {sql_null}, {null_struct}, {null_uuid}, {null_ulid}"
@@ -1346,7 +1355,7 @@ async fn json_and_identifier_contract(connection: &AnyConnection) -> laravel::Re
     assert_eq!(row.try_get::<Option<serde_json::Value>>(1_usize)?, None);
     assert_eq!(row.try_get::<Option<db::Json<Preferences>>>(2_usize)?, None);
     assert_eq!(row.try_get::<Option<uuid::Uuid>>(3_usize)?, None);
-    assert_eq!(row.try_get::<Option<ulid::Ulid>>(4_usize)?, None);
+    assert_eq!(row.try_get::<Option<laravel::str::Ulid>>(4_usize)?, None);
     let explicit = db::Json(vec![0_u8, 255]);
     assert_eq!(
         db::query!(connection, "SELECT {explicit}")
@@ -1363,7 +1372,7 @@ async fn json_and_identifier_contract(connection: &AnyConnection) -> laravel::Re
     );
     assert!(
         db::query!(connection, "SELECT {invalid}")
-            .scalar::<ulid::Ulid>()
+            .scalar::<laravel::str::Ulid>()
             .await
             .is_err()
     );
@@ -1390,8 +1399,8 @@ async fn json_and_identifier_contract(connection: &AnyConnection) -> laravel::Re
     .await?
     .unwrap_err();
     assert!(matches!(
-        error.downcast_ref::<db::sqlx::Error>(),
-        Some(db::sqlx::Error::Encode(_))
+        error.downcast_ref::<DatabaseError>(),
+        Some(DatabaseError::Encode(_))
     ));
     assert_eq!(
         tx.query("SELECT COUNT(*) FROM neutral_json").scalar::<i64>().await?,
@@ -1408,13 +1417,64 @@ async fn json_and_identifier_contract(connection: &AnyConnection) -> laravel::Re
     Ok(())
 }
 
-async fn temporal_and_decimal_contract(connection: &AnyConnection) -> laravel::Result<()> {
+async fn decimal_zero_scale_contract(connection: &Connection) -> laravel::Result<()> {
+    let decimal_type = match connection.driver() {
+        Driver::Postgres => "NUMERIC(10,2)",
+        Driver::MySql | Driver::MariaDb => "DECIMAL(10,2)",
+        Driver::Sqlite => "TEXT",
+    };
+    connection
+        .query(AssertSqlSafe(format!(
+            "CREATE TEMPORARY TABLE neutral_balances (id INTEGER PRIMARY KEY, amount {decimal_type} NOT NULL)"
+        )))
+        .statement()
+        .await?;
+    for (id, raw) in [(1, "0.00"), (2, "3.00"), (3, "10.50"), (4, "-0.05")] {
+        let amount: Decimal = raw.parse()?;
+        db::query!(connection, "INSERT INTO neutral_balances VALUES ({id}, {amount})")
+            .insert()
+            .await?;
+    }
+
+    #[derive(db::FromRow, Serialize)]
+    struct Balance {
+        id: i32,
+        amount: Decimal,
+    }
+    let balances = connection
+        .query("SELECT id, amount FROM neutral_balances ORDER BY id")
+        .select_as::<Balance>()
+        .await?;
+    let amounts: Vec<String> = balances.iter().map(|balance| balance.amount.to_string()).collect();
+    assert_eq!(amounts, ["0.00", "3.00", "10.50", "-0.05"]);
+    assert_eq!(
+        serde_json::to_value(&balances)?,
+        json!([
+            {"id": 1, "amount": "0.00"},
+            {"id": 2, "amount": "3.00"},
+            {"id": 3, "amount": "10.50"},
+            {"id": 4, "amount": "-0.05"},
+        ])
+    );
+
+    if connection.driver() != Driver::Sqlite {
+        let difference = connection
+            .query("SELECT amount - amount FROM neutral_balances WHERE id = 2")
+            .scalar::<Decimal>()
+            .await?;
+        assert_eq!(difference.map(|value| value.to_string()).as_deref(), Some("0.00"));
+    }
+
+    Ok(())
+}
+
+async fn temporal_and_decimal_contract(connection: &Connection) -> laravel::Result<()> {
     let (time_type, datetime_type, timestamp_type, decimal_type) = match connection.driver() {
         Driver::Postgres => ("TIME(6)", "TIMESTAMP(6)", "TIMESTAMPTZ(6)", "NUMERIC(60,30)"),
         Driver::MySql | Driver::MariaDb => ("TIME(6)", "DATETIME(6)", "TIMESTAMP(6)", "DECIMAL(60,30)"),
         Driver::Sqlite => ("TEXT", "TEXT", "TEXT", "TEXT"),
     };
-    connection.query(db::sqlx::AssertSqlSafe(format!(
+    connection.query(AssertSqlSafe(format!(
         "CREATE TEMPORARY TABLE neutral_temporal (id INTEGER PRIMARY KEY, day DATE, clock {time_type}, local {datetime_type}, instant {timestamp_type}, amount {decimal_type})"
     ))).statement().await?;
     let day: Date = "2024-02-29".parse()?;
@@ -1519,7 +1579,7 @@ async fn temporal_and_decimal_contract(connection: &AnyConnection) -> laravel::R
         assert_eq!(result?, Some(past));
     }
     let precise: DateTime = "1999-12-31T23:59:59.123456789".parse()?;
-    // Every database stores the bind truncated to the connection's microseconds, where PostgreSQL
+    // Every database stores the bind truncated to the connection's microseconds, where PostgreSQL...
     // would round it and SQLite would keep nanoseconds...
     let expected: DateTime = "1999-12-31T23:59:59.123456".parse()?;
     assert_eq!(
@@ -1581,11 +1641,7 @@ async fn temporal_and_decimal_contract(connection: &AnyConnection) -> laravel::R
             );
         }
         for sql in ["SELECT 1e999", "SELECT -1e999", "SELECT 1e100", "SELECT -1e100"] {
-            let row = connection
-                .query(db::sqlx::AssertSqlSafe(sql))
-                .select_one()
-                .await?
-                .unwrap();
+            let row = connection.query(AssertSqlSafe(sql)).select_one().await?.unwrap();
             assert!(row.try_get::<Timestamp>(0_usize).is_err());
             assert!(row.try_get::<DateTime>(0_usize).is_err());
         }
@@ -1603,6 +1659,24 @@ async fn temporal_and_decimal_contract(connection: &AnyConnection) -> laravel::R
             connection.query("SELECT 0.1").scalar::<Decimal>().await?,
             Some("0.1".parse::<Decimal>()?)
         );
+        for (sql, expected) in [
+            ("SELECT 19.99 + 0.20", "20.19"),
+            ("SELECT 0.1 + 0.2", "0.3"),
+            ("SELECT 19.99 + 0.01", "20"),
+            ("SELECT 0.00001", "0.00001"),
+            ("SELECT -0.0", "0"),
+            ("SELECT 1e20", "100000000000000000000"),
+        ] {
+            let decoded = connection.query(AssertSqlSafe(sql)).scalar::<Decimal>().await?.unwrap();
+            assert_eq!(decoded, expected.parse::<Decimal>()?, "{sql}");
+            assert_eq!(decoded.to_string(), expected, "{sql}");
+        }
+        for sql in ["SELECT 1e999", "SELECT -1e999"] {
+            assert!(
+                connection.query(AssertSqlSafe(sql)).scalar::<Decimal>().await.is_err(),
+                "{sql}"
+            );
+        }
         assert!(
             connection
                 .query("SELECT 'not a decimal'")
@@ -1644,26 +1718,14 @@ async fn neutral_postgres_queries_and_transactions() -> laravel::Result<()> {
         "SELECT '-infinity'::date",
         "SELECT '50000-01-01'::date",
     ] {
-        assert!(
-            connection
-                .query(db::sqlx::AssertSqlSafe(sql))
-                .scalar::<Date>()
-                .await
-                .is_err()
-        );
+        assert!(connection.query(AssertSqlSafe(sql)).scalar::<Date>().await.is_err());
     }
     for sql in [
         "SELECT 'infinity'::timestamp",
         "SELECT '-infinity'::timestamp",
         "SELECT '294000-01-01'::timestamp",
     ] {
-        assert!(
-            connection
-                .query(db::sqlx::AssertSqlSafe(sql))
-                .scalar::<DateTime>()
-                .await
-                .is_err()
-        );
+        assert!(connection.query(AssertSqlSafe(sql)).scalar::<DateTime>().await.is_err());
     }
     assert!(
         connection
@@ -1710,7 +1772,7 @@ async fn neutral_postgres_queries_and_transactions() -> laravel::Result<()> {
             (1, "152.94".to_string(), 2),
             (2, "99.50".to_string(), 2),
             (3, "2.00".to_string(), 2),
-            (4, "0".to_string(), 2),
+            (4, "0.00".to_string(), 2),
             (5, "-0.05".to_string(), 2),
         ]
     );
@@ -1764,13 +1826,7 @@ async fn neutral_mysql_queries_and_transactions() -> laravel::Result<()> {
         "SELECT CAST('24:00:00' AS TIME(6))",
         "SELECT CAST('25:02:03' AS TIME(6))",
     ] {
-        assert!(
-            connection
-                .query(db::sqlx::AssertSqlSafe(sql))
-                .scalar::<Time>()
-                .await
-                .is_err()
-        );
+        assert!(connection.query(AssertSqlSafe(sql)).scalar::<Time>().await.is_err());
     }
     assert_eq!(
         connection
@@ -1799,7 +1855,6 @@ async fn default_macros_share_typed_pools_capture_identity_and_isolate_scoped_de
         .create();
     let manager = app.resolve::<DatabaseManager>().await;
     let primary = manager.default_connection()?;
-    let typed = primary.typed::<Sqlite>()?;
     for (name, value) in [("primary", 17), ("reporting", 29)] {
         let connection = manager.connection(name)?;
         connection
@@ -1811,7 +1866,7 @@ async fn default_macros_share_typed_pools_capture_identity_and_isolate_scoped_de
             .await?;
     }
     assert_eq!(
-        typed.query("SELECT value FROM records").scalar::<i64>().await?,
+        primary.query("SELECT value FROM records").scalar::<i64>().await?,
         Some(17)
     );
     app.scope(async || {
@@ -1851,7 +1906,7 @@ async fn default_macros_share_typed_pools_capture_identity_and_isolate_scoped_de
         );
         tx.rollback().await?;
         connection.set_record_modification_state(true);
-        assert!(connection.typed::<Sqlite>()?.has_modified_records());
+        assert!(connection.has_modified_records());
         Ok::<_, laravel::Error>(())
     })
     .await?;

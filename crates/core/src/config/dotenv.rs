@@ -70,7 +70,7 @@ pub fn read(path: &Path) -> Result<Option<Vec<(String, String)>>, String> {
 pub unsafe fn export(vars: &[(String, String)]) {
     for (key, value) in vars {
         if std::env::var_os(key).is_none() {
-            // SAFETY: the caller guarantees no other thread reads or writes the environment.
+            // SAFETY: the caller guarantees no other thread reads or writes the environment...
             unsafe { std::env::set_var(key, value) };
         }
     }

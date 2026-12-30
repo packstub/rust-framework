@@ -5,7 +5,7 @@ use std::backtrace::{Backtrace, BacktraceStatus};
 use std::error::Error as StdError;
 use std::fmt;
 use std::panic::Location;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 
@@ -58,7 +58,51 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Clone)]
 pub struct Error(Arc<Inner>);
 
+/// This file's path as compiled, for trimming backtrace-capture frames from stack traces.
+const FILE: &str = file!();
+
+/// One resolved frame from an [`Error`]'s stack trace, returned by [`Error::frames`].
+///
+/// Error reporters can inspect `frames()` to send structured stack traces without parsing
+/// `std::backtrace::Backtrace`'s display output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Frame {
+    /// The demangled function name without rustc's trailing symbol hash, when debug symbols are
+    /// present.
+    pub function: Option<String>,
+    /// The source file path, with Cargo registry and git dependency paths trimmed to their crate
+    /// directory.
+    pub file: Option<String>,
+    /// The 1-based line number in `file`, when debug line info is present.
+    pub line: Option<u32>,
+    /// The 1-based column number in `file`, when available.
+    pub column: Option<u32>,
+    /// Whether this frame belongs to the application's own code rather than the Rust standard
+    /// library, system libraries, Cargo dependencies, or Laravel itself.
+    pub in_app: bool,
+}
+
 const _: () = assert!(size_of::<Error>() == size_of::<usize>());
+
+/// An unresolved backtrace whose frames are resolved lazily once on first inspection.
+pub(crate) struct Trace {
+    unresolved: backtrace::Backtrace,
+    resolved: OnceLock<Vec<Frame>>,
+}
+
+impl Trace {
+    pub(crate) fn capture() -> Arc<Self> {
+        Arc::new(Self {
+            unresolved: backtrace::Backtrace::new_unresolved(),
+            resolved: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn frames(&self) -> &[Frame] {
+        self.resolved.get_or_init(|| resolve_frames(&self.unresolved))
+    }
+}
 
 #[derive(Clone)]
 struct Inner {
@@ -70,7 +114,10 @@ struct Inner {
     location: Option<&'static Location<'static>>,
     /// Whether the error's message already says what its causes say, as a failed query's does.
     states_its_causes: bool,
-    trace: Option<Arc<backtrace::Backtrace>>,
+    trace: Option<Arc<Trace>>,
+    /// Whether the application recovered from the error and reported it itself with
+    /// [`report`](crate::report).
+    handled: bool,
 }
 
 impl Error {
@@ -85,9 +132,7 @@ impl Error {
     where
         E: Into<anyhow::Error>,
     {
-        let mut error = Self::from_error(error);
-        Arc::make_mut(&mut error.0).status = Some(status.into_status_code());
-        error
+        Self::from_error_with_status(Some(status.into_status_code()), error)
     }
 
     /// Creates a `500` error whose message is for developers, such as
@@ -120,15 +165,42 @@ impl Error {
     where
         E: Into<anyhow::Error>,
     {
-        Self(Arc::new(Inner {
+        Self::from_error_with_status(None, error)
+    }
+
+    #[track_caller]
+    fn from_error_with_status<E>(status: Option<StatusCode>, error: E) -> Self
+    where
+        E: Into<anyhow::Error>,
+    {
+        let mut error = Self(Arc::new(Inner {
             inner: Arc::new(error.into()),
             context: Vec::new(),
             type_name: type_name::<E>(),
-            status: None,
+            status,
             headers: None,
             location: Some(Location::caller()),
             states_its_causes: false,
-            trace: wants_trace().then(|| Arc::new(backtrace::Backtrace::new_unresolved())),
+            trace: None,
+            handled: false,
+        }));
+        if wants_trace_for(&error) {
+            Arc::make_mut(&mut error.0).trace = Some(Trace::capture());
+        }
+        error
+    }
+
+    pub(crate) fn from_panic(panic: crate::errors::panic::Panic, trace: Option<Arc<Trace>>) -> Self {
+        Self(Arc::new(Inner {
+            inner: Arc::new(anyhow::Error::new(panic)),
+            context: Vec::new(),
+            type_name: type_name::<crate::errors::panic::Panic>(),
+            status: Some(StatusCode::INTERNAL_SERVER_ERROR),
+            headers: None,
+            location: None,
+            states_its_causes: false,
+            trace,
+            handled: false,
         }))
     }
 
@@ -207,6 +279,10 @@ impl Error {
 
     pub(crate) fn given_status(&self) -> Option<StatusCode> {
         self.0.status
+    }
+
+    pub(crate) fn is_handled(&self) -> bool {
+        self.0.handled
     }
 
     /// Returns the name of the type the error had when it converted into an `Error`, for
@@ -301,15 +377,6 @@ impl Error {
         self.0.location
     }
 
-    #[doc(hidden)]
-    pub fn at(mut self, location: &'static Location<'static>) -> Self {
-        let inner = Arc::make_mut(&mut self.0);
-        inner.location = Some(location);
-        inner.trace = None;
-
-        self
-    }
-
     /// Returns the backtrace captured where the wrapped error was created.
     ///
     /// It returns `None` unless the `RUST_BACKTRACE` or `RUST_LIB_BACKTRACE` environment variable
@@ -319,6 +386,53 @@ impl Error {
         let backtrace = self.0.inner.backtrace();
 
         (backtrace.status() == BacktraceStatus::Captured).then_some(backtrace)
+    }
+
+    /// Returns the structured stack frames captured when this error or panic was created, ordered
+    /// from the most recent call to the oldest. The first frame is the error's origin, the `?` that
+    /// converted it or the line that panicked, when the trace includes it.
+    ///
+    /// Frames are captured automatically in debug mode (`APP_DEBUG=true`) or when
+    /// [`Errors::capture_backtraces(true)`](crate::errors::Errors::capture_backtraces) is enabled,
+    /// and only for server errors (`5xx`) and panics. Client errors such as `abort(404)` or types
+    /// mapped to a `4xx` status never capture a backtrace. Symbols are resolved lazily once on the
+    /// first call.
+    ///
+    /// Release builds need `debug = "line-tables-only"` (or `debug = 1`) under `[profile.release]`
+    /// to populate `file`, `line`, `column`, and `in_app`. When no backtrace was captured (or no
+    /// symbols could be resolved), falls back to a single frame from [`Error::location`] or the
+    /// caught panic's source location when present.
+    #[must_use]
+    pub fn frames(&self) -> Vec<Frame> {
+        let origin = self.origin();
+
+        if let Some(frames) = self.0.trace.as_deref().map(Trace::frames)
+            && !frames.is_empty()
+        {
+            // Frames above the origin belong to recording the trace...
+            let start = origin
+                .and_then(|(raw, line, _)| {
+                    let file = source_path(raw);
+                    frames.iter().position(|frame| {
+                        frame.line == Some(line)
+                            && frame.file.as_deref().is_some_and(|frame_file| {
+                                ends_with_path(frame_file, file) || ends_with_path(file, frame_file)
+                            })
+                    })
+                })
+                .unwrap_or(0);
+            return frames[start..].to_vec();
+        }
+
+        origin.map_or_else(Vec::new, |(raw, line, column)| {
+            vec![Frame {
+                function: None,
+                file: Some(source_path(raw).to_owned()),
+                line: Some(line),
+                column: Some(column),
+                in_app: is_app_source_path(raw),
+            }]
+        })
     }
 }
 
@@ -335,11 +449,12 @@ pub trait ErrorInternals: Sized {
     /// Any response headers attached to the error.
     fn headers(&self) -> Option<&HeaderMap>;
 
-    /// The unresolved debug backtrace captured when the error was created, if any.
-    fn trace(&self) -> Option<&Arc<backtrace::Backtrace>>;
+    /// The file, line, and column where the error began: the `?` that converted it, or the line
+    /// that panicked.
+    fn origin(&self) -> Option<(&str, u32, u32)>;
 
-    /// Replace the error's unresolved debug backtrace.
-    fn set_trace(&mut self, trace: Option<Arc<backtrace::Backtrace>>);
+    /// The resolved frames of the backtrace captured when the error was created, if any.
+    fn captured_frames(&self) -> Option<&[Frame]>;
 
     /// The error, with context, as a startup failure: a server error without headers, whatever its status.
     #[must_use]
@@ -353,6 +468,10 @@ pub trait ErrorInternals: Sized {
     /// Clears the error's recorded call site and backtrace.
     #[must_use]
     fn without_location(self) -> Self;
+
+    /// Points the error at `location` and drops its backtrace.
+    #[must_use]
+    fn at(self, location: &'static Location<'static>) -> Self;
 
     /// Points the error at `location`, the application's call that returned it, and keeps the
     /// error's backtrace for the debug page's application frame.
@@ -385,12 +504,18 @@ impl ErrorInternals for Error {
         self.0.headers.as_deref()
     }
 
-    fn trace(&self) -> Option<&Arc<backtrace::Backtrace>> {
-        self.0.trace.as_ref()
+    fn origin(&self) -> Option<(&str, u32, u32)> {
+        if let Some(location) = self.location() {
+            return Some((location.file(), location.line(), location.column()));
+        }
+
+        let location = self.downcast_ref::<crate::errors::panic::Panic>()?.location()?;
+
+        Some((&location.file, location.line, location.column))
     }
 
-    fn set_trace(&mut self, trace: Option<Arc<backtrace::Backtrace>>) {
-        Arc::make_mut(&mut self.0).trace = trace;
+    fn captured_frames(&self) -> Option<&[Frame]> {
+        self.0.trace.as_deref().map(Trace::frames)
     }
 
     fn for_boot(self, context: impl fmt::Display) -> Self {
@@ -411,6 +536,14 @@ impl ErrorInternals for Error {
     fn without_location(mut self) -> Self {
         let inner = Arc::make_mut(&mut self.0);
         inner.location = None;
+        inner.trace = None;
+
+        self
+    }
+
+    fn at(mut self, location: &'static Location<'static>) -> Self {
+        let inner = Arc::make_mut(&mut self.0);
+        inner.location = Some(location);
         inner.trace = None;
 
         self
@@ -529,21 +662,222 @@ impl fmt::Display for Error {
     }
 }
 
-/// Whether a new error or panic records its backtrace for the debug page. Recording costs
-/// microseconds, and only a rendered error resolves its frames.
+/// Whether a new panic records its backtrace for the debug page or error reporters. Recording an
+/// unresolved backtrace costs a few microseconds, and symbols are resolved lazily once on first
+/// inspection via [`Error::frames`].
 pub(crate) fn wants_trace() -> bool {
-    crate::context::Context::current().is_some_and(|context| context.config().app.debug)
+    crate::context::Context::current()
+        .is_some_and(|context| context.config().app.debug || context.reporter().capture_backtraces())
+}
+
+/// Whether `error` records its backtrace. Expected client errors (explicit, derived, or mapped
+/// with `errors.status`) and ignored production errors never pay for a stack walk.
+fn wants_trace_for(error: &Error) -> bool {
+    if error.given_status().is_some_and(|status| !status.is_server_error()) {
+        return false;
+    }
+
+    crate::context::Context::current().is_some_and(|context| {
+        let debug = context.config().app.debug;
+        let reporter = context.reporter();
+        if !debug && !reporter.capture_backtraces() {
+            return false;
+        }
+        if !reporter.status_of(error).0.is_server_error() {
+            return false;
+        }
+        debug || !reporter.is_ignored(error)
+    })
+}
+
+fn resolve_frames(trace: &backtrace::Backtrace) -> Vec<Frame> {
+    let mut resolved = trace.clone();
+    resolved.resolve();
+
+    let mut frames = Vec::new();
+    let mut recording = true;
+    for symbol in resolved.frames().iter().flat_map(backtrace::BacktraceFrame::symbols) {
+        let raw_file = symbol.filename().map(|path| path.to_string_lossy().into_owned());
+        // Alternate display strips rustc's per-build `::h...` hash so error trackers group frames cleanly...
+        let function = symbol.name().map(|name| format!("{name:#}"));
+        if raw_file.is_none() && function.is_none() {
+            continue;
+        }
+        let file = raw_file.as_deref().map(|path| source_path(path).to_owned());
+        if recording && records_the_trace(raw_file.as_deref(), file.as_deref(), function.as_deref()) {
+            continue;
+        }
+        recording = false;
+        let in_app = is_app_frame(raw_file.as_deref(), function.as_deref());
+        frames.push(Frame {
+            function,
+            file,
+            line: symbol.lineno(),
+            column: symbol.colno(),
+            in_app,
+        });
+    }
+
+    frames
+}
+
+fn capture_files() -> &'static (String, String) {
+    static FILES: OnceLock<(String, String)> = OnceLock::new();
+    FILES.get_or_init(|| (FILE.replace('\\', "/"), crate::errors::panic::FILE.replace('\\', "/")))
+}
+
+fn ends_with_path(path: &str, suffix: &str) -> bool {
+    path == suffix || path.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('/'))
+}
+
+/// Whether a leading frame belongs to capturing the backtrace or Rust's panic machinery rather
+/// than the failing code. Matches by compiled file path too so release builds with inlined short
+/// symbol names still start at the failing frame.
+fn records_the_trace(raw_file: Option<&str>, file: Option<&str>, function: Option<&str>) -> bool {
+    let capture_file = file.is_some_and(|path| path.starts_with("backtrace-"))
+        || raw_file.is_some_and(|path| {
+            let path = path.replace('\\', "/");
+            if path.starts_with("/rustc/") || path.contains("/rustlib/src/") {
+                return true;
+            }
+            let (error_file, panic_file) = capture_files();
+            ends_with_path(&path, error_file) || ends_with_path(&path, panic_file)
+        });
+    let capture_symbol = function.is_some_and(|name| {
+        [
+            "backtrace::",
+            "<backtrace::",
+            "_Unwind_Backtrace",
+            "laravel::error::",
+            "<laravel::error::",
+            "laravel::errors::panic::",
+            "<laravel::errors::panic::",
+            "<alloc::boxed::Box<",
+            "std::panicking::",
+            "core::panicking::",
+            "std::sys::backtrace::",
+            "std::rt::begin_panic",
+            "core::option::expect_failed",
+            "core::result::unwrap_failed",
+            "rust_begin_unwind",
+            "__rustc::rust_begin_unwind",
+            "rust_panic",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    });
+    capture_file || capture_symbol
+}
+
+fn framework_root_prefixes() -> &'static [String] {
+    static PREFIXES: OnceLock<Vec<String>> = OnceLock::new();
+    PREFIXES.get_or_init(|| {
+        let core_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let normalized_manifest = core_manifest.to_string_lossy().replace('\\', "/");
+        // Only treat `../..` as the framework workspace when compiled from its `crates/core` layout...
+        if !ends_with_path(&normalized_manifest, "crates/core") {
+            return Vec::new();
+        }
+
+        let mut roots = Vec::new();
+        if let Some(root) = core_manifest.parent().and_then(std::path::Path::parent) {
+            roots.push(root.to_string_lossy().replace('\\', "/"));
+            if let Ok(canonical) = root.canonicalize() {
+                let canonical = canonical.to_string_lossy().replace('\\', "/");
+                if !roots.contains(&canonical) {
+                    roots.push(canonical);
+                }
+            }
+        }
+
+        roots
+            .into_iter()
+            .flat_map(|root| {
+                let root = root.trim_end_matches('/').to_owned();
+                ["src/", "crates/", "macros/"]
+                    .into_iter()
+                    .map(move |dir| format!("{root}/{dir}"))
+            })
+            .collect()
+    })
+}
+
+fn is_app_frame(raw_file: Option<&str>, function: Option<&str>) -> bool {
+    let Some(raw) = raw_file else {
+        return false;
+    };
+    if function.is_some_and(|name| name.starts_with("laravel::") || name.starts_with("<laravel::")) {
+        return false;
+    }
+    is_app_source_path(raw)
+}
+
+fn is_root_subdir(normalized: &str, dir: &str) -> bool {
+    let relative = format!("{dir}/");
+    if normalized.starts_with(&relative) {
+        return true;
+    }
+    // Strip Docker's common `/usr/src/` prefix so `/usr/src/app/vendor/...` isn't mistaken for `src/`...
+    let rest = normalized.strip_prefix("/usr/src/").unwrap_or(normalized);
+    let segment = format!("/{dir}/");
+    let Some((before, _)) = rest.split_once(&segment) else {
+        return false;
+    };
+    // App modules like `src/vendor/mod.rs` or `src/target/mod.rs` live under `src/`, not at project root...
+    before != "src" && !before.starts_with("src/") && !before.ends_with("/src") && !before.contains("/src/")
+}
+
+fn is_app_source_path(raw: &str) -> bool {
+    let normalized = raw.replace('\\', "/");
+    if normalized.contains("/registry/src/")
+        || normalized.contains("/git/checkouts/")
+        || normalized.starts_with("/rustc/")
+        || normalized.contains("/rustlib/src/")
+        || is_root_subdir(&normalized, "vendor")
+        || is_root_subdir(&normalized, "target")
+        || [
+            "/usr/include/",
+            "/usr/lib/",
+            "/usr/lib64/",
+            "/usr/libexec/",
+            "/usr/share/",
+            "/usr/local/lib/",
+            "/usr/local/include/",
+            "/lib/",
+            "/lib64/",
+            "/build/glibc",
+            "/nix/store/",
+            "/System/",
+            "/Library/",
+            "/Applications/",
+        ]
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
+    {
+        return false;
+    }
+
+    // Exclude the framework's own crates when built as a workspace or path dependency without filesystem I/O...
+    !framework_root_prefixes()
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
 }
 
 /// A source file's path for an error's location. A dependency's path starts at its crate's
-/// directory, or a git dependency's at its checkout, not in the Cargo home that built it.
+/// directory, or a git dependency's at its checkout, not in the Cargo home that built it. On
+/// Windows, the compiler separates the Cargo home's directories with `\`.
 #[doc(hidden)]
 pub fn source_path(file: &str) -> &str {
-    if let Some((_, path)) = file.split_once("/registry/src/") {
-        return path.split_once('/').map_or(path, |(_, crate_path)| crate_path);
+    let after = move |unix: &str, windows: &str| {
+        file.split_once(unix)
+            .or_else(|| file.split_once(windows))
+            .map(|(_, path)| path)
+    };
+    if let Some(path) = after("/registry/src/", r"\registry\src\") {
+        return path.split_once(['/', '\\']).map_or(path, |(_, crate_path)| crate_path);
     }
 
-    file.split_once("/git/checkouts/").map_or(file, |(_, path)| path)
+    after("/git/checkouts/", r"\git\checkouts\").unwrap_or(file)
 }
 
 /// A caller location as `file:line:column`, with the file's [`source_path`].
@@ -557,29 +891,9 @@ pub fn display_location(location: &Location<'_>) -> String {
     )
 }
 
-/// An error's message. SQLx ends a PostgreSQL error's message with the line of PostgreSQL's own
-/// source that raised it, which reads as a line of the query, so it's left out.
+/// An error's display message.
 pub fn message(error: &(dyn StdError + 'static)) -> String {
-    let message = error.to_string();
-    #[cfg(feature = "database-postgres")]
-    {
-        use sqlx::{self, error::DatabaseError, postgres::PgDatabaseError};
-
-        // A SQLx error's source is its boxed database error...
-        let database = error
-            .downcast_ref::<sqlx::Error>()
-            .and_then(sqlx::Error::as_database_error)
-            .or_else(|| error.downcast_ref::<Box<dyn DatabaseError>>().map(|error| &**error));
-        if let Some(line) = database
-            .and_then(|error| error.try_downcast_ref::<PgDatabaseError>())
-            .and_then(PgDatabaseError::line)
-            && let Some(message) = message.strip_suffix(&format!(" at line {line}"))
-        {
-            return message.to_owned();
-        }
-    }
-
-    message
+    error.to_string()
 }
 
 /// Errors' messages joined with `: `. A cause whose message is the last part of the text already,
@@ -789,7 +1103,6 @@ pub fn returned_here<T>(future: impl Future<Output = Result<T>>) -> impl Future<
 pub fn reason(status: StatusCode) -> &'static str {
     match status.as_u16() {
         413 => "Content Too Large",
-        419 => "Page Expired",
         422 => "Unprocessable Content",
         500 => "Server Error",
         _ => status.canonical_reason().unwrap_or("Error"),
@@ -924,8 +1237,16 @@ impl<T> OrAbort<T> for Option<T> {
 /// [`Context`](crate::context::Context), `report` only logs the error.
 #[track_caller]
 pub fn report(error: impl Into<Error>) {
-    let error = error.into();
+    let mut error = error.into();
+    Arc::make_mut(&mut error.0).handled = true;
 
+    report_from_framework(error);
+}
+
+/// Reports an error that Laravel recovered from by itself, such as a failed event listener. Unlike
+/// [`report`], it doesn't mark the error as handled.
+#[doc(hidden)]
+pub fn report_from_framework(error: Error) {
     match crate::context::Context::current() {
         Some(context) => context.report(error),
         None => crate::errors::report::log(&error, false),
@@ -953,16 +1274,72 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_registry_dependency_path_starts_at_the_crate() {
+        assert_eq!(
+            source_path(
+                r"C:\Users\taylor\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\laravel-rust-queue-0.1.6\src\queue\database.rs"
+            ),
+            r"laravel-rust-queue-0.1.6\src\queue\database.rs"
+        );
+    }
+
+    #[test]
+    fn in_app_classification_excludes_dependencies_stdlib_and_framework_crates() {
+        assert!(is_app_source_path("src/http/handlers/orders.rs"));
+        assert!(is_app_source_path("/app/src/http/handlers/orders.rs"));
+        assert!(is_app_source_path("/usr/src/myapp/src/http/handlers/orders.rs"));
+        assert!(is_app_source_path("/app/src/vendor/mod.rs"));
+        assert!(is_app_source_path("/app/src/http/handlers/target/mod.rs"));
+        assert!(is_app_source_path("/usr/src/myapp/src/vendor/orders.rs"));
+        assert!(is_app_source_path(r"C:\app\src\http\handlers\orders.rs"));
+
+        assert!(!is_app_source_path(
+            "/home/taylor/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.0.0/src/task.rs"
+        ));
+        assert!(!is_app_source_path(
+            r"C:\Users\taylor\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\laravel-rust-0.2.0\src\lib.rs"
+        ));
+        assert!(!is_app_source_path(
+            "/home/taylor/.cargo/git/checkouts/rust-framework-abc/1234/crates/core/src/error.rs"
+        ));
+        assert!(!is_app_source_path("/rustc/abc123/library/core/src/panicking.rs"));
+        assert!(!is_app_source_path("/app/vendor/foo/src/lib.rs"));
+        assert!(!is_app_source_path("/usr/src/myapp/vendor/foo/src/lib.rs"));
+        assert!(!is_app_source_path("target/debug/build/app/out/generated.rs"));
+        assert!(!is_app_source_path(
+            "/usr/src/myapp/target/debug/build/app/out/generated.rs"
+        ));
+        assert!(!is_app_source_path("/usr/lib/x86_64-linux-gnu/libc.so.6"));
+        assert!(!is_app_source_path("/lib/x86_64-linux-gnu/libc.so.6"));
+        assert!(!is_app_source_path("/nix/store/abc-glibc/lib/libc.so.6"));
+        assert!(!is_app_source_path("/System/Library/Frameworks/CoreFoundation"));
+        assert!(!is_app_source_path(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/error.rs"
+        )));
+        assert!(!is_app_frame(
+            Some("crates/core/src/error.rs"),
+            Some("laravel::error::Error::msg")
+        ));
+        assert!(!is_app_frame(None, Some("app::http::handlers::orders::show")));
+    }
+
+    #[test]
     fn a_git_dependency_path_starts_at_the_checkout() {
         assert_eq!(
             source_path("/home/taylor/.cargo/git/checkouts/sqlx-5a1b2c3d4e5f6a7b/f00ba12/sqlx-core/src/pool.rs"),
             "sqlx-5a1b2c3d4e5f6a7b/f00ba12/sqlx-core/src/pool.rs"
+        );
+        assert_eq!(
+            source_path(r"C:\Users\taylor\.cargo\git\checkouts\sqlx-5a1b2c3d4e5f6a7b\f00ba12\sqlx-core\src\pool.rs"),
+            r"sqlx-5a1b2c3d4e5f6a7b\f00ba12\sqlx-core\src\pool.rs"
         );
     }
 
     #[test]
     fn an_application_path_is_unchanged() {
         assert_eq!(source_path("src/console/mod.rs"), "src/console/mod.rs");
+        assert_eq!(source_path(r"src\console\mod.rs"), r"src\console\mod.rs");
     }
 
     #[test]

@@ -40,9 +40,11 @@ const QUERY_VALUE: &str = "PlantedQueryValue";
 const CACHED: &str = "PlantedCachedValue";
 const SLACK_VALUE: &str = "PlantedSlackValue";
 const CONTEXT_VALUE: &str = "PlantedContextValue";
+const WEBHOOK_SECRET: &str = "PlantedWebhookSecret";
+const RESPONSE_SECRET: &str = "PlantedResponseSecret";
 const SLACK_SECRET: &str = "slack-signing-secret";
 
-const MARKERS: [&str; 13] = [
+const MARKERS: [&str; 15] = [
     ADDRESS,
     PHONE,
     SUBJECT,
@@ -56,9 +58,11 @@ const MARKERS: [&str; 13] = [
     CACHED,
     SLACK_VALUE,
     CONTEXT_VALUE,
+    WEBHOOK_SECRET,
+    RESPONSE_SECRET,
 ];
 
-/// The fields a framework log line may export, shared with Laravel for Go.
+/// The fields a framework log line may export.
 const EXPORTED_FIELDS: [&str; 34] = [
     "action",
     "asset",
@@ -113,8 +117,27 @@ struct Refund {
 
 #[laravel::slack::action(name = "tests.policy.refund")]
 impl Refund {
-    async fn handle(self, _interaction: &laravel::slack::Interaction) -> laravel::Result<()> {
+    async fn handle(self, interaction: &laravel::slack::Interaction) -> laravel::Result<()> {
+        let _ = interaction.reply("Refunded").await;
+
         Ok(())
+    }
+}
+
+struct PolicySlackTeam(String);
+
+impl laravel::notification::ReceivesSlack for PolicySlackTeam {
+    fn slack_route(&self) -> Option<laravel::slack::Route> {
+        Some(laravel::slack::Route::webhook(&self.0))
+    }
+}
+
+struct PolicySlackNotice;
+
+#[laravel::notification]
+impl PolicySlackNotice {
+    fn slack(&self, _: &PolicySlackTeam) -> laravel::slack::Message {
+        laravel::slack::Message::new("Hi")
     }
 }
 
@@ -129,21 +152,24 @@ impl serde::Serialize for Unserializable {
     }
 }
 
-/// A Slack `block_actions` request for a Refund button whose value no longer decodes, signed with
-/// `SLACK_SECRET`: its body, timestamp, and signature.
-fn stale_slack_click() -> (String, String, String) {
+/// A signed Slack `block_actions` request for `tests.policy.refund`: its body, timestamp, and
+/// signature.
+fn signed_slack_click(value: &serde_json::Value, response_url: Option<&str>) -> (String, String, String) {
     use hmac::{Hmac, KeyInit, Mac};
 
-    let payload = json!({
+    let mut payload = json!({
         "type": "block_actions",
         "user": { "id": "U777", "team_id": "T1" },
         "container": { "type": "message", "channel_id": "C0123", "message_ts": "1.2" },
         "actions": [{
             "type": "button",
             "action_id": "tests.policy.refund#1",
-            "value": json!({ "invoice": SLACK_VALUE }).to_string(),
+            "value": value.to_string(),
         }],
     });
+    if let Some(url) = response_url {
+        payload["response_url"] = json!(url);
+    }
     let body = serde_urlencoded::to_string([("payload", payload.to_string())]).unwrap();
     let timestamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs().to_string();
     let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(SLACK_SECRET.as_bytes()).unwrap();
@@ -154,6 +180,10 @@ fn stale_slack_click() -> (String, String, String) {
         timestamp,
         format!("v0={}", hex::encode(mac.finalize().into_bytes())),
     )
+}
+
+fn stale_slack_click() -> (String, String, String) {
+    signed_slack_click(&json!({ "invoice": SLACK_VALUE }), None)
 }
 
 #[derive(Queueable)]
@@ -176,10 +206,8 @@ impl Exits {
     }
 }
 
-fn sqlite() -> laravel::Result<db::Connection<db::sqlx::Sqlite>> {
-    DatabaseManager::new(&Database::default(), "/tmp")
-        .connect(ConnectionConfig::new("sqlite::memory:"))?
-        .typed::<db::sqlx::Sqlite>()
+fn sqlite() -> laravel::Result<db::Connection> {
+    DatabaseManager::new(&Database::default(), "/tmp").connect(ConnectionConfig::new("sqlite::memory:"))
 }
 
 /// Every traced path, with the planted values. Failures are the point, so they're ignored here and
@@ -203,13 +231,24 @@ async fn plant() -> laravel::Result<&'static str> {
         )
         .with("failing.test/*", client::response().status(500).body(RESPONSE_BODY))
         .with("flaky.test/*", client::sequence().push(503).push(200))
-        .with("search.test/*", client::response().status(200));
+        .with("search.test/*", client::response().status(200))
+        .with("discord.com/*", client::response().status(204))
+        .with(
+            "hooks.slack.com/services/*",
+            client::sequence().push("ok").push(client::failed_connection()),
+        );
 
     let message = || laravel::mail::Message::new().subject(SUBJECT).text(BODY);
     laravel::mail::to(ADDRESS).send(message()).await?;
     let _ = laravel::mail::mailer("resend").to(ADDRESS).send(message()).await;
     laravel::sms::to(PHONE).send(BODY).await?;
     let _ = laravel::sms::to(PHONE).sender("telnyx").send(BODY).await;
+    let _ = client::post(format!("https://discord.com/api/webhooks/1/{WEBHOOK_SECRET}"))
+        .redact_url()
+        .await;
+    let webhook = PolicySlackTeam(format!("https://hooks.slack.com/services/T0/B0/{WEBHOOK_SECRET}"));
+    laravel::notification::to(&webhook).send(PolicySlackNotice).await?;
+    let _ = laravel::notification::to(&webhook).send(PolicySlackNotice).await;
 
     let connection = sqlite()?;
     db::query!(
@@ -222,9 +261,9 @@ async fn plant() -> laravel::Result<&'static str> {
         .insert()
         .await?;
     let literal = format!(r#"select "id" from "orders" where "status" = '{LITERAL}' and "id" > 41"#);
-    connection.query(db::sqlx::AssertSqlSafe(literal)).select().await?;
+    connection.query(db::AssertSqlSafe(literal)).select().await?;
     let missing = format!(r#"select "id" from "missing" where "status" = '{LITERAL}'"#);
-    let _ = connection.query(db::sqlx::AssertSqlSafe(missing)).select().await;
+    let _ = connection.query(db::AssertSqlSafe(missing)).select().await;
 
     // Nested savepoints, and a commit that a deferred foreign key fails, which Laravel rolls back...
     db::query!(
@@ -244,12 +283,10 @@ async fn plant() -> laravel::Result<&'static str> {
 
     #[cfg(feature = "database-postgres")]
     if let Ok(url) = std::env::var("LARAVEL_TEST_POSTGRES_URL") {
-        let postgres = DatabaseManager::new(&Database::default(), "/tmp")
-            .connect(ConnectionConfig::new(url))?
-            .typed::<db::sqlx::Postgres>()?;
+        let postgres = DatabaseManager::new(&Database::default(), "/tmp").connect(ConnectionConfig::new(url))?;
         let _ = db::query!(postgres, "select {CAST}::integer").select().await;
         let _ = postgres
-            .query(db::sqlx::AssertSqlSafe(format!("select '{CAST}'::integer")))
+            .query(db::AssertSqlSafe(format!("select '{CAST}'::integer")))
             .select()
             .await;
     }
@@ -291,7 +328,7 @@ async fn charge() -> laravel::Result<String> {
     let connection = sqlite()?;
     let missing = format!(r#"select "id" from "charges" where "card" = '{LITERAL}'"#);
     connection
-        .query(db::sqlx::AssertSqlSafe(missing))
+        .query(db::AssertSqlSafe(missing))
         .select()
         .await
         .map_err(|error| error.context(format!("charging {ADDRESS}")))?;
@@ -353,6 +390,10 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
     let app = Application::configure()
         .replace_env(Env::from_iter([("LOG_LEVEL", "debug"), ("CACHE_STORE", "memory")]))
         .with_config(|config, _| {
+            config.app.key = Some(laravel::crypt::Encrypter::generate_key(
+                laravel::crypt::Cipher::Aes256Cbc,
+            ));
+            config.queue.default = "sync".into();
             config.mail.add_mailer("resend", Resend::new("re_test"));
             config
                 .sms
@@ -395,23 +436,32 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
         .body(body)
         .await
         .assert_ok();
+    app.scope(async || {
+        let _http = client::fake().with("hooks.slack.com/actions/*", "ok");
+        let response_url = format!("https://hooks.slack.com/actions/T1/1/{RESPONSE_SECRET}");
+        let (body, timestamp, signature) = signed_slack_click(&json!({ "invoice": 42 }), Some(&response_url));
+        app.post("/slack/interactions")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("x-slack-request-timestamp", &timestamp)
+            .header("x-slack-signature", &signature)
+            .body(body)
+            .await
+            .assert_ok();
+    })
+    .await;
     drop(logs);
     let spans = exported.0.lock().unwrap().clone();
 
-    // The leak check: no planted value in any exported name, attribute, event, or status.
-    let leaks: Vec<_> = spans
-        .iter()
-        .flat_map(|span| {
-            let exported = serialize(span);
-            MARKERS
-                .iter()
-                .filter(|marker| exported.contains(*marker))
-                .map(|marker| format!("`{}` exports `{marker}`: {exported}", span.name))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let mut leaks = Vec::new();
+    for span in &spans {
+        let exported = serialize(span);
+        for marker in MARKERS {
+            if exported.contains(marker) {
+                leaks.push(format!("`{}` exports `{marker}`: {exported}", span.name));
+            }
+        }
+    }
 
-    // The conformance check: one row per span type, each exported span matching it.
     let postgres = cfg!(feature = "database-postgres") && std::env::var("LARAVEL_TEST_POSTGRES_URL").is_ok();
     let redis = cfg!(feature = "redis") && std::env::var("LARAVEL_TEST_REDIS_URL").is_ok();
     let mut rows = vec![
@@ -463,17 +513,17 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
         Row::new("BEGIN", SpanKind::Client)
             .has("db.system.name", "sqlite")
             .has("db.operation.name", "BEGIN")
-            .has("db.query.text", "BEGIN"),
+            .has("db.query.text", "BEGIN IMMEDIATE"),
         Row::new("SAVEPOINT", SpanKind::Client)
-            .with("db.query.text", "SAVEPOINT _sqlx_savepoint_1")
+            .with("db.query.text", "SAVEPOINT laravel_savepoint_1")
             .has("db.system.name", "sqlite")
             .has("db.operation.name", "SAVEPOINT"),
-        Row::new("SAVEPOINT", SpanKind::Client).with("db.query.text", "SAVEPOINT _sqlx_savepoint_2"),
+        Row::new("SAVEPOINT", SpanKind::Client).with("db.query.text", "SAVEPOINT laravel_savepoint_2"),
         Row::new("RELEASE", SpanKind::Client)
             .has("db.operation.name", "RELEASE")
-            .has("db.query.text", "RELEASE SAVEPOINT _sqlx_savepoint_2"),
+            .has("db.query.text", "RELEASE SAVEPOINT laravel_savepoint_2"),
         Row::new("ROLLBACK", SpanKind::Client)
-            .with("db.query.text", "ROLLBACK TO SAVEPOINT _sqlx_savepoint_1")
+            .with("db.query.text", "ROLLBACK TO SAVEPOINT laravel_savepoint_1")
             .has("db.operation.name", "ROLLBACK"),
         Row::new("COMMIT", SpanKind::Client)
             .has("db.system.name", "sqlite")
@@ -499,6 +549,17 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
         Row::new("GET", SpanKind::Client)
             .with("server.address", "search.test")
             .has("url.full", "https://search.test/?q=REDACTED&page=REDACTED"),
+        Row::new("POST", SpanKind::Client)
+            .with("server.address", "discord.com")
+            .has("url", "https://discord.com")
+            .has("url.full", "https://discord.com")
+            .has("http.response.status_code", 204),
+        Row::new("POST", SpanKind::Client)
+            .with("server.address", "hooks.slack.com")
+            .without("http.response.status_code")
+            .has("url", "https://hooks.slack.com")
+            .has("url.full", "https://hooks.slack.com")
+            .fails("_OTHER", "_OTHER"),
         Row::new("GET", SpanKind::Client)
             .with("http.response.status_code", 503)
             .has("server.address", "flaky.test")
@@ -594,6 +655,28 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
         mismatches.join("\n")
     );
 
+    let slack_ok: Vec<_> = spans
+        .iter()
+        .filter(|span| {
+            span.name == "POST"
+                && span.span_kind == SpanKind::Client
+                && attribute(span, "server.address") == Some(&Value::from("hooks.slack.com"))
+                && attribute(span, "http.response.status_code") == Some(&Value::from(200))
+        })
+        .collect();
+    assert_eq!(
+        slack_ok.len(),
+        2,
+        "expected 2 successful Slack POST spans (webhook and interaction reply)"
+    );
+    for span in slack_ok {
+        assert_eq!(attribute(span, "url"), Some(&Value::from("https://hooks.slack.com")));
+        assert_eq!(
+            attribute(span, "url.full"),
+            Some(&Value::from("https://hooks.slack.com"))
+        );
+    }
+
     assert!(
         spans
             .iter()
@@ -602,7 +685,7 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
         "only a query's own span records the database's code"
     );
 
-    // Only the application's and the framework's own log lines become span events.
+    // Only the application's and the framework's own log lines become span events...
     let targets: std::collections::BTreeSet<String> = spans
         .iter()
         .flat_map(|span| span.events.iter())
@@ -630,7 +713,7 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
         "the application's own line is exported as written"
     );
 
-    // Framework log lines export only the shared fields, and an error as its summary.
+    // Framework log lines export only the shared fields, and an error as its summary...
     let events: Vec<_> = spans
         .iter()
         .flat_map(|span| span.events.iter().map(move |event| (span, event)))
@@ -829,14 +912,13 @@ fn balanced(text: &str) -> &str {
 
 /// Whether a log macro's arguments carry an error: an `error` field, or `{error}` in its message.
 fn mentions_error(call: &str) -> bool {
-    let words: Vec<&str> = call
-        .split(|character: char| !(character.is_alphanumeric() || character == '_' || character == '{'))
-        .collect();
     let field = call.split([',', '(']).any(|argument| {
-        let argument = argument.trim();
-        let name = argument.trim_start_matches(['%', '?']);
+        let name = argument.trim().trim_start_matches(['%', '?']);
         name == "error" || name.starts_with("error =") || name.starts_with("error)")
     });
 
-    field || words.iter().any(|word| word.starts_with("{error"))
+    field
+        || call
+            .split(|character: char| !(character.is_alphanumeric() || character == '_' || character == '{'))
+            .any(|word| word.starts_with("{error"))
 }

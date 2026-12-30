@@ -1,5 +1,4 @@
-//! [Typesense](https://typesense.org/docs/latest/api/), as Scout's `TypesenseEngine` writes and
-//! searches its collections.
+//! [Typesense](https://typesense.org/docs/latest/api/) collections.
 //!
 //! Every Typesense document has a text `id`, which holds the model's key. The collection's schema
 //! comes from the marks, and the first write to a missing collection creates it.
@@ -7,8 +6,8 @@
 use serde_json::{Map, Value as Json, json};
 
 use super::{
-    found, key_text, meaning, merge, missing, needs_embeddings, segment, semantic_ratio, successful, text_fields,
-    weights, window,
+    found, key_text, meaning, missing, needs_embeddings, segment, semantic_ratio, successful, text_fields, weights,
+    window,
 };
 use crate::Result;
 use crate::http::client::{self, PendingRequest};
@@ -55,7 +54,7 @@ impl Typesense {
             .request(client::post(self.url("/collections")).json(self.schema(index)))
             .send()
             .await?;
-        // `409` means the collection exists, perhaps from another worker's first write.
+        // `409` means the collection exists, perhaps from another worker's first write...
         if response.status() != 409 {
             response.ensure_successful()?;
         }
@@ -77,11 +76,8 @@ impl Typesense {
 
 impl Engine for Typesense {
     async fn upsert(&self, index: &Index, documents: &[Document]) -> Result<()> {
-        if documents.is_empty() {
-            return Ok(());
-        }
-        // An upsert without the optional vector keeps the document's old one in the vector index,
-        // so a row that lost its embedding is deleted first, and imported again without one.
+        // An upsert without the optional vector keeps the document's old one in the vector index,...
+        // so a row that lost its embedding is deleted first, and imported again without one...
         if index.dimensions.is_some() {
             let unembedded: Vec<Json> = documents
                 .iter()
@@ -132,9 +128,9 @@ impl Engine for Typesense {
         let mut parameters = text_parameters(index, search)?;
         let vector = self.semantic(index, search, &mut parameters)?;
 
-        // Typesense returns at most 250 results a request, so a longer window takes several. A
-        // request that starts at a multiple of its size pages by `page` and `per_page`, and any
-        // other by `offset` and `limit`.
+        // Typesense returns at most 250 results a request, so a longer window takes several. A...
+        // request that starts at a multiple of its size pages by `page` and `per_page`, and any...
+        // other by `offset` and `limit`...
         let (offset, limit) = window(search);
         let mut keys = Vec::new();
         let mut first: Option<Json> = None;
@@ -150,7 +146,7 @@ impl Engine for Typesense {
                 page.insert("offset".into(), json!(start));
                 page.insert("limit".into(), json!(wanted));
             }
-            merge(&mut page, search);
+            page.extend(search.options.clone());
             start += wanted;
             let Some(raw) = self.page(index, page, vector).await? else {
                 return Ok(missing());
@@ -169,7 +165,7 @@ impl Engine for Typesense {
     }
 
     async fn flush(&self, index: &Index) -> Result<()> {
-        // Truncating deletes the documents and keeps the collection and its fields.
+        // Truncating deletes the documents and keeps the collection and its fields...
         let request = client::delete(self.collection(&index.name, "/documents")).query([("truncate", "true")]);
         found(self.request(request).send().await)?;
 
@@ -228,7 +224,7 @@ impl Typesense {
             .iter()
             .filter(|field| field.name != "id")
             .map(|field| {
-                // `sort` is explicit, because Typesense sorts numbers by default, so dropping
+                // `sort` is explicit, because Typesense sorts numbers by default, so dropping...
                 // the mark changes the field...
                 json!({
                     "name": field.name,
@@ -248,17 +244,21 @@ impl Typesense {
             }));
         } else if let Some(model) = &self.settings.embedding_model {
             let from: Vec<&str> = queried(index).iter().map(|field| field.name).collect();
+            let mut model_config = json!({ "model_name": model });
+            if let Some(api_key) = &self.settings.embedding_api_key {
+                model_config["api_key"] = json!(api_key);
+            }
             fields.push(json!({
                 "name": EMBEDDING_COLUMN,
                 "type": "float[]",
-                "embed": { "from": from, "model_config": { "model_name": model } },
+                "embed": { "from": from, "model_config": model_config },
             }));
         }
 
         json!({ "name": index.name, "fields": fields })
     }
 
-    /// Set the parameters of a semantic or hybrid search, as Scout does, and return whether the
+    /// Set the parameters of a semantic or hybrid search, and return whether the
     /// search has a vector query. With the application's embeddings, a semantic search matches
     /// every document by its vector, and a hybrid search queries the text fields beside it. With
     /// Typesense's embeddings, a semantic search queries the `embedding` field with the terms, and
@@ -284,7 +284,7 @@ impl Typesense {
                 components.join(",")
             }
             (None, Some(_)) if !hybrid => {
-                // Remote embedders refuse a prefix search of the embedding field.
+                // Remote embedders refuse a prefix search of the embedding field...
                 parameters.insert("query_by".into(), json!(EMBEDDING_COLUMN));
                 parameters.remove("query_by_weights");
                 parameters.insert("prefix".into(), json!("false"));
@@ -333,10 +333,7 @@ impl Typesense {
         if !vector {
             let query: Vec<(String, String)> = parameters
                 .into_iter()
-                .map(|(name, value)| match value {
-                    Json::String(value) => (name, value),
-                    value => (name, value.to_string()),
-                })
+                .map(|(name, value)| (name, text(value)))
                 .collect();
             let request = client::get(self.collection(&index.name, "/documents/search")).query(query);
             return match found(self.request(request).send().await)? {
@@ -356,13 +353,18 @@ impl Typesense {
 fn searched(index: &Index, parameters: Map<String, Json>) -> Json {
     let mut one: Map<String, Json> = parameters
         .into_iter()
-        .map(|(name, value)| match value {
-            Json::String(value) => (name, Json::String(value)),
-            value => (name, Json::String(value.to_string())),
-        })
+        .map(|(name, value)| (name, Json::String(text(value))))
         .collect();
     one.insert("collection".into(), json!(index.name));
     Json::Object(one)
+}
+
+/// A parameter's value as a query string sends it.
+fn text(value: Json) -> String {
+    match value {
+        Json::String(value) => value,
+        value => value.to_string(),
+    }
 }
 
 /// One result of a `multi_search`, or `None` when the collection is missing.
@@ -464,7 +466,6 @@ fn document(document: &Document) -> Json {
     if object.get(EMBEDDING_COLUMN).is_some_and(Json::is_null) {
         object.remove(EMBEDDING_COLUMN);
     }
-    object.remove("id");
     object.insert("id".to_owned(), Json::String(key_text(&document.key)));
     Json::Object(object)
 }
@@ -473,8 +474,13 @@ fn document(document: &Document) -> Json {
 fn filter(index: &Index, filter: &Filter) -> Result<String> {
     let field = filter.field.as_str();
     let name = if field == index.key { "id" } else { field };
-    // The key is each document's text `id`, which Typesense compares only for equality.
+    // The key is each document's text `id`, which Typesense compares only for equality...
     let value = |value: &Json| {
+        if value.is_null() {
+            return Err(crate::error::fail(format!(
+                "Typesense can't filter `{field}` by null; filter by an indexed boolean field instead"
+            )));
+        }
         if field == index.key {
             quote(&key_text(value))
         } else {

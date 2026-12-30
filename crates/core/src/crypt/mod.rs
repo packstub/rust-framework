@@ -290,15 +290,6 @@ impl Encrypter {
         self.decrypt_string_with_key(payload).map(|(value, _)| value)
     }
 
-    /// Decrypt a string like [`decrypt_string`](Self::decrypt_string), with the position of the key
-    /// that decrypted it: 0 for the current key, then 1 for the first previous key, and so on.
-    #[doc(hidden)]
-    pub fn decrypt_string_with_key(&self, payload: &str) -> Result<(String, usize), DecryptError> {
-        let (bytes, key) = self.decrypt_bytes(payload)?;
-
-        Ok((String::from_utf8(bytes).map_err(|_| DecryptError::Failed)?, key))
-    }
-
     /// Encrypts a serializable value as JSON.
     ///
     /// To encrypt a string without encoding it as JSON, use
@@ -417,6 +408,25 @@ impl Encrypter {
     }
 }
 
+/// Framework-only methods of [`Encrypter`].
+pub trait EncrypterInternals {
+    /// Decrypts a string like [`Encrypter::decrypt_string`], with the position of the key that
+    /// decrypted it: 0 for the current key, then 1 for the first previous key, and so on.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Encrypter::decrypt_string`] does.
+    fn decrypt_string_with_key(&self, payload: &str) -> Result<(String, usize), DecryptError>;
+}
+
+impl EncrypterInternals for Encrypter {
+    fn decrypt_string_with_key(&self, payload: &str) -> Result<(String, usize), DecryptError> {
+        let (bytes, key) = self.decrypt_bytes(payload)?;
+
+        Ok((String::from_utf8(bytes).map_err(|_| DecryptError::Failed)?, key))
+    }
+}
+
 impl fmt::Debug for Encrypter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Encrypter")
@@ -431,13 +441,7 @@ impl fmt::Debug for Encrypter {
 ///
 /// Fails when the request has no encrypter, or when the application's key is missing or invalid.
 pub fn of_request(extensions: &http::Extensions) -> Result<Encrypter, KeyError> {
-    if let Some(encrypter) = extensions.get::<Result<Encrypter, KeyError>>() {
-        return encrypter.clone();
-    }
-    if let Some(context) = crate::context::Context::current() {
-        return crate::context::Internals::encrypter_result(&context);
-    }
-    Err(KeyError::Missing)
+    crate::context::from_request_or_context(extensions, Internals::encrypter_result).unwrap_or(Err(KeyError::Missing))
 }
 
 #[derive(Serialize, Deserialize)]

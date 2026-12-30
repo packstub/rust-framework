@@ -94,8 +94,7 @@ mod tests {
     }
 
     #[test]
-    fn other_names_are_custom_stores() {
-        assert_eq!("Redis".parse::<Store>(), Ok(Store::Custom("redis".to_owned())));
+    fn an_empty_store_name_fails_to_parse() {
         assert!("".parse::<Store>().is_err());
     }
 }

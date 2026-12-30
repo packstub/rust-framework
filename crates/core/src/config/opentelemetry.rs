@@ -180,39 +180,44 @@ pub enum Sampler {
 }
 
 fn sampler(env: &Env) -> Option<Sampler> {
-    let SamplerName(name) = env.get("OTEL_TRACES_SAMPLER")?;
+    let kind = env.get::<SamplerKind>("OTEL_TRACES_SAMPLER")?;
     let ratio = || env.get::<Ratio>("OTEL_TRACES_SAMPLER_ARG").map_or(1.0, |ratio| ratio.0);
 
-    Some(match name {
-        "always_on" => Sampler::AlwaysOn,
-        "always_off" => Sampler::AlwaysOff,
-        "traceidratio" => Sampler::TraceIdRatio(ratio()),
-        "parentbased_always_on" => Sampler::ParentBasedAlwaysOn,
-        "parentbased_always_off" => Sampler::ParentBasedAlwaysOff,
-        _ => Sampler::ParentBasedTraceIdRatio(ratio()),
+    Some(match kind {
+        SamplerKind::AlwaysOn => Sampler::AlwaysOn,
+        SamplerKind::AlwaysOff => Sampler::AlwaysOff,
+        SamplerKind::TraceIdRatio => Sampler::TraceIdRatio(ratio()),
+        SamplerKind::ParentBasedAlwaysOn => Sampler::ParentBasedAlwaysOn,
+        SamplerKind::ParentBasedAlwaysOff => Sampler::ParentBasedAlwaysOff,
+        SamplerKind::ParentBasedTraceIdRatio => Sampler::ParentBasedTraceIdRatio(ratio()),
     })
 }
 
-const SAMPLERS: [&str; 6] = [
-    "always_on",
-    "always_off",
-    "traceidratio",
-    "parentbased_always_on",
-    "parentbased_always_off",
-    "parentbased_traceidratio",
-];
+enum SamplerKind {
+    AlwaysOn,
+    AlwaysOff,
+    TraceIdRatio,
+    ParentBasedAlwaysOn,
+    ParentBasedAlwaysOff,
+    ParentBasedTraceIdRatio,
+}
 
-struct SamplerName(&'static str);
-
-impl FromStr for SamplerName {
-    type Err = String;
+impl FromStr for SamplerKind {
+    type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        SAMPLERS
-            .into_iter()
-            .find(|name| name.eq_ignore_ascii_case(value))
-            .map(Self)
-            .ok_or_else(|| format!("the sampler must be one of {}", SAMPLERS.join(", ")))
+        match value.to_ascii_lowercase().as_str() {
+            "always_on" => Ok(Self::AlwaysOn),
+            "always_off" => Ok(Self::AlwaysOff),
+            "traceidratio" => Ok(Self::TraceIdRatio),
+            "parentbased_always_on" => Ok(Self::ParentBasedAlwaysOn),
+            "parentbased_always_off" => Ok(Self::ParentBasedAlwaysOff),
+            "parentbased_traceidratio" => Ok(Self::ParentBasedTraceIdRatio),
+            _ => Err(
+                "the sampler must be one of always_on, always_off, traceidratio, parentbased_always_on, \
+                 parentbased_always_off, parentbased_traceidratio",
+            ),
+        }
     }
 }
 

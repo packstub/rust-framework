@@ -10,9 +10,10 @@
 //! Use [`join!`] or [`try_join!`] for concurrent work within the calling task, [`map`] to run an
 //! operation across a collection with bounded concurrency, [`select!`] to wait
 //! for whichever of several operations finishes first, [`timeout`] to give an operation a time
-//! limit, and [`sleep`] to pause. Use [`spawn`] for an independently scheduled task,
-//! [`spawn_blocking`] for synchronous work, [`background`] for best-effort work that the
-//! application's shutdown waits for, and [`Ticks`] for work that repeats while the server or a queue worker runs.
+//! limit, and [`sleep`] to pause. In tests, [`fake_sleep`] skips those pauses. Use [`spawn`] for
+//! an independently scheduled task, [`spawn_blocking`] for synchronous work, [`background`] for
+//! best-effort work that the application's shutdown waits for, and [`Ticks`] for work that repeats
+//! while the server or a queue worker runs.
 //!
 //! ```no_run
 //! use laravel::task;
@@ -27,5 +28,6 @@
 pub(crate) use laravel_core::task::*;
 #[doc(inline)]
 pub use laravel_core::task::{
-    Tick, Ticks, TimedOut, background, join, map, select, sleep, spawn, spawn_blocking, timeout, try_join,
+    SleepFake, Tick, Ticks, TimedOut, background, fake_sleep, join, map, select, sleep, spawn, spawn_blocking, timeout,
+    try_join,
 };

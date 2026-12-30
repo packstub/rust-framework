@@ -1,7 +1,7 @@
 //! Service registration: the bindings that providers and the application declare, and the
 //! discovery of a crate's services.
 
-use crate::schedule::ScheduleInternals as _;
+use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
@@ -21,7 +21,7 @@ use crate::foundation::LogLayers;
 use crate::head::HeadConfig;
 use crate::http::MiddlewareConfig;
 use crate::routing::Routing;
-use crate::schedule::Schedule;
+use crate::schedule::{Schedule, ScheduleInternals as _};
 use crate::session::Drivers;
 use crate::task::Ticks;
 use crate::type_map::TypeMap;
@@ -75,9 +75,14 @@ pub struct Registrar {
     pub(crate) social: crate::auth::social::Drivers,
     #[cfg(feature = "search")]
     pub(crate) search: crate::search::Drivers,
+    #[cfg(feature = "ai")]
+    pub(crate) ai: crate::ai::Drivers,
     pub(crate) routing: Routing,
     pub(crate) middleware: MiddlewareConfig,
+    #[cfg(feature = "reverb")]
+    pub(crate) reverb: crate::reverb::ReverbConfig,
     pub(crate) views: ViewConfig,
+    pub(crate) translations: Vec<crate::embed::Embedded>,
     pub(crate) logging: LogLayers,
     pub(crate) errors: Errors,
     pub(crate) head: HeadConfig,
@@ -91,6 +96,8 @@ pub struct Registrar {
     pub(crate) seeders: crate::db::seeders::Seeders,
     /// Runtime application parts registered by framework providers, inserted into `App::parts` during assembly.
     pub(crate) parts: TypeMap,
+    /// The builders that packages add, which become services once everything has registered.
+    builders: HashMap<TypeId, Builder>,
     /// The crates whose services have been discovered.
     discovered_crates: HashSet<String>,
 }
@@ -99,6 +106,7 @@ impl Registrar {
     pub(crate) fn new(config: Arc<Config>) -> Self {
         Self {
             views: ViewConfig::new(&config),
+            translations: Vec::new(),
             services: Bindings::new(config),
             events: Dispatcher::default(),
             sessions: Drivers::default(),
@@ -110,8 +118,12 @@ impl Registrar {
             social: crate::auth::social::Drivers::default(),
             #[cfg(feature = "search")]
             search: crate::search::Drivers::default(),
+            #[cfg(feature = "ai")]
+            ai: crate::ai::Drivers::default(),
             routing: Routing::default(),
             middleware: MiddlewareConfig::default(),
+            #[cfg(feature = "reverb")]
+            reverb: crate::reverb::ReverbConfig::default(),
             logging: LogLayers::default(),
             errors: Errors::default(),
             head: HeadConfig::default(),
@@ -124,7 +136,60 @@ impl Registrar {
             #[cfg(feature = "database")]
             seeders: crate::db::seeders::Seeders::default(),
             parts: TypeMap::default(),
+            builders: HashMap::new(),
             discovered_crates: HashSet::new(),
+        }
+    }
+
+    /// Returns the mutable builder of type `T`, creating it with `T::default()` on the first call.
+    ///
+    /// Packages that other packages or applications extend can use this to collect registrations
+    /// during `register` and `with_services`. After all providers and `with_services` callbacks
+    /// have run, each builder is bound in the container as a singleton service of type `T`.
+    ///
+    /// To expose a named method such as `app.health_checks()`, define an extension trait and
+    /// implement it for `Registrar`. Call this method from your own provider's `register` hook if
+    /// the service must be bound even when nothing registers into it. Registering `T` explicitly
+    /// with [`instance`](Self::instance), [`singleton`](Self::singleton), or [`bind`](Self::bind)
+    /// replaces the builder.
+    ///
+    /// ```
+    /// #[derive(Default)]
+    /// struct HealthChecks(Vec<&'static str>);
+    ///
+    /// let app = laravel::Application::configure()
+    ///     .replace_env(laravel::config::Env::default())
+    ///     .with_services(|app| {
+    ///         app.builder::<HealthChecks>().0.push("database");
+    ///     })
+    ///     .create();
+    ///
+    /// laravel::testing::__run(async {
+    ///     assert_eq!(app.resolve::<HealthChecks>().await.0, ["database"]);
+    /// });
+    /// ```
+    pub fn builder<T: Default + Send + Sync + 'static>(&mut self) -> &mut T {
+        self.builders
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Builder {
+                value: Box::new(T::default()),
+                bind: |value, app| {
+                    if !app.is_bound::<T>()
+                        && let Ok(value) = value.downcast::<T>()
+                    {
+                        app.instance(*value);
+                    }
+                },
+            })
+            .value
+            .downcast_mut()
+            .unwrap_or_else(|| unreachable!("each builder is stored under its own type's ID"))
+    }
+
+    /// Registers each package builder as a service.
+    pub(crate) fn bind_builders(&mut self) {
+        for (_, builder) in std::mem::take(&mut self.builders) {
+            (builder.bind)(builder.value, self);
         }
     }
 
@@ -211,6 +276,12 @@ impl Registrar {
     #[cfg(feature = "search")]
     pub const fn search(&mut self) -> &mut crate::search::Drivers {
         &mut self.search
+    }
+
+    /// Returns the AI provider drivers, to register a custom text generation provider.
+    #[cfg(feature = "ai")]
+    pub const fn ai(&mut self) -> &mut crate::ai::Drivers {
+        &mut self.ai
     }
 
     /// Returns the workflow store drivers, to register a named store that keeps workflow runs. The
@@ -342,6 +413,14 @@ impl Registrar {
         &mut self.views
     }
 
+    /// Adds a package's translations: the JSON files, such as `es.json`, of a directory embedded
+    /// with [`embed!`](crate::embed!), as in `app.translations(laravel::embed!("lang"))`. The
+    /// application's own files in `lang` replace a package's translation of the same text.
+    pub fn translations(&mut self, translations: crate::embed::Embedded) -> &mut Self {
+        self.translations.push(translations);
+        self
+    }
+
     /// Returns the log layers, to register `tracing` layers. These register before the
     /// application's logging callbacks.
     pub const fn logging(&mut self) -> &mut LogLayers {
@@ -429,8 +508,12 @@ impl Registrar {
     /// the binary:
     ///
     /// ```ignore
-    /// fn register(&self, app: &mut Registrar) {
-    ///     app.migrations().add(laravel::db::migrations!("database/migrations"));
+    /// laravel::db::migrations!(fn migrations = "database/migrations");
+    ///
+    /// impl ServiceProvider for BillingServiceProvider {
+    ///     fn register(&self, app: &mut Registrar) {
+    ///         app.migrations().add(migrations());
+    ///     }
     /// }
     /// ```
     #[cfg(feature = "database")]
@@ -723,6 +806,12 @@ impl Registrar {
             service: PhantomData,
         }
     }
+}
+
+/// A package's builder, with how to register it as a service.
+struct Builder {
+    value: Box<dyn Any + Send + Sync>,
+    bind: fn(Box<dyn Any + Send + Sync>, &mut Registrar),
 }
 
 impl fmt::Debug for Registrar {

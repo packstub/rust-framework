@@ -7,6 +7,41 @@ use serde::de::DeserializeOwned;
 use super::store::{Entry, EntryStatus, Kind, RunRecord};
 use super::{RunId, Status};
 
+/// A run as [`runs`](super::runs) and `workflow:list --json` return it.
+/// Use [`find`](super::find) with its ID to read the steps, output, or error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct RunSummary {
+    /// The run's ID.
+    pub id: RunId,
+    /// The workflow's registered name.
+    pub workflow: String,
+    /// The run's current status.
+    pub status: Status,
+    /// The run's labels.
+    pub attributes: BTreeMap<String, String>,
+    /// When the run next wakes, if scheduled.
+    pub wake_at: Option<Timestamp>,
+    /// When the run started.
+    pub created_at: Timestamp,
+    /// When the run completed, failed, or was cancelled.
+    pub finished_at: Option<Timestamp>,
+}
+
+impl RunSummary {
+    pub(super) fn new(run: RunRecord) -> Self {
+        Self {
+            id: run.id,
+            workflow: run.workflow,
+            status: run.status,
+            attributes: run.attributes,
+            wake_at: run.wake_at.filter(|_| !run.status.has_ended()),
+            created_at: run.created_at,
+            finished_at: run.finished_at,
+        }
+    }
+}
+
 /// A run's status, steps, and output or error, as [`workflow::find`](super::find) reads them.
 ///
 /// `RunInfo` serializes, so a route may return it for a progress page.
@@ -75,7 +110,7 @@ impl RunInfo {
     pub fn output<T: DeserializeOwned>(&self) -> crate::Result<Option<T>> {
         self.output
             .as_deref()
-            .map(|output| serde_json::from_str(output))
+            .map(serde_json::from_str)
             .transpose()
             .map_err(Into::into)
     }

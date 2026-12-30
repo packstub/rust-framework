@@ -60,7 +60,7 @@ pub use laravel_database::model::{
     IntoMorph, IntoMorphParent, IntoParent, IntoRow, JoinMorphColumns, JoinRow, JoinValues, Joined, JoinedQuery,
     KeySource, Many, ManyToMany, Meta, Model, ModelKey, ModelList, ModelNotFound, Morph, MorphEager, MorphKey,
     MorphMany, MorphOf, MorphOne, MorphQuery, MorphRelation, MorphTo, MorphToMany, MorphType, MorphedByMany, Numeric,
-    Ordered, Relation, RelationCount, RelationQuery, Replica, Stamp, SyncChanges, Unique, UpdateValue, Updated,
+    Ordered, Relation, RelationAggregate, RelationQuery, Replica, Stamp, SyncChanges, Unique, UpdateValue, Updated,
     without_events,
 };
 
@@ -635,7 +635,8 @@ pub use laravel_rust_model_macros::update;
 
 #[doc(hidden)]
 pub use self::route::{
-    __RouteScope, __Side, __bind, __find_by_route_key, __find_in_route, __route_field, __scope_owned, __scope_through,
+    __RouteBinding, __RouteScope, __Side, __bind, __find_by_route_key, __find_in_route, __matches_extractor,
+    __route_field, __scope_owned, __scope_through,
 };
 pub use self::users::Users;
 #[doc(hidden)]

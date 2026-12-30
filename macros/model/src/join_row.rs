@@ -5,7 +5,7 @@ use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 use syn::{Fields, ItemStruct, LitStr, Meta, Token};
 
-use crate::model::{Column, derives, derives_deserialize, snake_case};
+use crate::model::{Column, column_lint, derives, derives_deserialize, snake_case};
 use crate::syntax;
 
 /// The prefix of the names that a query selects a join row's columns under, so they can't take
@@ -79,7 +79,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         .map(|column| {
             let column_name = &column.name;
             let selected = selected(column_name);
-            let required = !column.optional && !column.default && !is_timestamp(column) && column.name.value() != "id";
+            let required = !column.optional && !column.default && !column.is_timestamp() && column.name.value() != "id";
             quote!(#laravel::JoinColumn { name: #column_name, selected: #selected, required: #required })
         })
         .chain(morphs.iter().flat_map(|morph| {
@@ -113,21 +113,9 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
     };
     let created_at = stamp("created_at");
     let updated_at = stamp("updated_at");
-    let constants = columns.iter().map(|Column { ident, ty, name, .. }| {
-        let lint = ident.unraw().to_string().chars().any(char::is_lowercase).then(
-            || quote!(#[expect(non_upper_case_globals, reason = "a column's constant is named after its field")]),
-        );
-        let doc = format!("The `{}` column of `{}`.", name.value(), table.value());
-        quote_spanned! {ty.span()=>
-            #[doc = #doc]
-            #lint
-            #vis const #ident: #laravel::Column<Self, #ty> = #laravel::Column::__new(
-                #table,
-                #name,
-                |__laravel_row| &__laravel_row.#ident,
-                |__laravel_row| &mut __laravel_row.#ident,
-            );
-        }
+    let constants = columns.iter().map(|column| {
+        let doc = format!("The `{}` column of `{}`.", column.name.value(), table.value());
+        column.constant(vis, &table, doc)
     });
     let values_doc = format!(
         "Start values for a `{}` row, for the writes of a relation whose join row is `{name}`, with a setter per column.",
@@ -145,6 +133,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             id_column,
             ..
         } = morph;
+        let lint = column_lint(ident);
         let doc = format!(
             "The `{}` and `{}` columns of `{}`, which `#[morph_to_many]` and `#[morphed_by_many]` name.",
             type_column.value(),
@@ -153,7 +142,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         );
         quote! {
             #[doc = #doc]
-            #[expect(non_upper_case_globals, reason = "a column's constant is named after its field")]
+            #lint
             #vis const #ident: #laravel::JoinMorphColumns<#marker> = #laravel::JoinMorphColumns::__new();
         }
     });
@@ -200,7 +189,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             const __CREATED_AT: ::core::option::Option<&'static str> = #created_at;
             const __UPDATED_AT: ::core::option::Option<&'static str> = #updated_at;
 
-            fn __from_row(__laravel_row: &::laravel::db::AnyRow) -> ::laravel::Result<Self> {
+            fn __from_row(__laravel_row: &::laravel::db::Row) -> ::laravel::Result<Self> {
                 ::core::result::Result::Ok(Self { #(#decoded),* })
             }
         }
@@ -287,8 +276,4 @@ impl MorphKey {
             id_column: LitStr::new(&format!("{field}_id"), column.ident.span()),
         }))
     }
-}
-
-fn is_timestamp(column: &Column) -> bool {
-    column.ident == "created_at" || column.ident == "updated_at"
 }

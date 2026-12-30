@@ -58,12 +58,30 @@ fn the_server_is_configured_from_the_environment() {
         ("SERVER_HOST", "0.0.0.0"),
         ("SERVER_PORT", "8080"),
         ("SERVER_SHUTDOWN_TIMEOUT", "5"),
+        ("SERVER_IDLE_TIMEOUT", "90"),
+        ("SERVER_BODY_TIMEOUT", "45"),
     ]);
     let server = laravel::config::server::Server::from_env(&env);
 
     assert_eq!(server.host, "0.0.0.0");
     assert_eq!(server.port, 8080);
     assert_eq!(server.shutdown_timeout, Duration::from_secs(5));
+    assert_eq!(server.idle_timeout, Duration::from_secs(90));
+    assert_eq!(server.body_timeout, Duration::from_secs(45));
+}
+
+#[test]
+fn request_bodies_may_pause_for_60_seconds_by_default() {
+    let server = laravel::config::server::Server::from_env(&Env::default());
+
+    assert_eq!(server.body_timeout, Duration::from_secs(60));
+}
+
+#[test]
+fn idle_connections_close_after_75_seconds_by_default() {
+    let server = laravel::config::server::Server::from_env(&Env::default());
+
+    assert_eq!(server.idle_timeout, Duration::from_secs(75));
 }
 
 #[test]

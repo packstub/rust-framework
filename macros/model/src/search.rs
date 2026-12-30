@@ -288,8 +288,8 @@ pub(crate) fn expand(
         .iter()
         .find(|marked| marked.ident == &key.ident && marked.mark.text.is_some())
     {
-        // The model expands as if its key were unmarked, so code that uses the model compiles
-        // and the mark's error is the only one.
+        // The model expands as if its key were unmarked, so code that uses the model compiles...
+        // and the mark's error is the only one...
         let error = key_marked_text(on_key.mark.span, name, &key.ident).into_compile_error();
         let rest: Vec<Marked<'_>> = marked
             .iter()
@@ -302,7 +302,7 @@ pub(crate) fn expand(
         let expanded = expand(name, vis, table, searchable, &rest, key).unwrap_or_else(syn::Error::into_compile_error);
         return Ok(quote!(#expanded #error));
     }
-    let declared = if let Some(document) = &searchable.document {
+    let (fields, document_name, body, check) = if let Some(document) = &searchable.document {
         if let Some(marked) = marked.first() {
             return Err(syn::Error::new(
                 marked.mark.span,
@@ -318,44 +318,25 @@ pub(crate) fn expand(
             .last()
             .map(|segment| segment.ident.to_string())
             .unwrap_or_default();
-        quote! {
-            impl ::laravel::search::__Declared for #name {
-                const __INDEX: &'static str = #index;
-                const __KEY: ::laravel::search::Kind = <#key_ty as ::laravel::search::__FieldType>::KIND;
-                const __KEY_NAME: &'static str = #key_name;
-                const __FIELDS: &'static [::laravel::search::Field] = #fields;
-                const __DOCUMENT: ::core::option::Option<&'static str> = ::core::option::Option::Some(#document_name);
-                const __DIMENSIONS: ::core::option::Option<u32> = #dimensions;
-
-                fn __fields(&self) -> ::laravel::search::__Values {
-                    #body
-                }
-            }
-
-            // The document's text fields aren't the model's key, and hold text...
-            const _: () = <#document as ::laravel::search::__Checked<#name>>::__CHECKED;
-        }
+        // The document's text fields aren't the model's key, and hold text...
+        let check = quote!(const _: () = <#document as ::laravel::search::__Checked<#name>>::__CHECKED;);
+        (
+            fields,
+            quote!(::core::option::Option::Some(#document_name)),
+            body,
+            check,
+        )
     } else {
         if !marked.iter().any(|marked| marked.mark.text.is_some()) {
             return Err(needs_text(name, "`#[model(searchable)]`"));
         }
         let (fields, texts, body) = declare(marked);
-        quote! {
-            impl ::laravel::search::__Declared for #name {
-                const __INDEX: &'static str = #index;
-                const __KEY: ::laravel::search::Kind = <#key_ty as ::laravel::search::__FieldType>::KIND;
-                const __KEY_NAME: &'static str = #key_name;
-                const __FIELDS: &'static [::laravel::search::Field] = &[#(#fields),*];
-                const __DOCUMENT: ::core::option::Option<&'static str> = ::core::option::Option::None;
-                const __DIMENSIONS: ::core::option::Option<u32> = #dimensions;
-
-                fn __fields(&self) -> ::laravel::search::__Values {
-                    #body
-                }
-            }
-
-            const _: () = { #(#texts)* };
-        }
+        (
+            quote!(&[#(#fields),*]),
+            quote!(::core::option::Option::None),
+            body,
+            quote!(const _: () = { #(#texts)* };),
+        )
     };
     let doc = format!(
         "Start a search of the `{}` index for `terms`.\n\nNarrow the search with `filter`, then run it with `get`, \
@@ -364,7 +345,20 @@ pub(crate) fn expand(
     );
 
     Ok(quote! {
-        #declared
+        impl ::laravel::search::__Declared for #name {
+            const __INDEX: &'static str = #index;
+            const __KEY: ::laravel::search::Kind = <#key_ty as ::laravel::search::__FieldType>::KIND;
+            const __KEY_NAME: &'static str = #key_name;
+            const __FIELDS: &'static [::laravel::search::Field] = #fields;
+            const __DOCUMENT: ::core::option::Option<&'static str> = #document_name;
+            const __DIMENSIONS: ::core::option::Option<u32> = #dimensions;
+
+            fn __fields(&self) -> ::laravel::search::__Values {
+                #body
+            }
+        }
+
+        #check
 
         impl #name {
             #[doc = #doc]
@@ -424,8 +418,8 @@ pub(crate) fn derive_document(item: syn::DeriveInput) -> syn::Result<TokenStream
     }
     let (fields, _, body) = declare(&marked);
     let name = &item.ident;
-    // Each check panics at its field, and only the model knows its key, so the model evaluates
-    // them. The key's error replaces the text error of a key such as a `Uuid`.
+    // Each check panics at its field, and only the model knows its key, so the model evaluates...
+    // them. The key's error replaces the text error of a key such as a `Uuid`...
     let checks = marked
         .iter()
         .filter(|marked| marked.mark.text.is_some())

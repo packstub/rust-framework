@@ -96,10 +96,16 @@ impl Seeders {
         }
         Ok(())
     }
+}
 
+/// Framework-only operations on [`Seeders`], unexported by `laravel`.
+pub trait SeedersInternals {
     /// The seeder named `name`, or the default seeder without one.
-    #[doc(hidden)]
-    pub fn find(&self, name: Option<&str>) -> Result<&'static __Seeder> {
+    fn find(&self, name: Option<&str>) -> Result<&'static __Seeder>;
+}
+
+impl SeedersInternals for Seeders {
+    fn find(&self, name: Option<&str>) -> Result<&'static __Seeder> {
         let found = match name {
             Some(name) => self.seeders.get(name),
             None => self.seeders.values().find(|seeder| seeder.default),

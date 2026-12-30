@@ -14,7 +14,7 @@ use super::blueprint::{IndexKind, IntegerSize, Lock, Position, TextSize, Type, i
 use super::sqlite::{Rebuild, Task};
 use crate::Result;
 use crate::db::builder::{Fragment, Parameters, render, search_language, sql_name};
-use crate::db::identifier::{TableName, push_quoted};
+use crate::db::identifier::{TableName, quote};
 use crate::db::literal::escape;
 use crate::db::{Condition, Driver, Expr, Literal, Value};
 
@@ -50,7 +50,7 @@ pub(crate) fn plan(driver: Driver, operation: &Operation) -> Result<Vec<Step>> {
                 }
             };
             ddl.sql(sql);
-            // PostgreSQL names a primary key after its table, and `drop_primary` looks for that name.
+            // PostgreSQL names a primary key after its table, and `drop_primary` looks for that name...
             if driver == Driver::Postgres {
                 let sql = format!(
                     "alter index if exists {} rename to {}",
@@ -143,7 +143,7 @@ impl Ddl {
                 self.add_index(blueprint, index)?;
             }
         }
-        // MySQL and MariaDB write the comment into `create table`.
+        // MySQL and MariaDB write the comment into `create table`...
         if self.driver == Driver::Postgres
             && let Some(comment) = &options.comment
         {
@@ -205,7 +205,7 @@ impl Ddl {
                     Driver::Sqlite => {}
                 }
             }
-            // A changed column's definition replaces the old one whole, including its comment.
+            // A changed column's definition replaces the old one whole, including its comment...
             if self.driver == Driver::Postgres && (column.comment.is_some() || column.change) {
                 let comment = match &column.comment {
                     Some(comment) => self.text(comment)?,
@@ -381,6 +381,12 @@ impl Ddl {
                 self.sql(sql);
             }
             Driver::Postgres => {
+                if matches!(column.value, Some(ColumnValue::Stored(_) | ColumnValue::Virtual(_))) {
+                    return Err(crate::error::fail(format!(
+                        "PostgreSQL can't change column `{}` into a generated column",
+                        column.name
+                    )));
+                }
                 let name = self.quote(&column.name);
                 let mut clauses = vec![format!("alter column {name} type {}", self.change_type(column)?)];
                 if let Some(collation) = &column.collation {
@@ -389,29 +395,24 @@ impl Ddl {
                 if let Some(using) = &column.using {
                     let _ = write!(clauses[0], " using {}", self.expr(using)?);
                 }
-                if !matches!(column.value, Some(ColumnValue::Stored(_) | ColumnValue::Virtual(_))) {
-                    let nullability = if column.nullable {
-                        "drop not null"
-                    } else {
-                        "set not null"
-                    };
-                    clauses.push(format!("alter column {name} {nullability}"));
-                }
+                let nullability = if column.nullable {
+                    "drop not null"
+                } else {
+                    "set not null"
+                };
+                clauses.push(format!("alter column {name} {nullability}"));
                 match &column.value {
+                    // PostgreSQL drops a default before it changes the type, and casts one it keeps...
                     Some(ColumnValue::Default(_) | ColumnValue::CurrentTimestamp) => {
+                        clauses.push(format!("alter column {name} drop default"));
                         clauses.push(format!("alter column {name} set default {}", self.default(column)?));
                     }
-                    Some(ColumnValue::Stored(_) | ColumnValue::Virtual(_)) => {
-                        return Err(crate::error::fail(format!(
-                            "PostgreSQL can't change column `{}` into a generated column",
-                            column.name
-                        )));
-                    }
-                    // An auto-incrementing column's default draws from its sequence.
+                    Some(ColumnValue::Stored(_) | ColumnValue::Virtual(_)) => unreachable!(),
+                    // An auto-incrementing column's default draws from its sequence...
                     None if is_auto_increment(column) => {}
                     None => clauses.push(format!("alter column {name} drop default")),
                 }
-                // The check constraint that holds an enumeration's values is named after its column.
+                // The check constraint that holds an enumeration's values is named after its column...
                 if let Type::Enum(values) = &column.kind {
                     let check = self.quote(&format!("{}_{}_check", blueprint.table.name, column.name));
                     clauses.push(format!("drop constraint if exists {check}"));
@@ -421,7 +422,7 @@ impl Ddl {
                     ));
                 }
                 self.sql(format!("alter table {table} {}", clauses.join(", ")));
-                // A serial column's sequence keeps the type it was created with, which caps the key.
+                // A serial column's sequence keeps the type it was created with, which caps the key...
                 if let Type::Integer {
                     size: IntegerSize::Big,
                     auto_increment: true,
@@ -682,7 +683,7 @@ impl Ddl {
                 if column.invisible {
                     sql.push_str(" invisible");
                 }
-                // A changed column keeps the table's primary key, so naming it again would define two.
+                // A changed column keeps the table's primary key, so naming it again would define two...
                 if auto_increment {
                     sql.push_str(if column.change {
                         " auto_increment"
@@ -756,7 +757,7 @@ impl Ddl {
                 | Type::Geography
         );
         let expression_only = self.driver == Driver::MySql && text_like;
-        // MariaDB keeps a literal default as the column's value, except on text-like columns.
+        // MariaDB keeps a literal default as the column's value, except on text-like columns...
         let sql = self.fragment(Fragment::Expr(expr), !literal || text_like)?;
 
         Ok(if literal && !expression_only {
@@ -803,8 +804,12 @@ impl Ddl {
                 Type::Json => "json".into(),
                 Type::Jsonb => "jsonb".into(),
                 Type::Date => "date".into(),
-                Type::DateTime { precision } | Type::Timestamp { precision } => {
-                    format!("timestamp({precision}) without time zone")
+                Type::DateTime { precision } => format!("timestamp({precision}) without time zone"),
+                Type::Timestamp { precision, time_zone } => {
+                    format!(
+                        "timestamp({precision}) {} time zone",
+                        if *time_zone { "with" } else { "without" }
+                    )
                 }
                 Type::Time { precision, time_zone } => {
                     format!(
@@ -815,14 +820,15 @@ impl Ddl {
                 Type::Year => "integer".into(),
                 Type::Binary { .. } => "bytea".into(),
                 Type::Uuid => "uuid".into(),
-                // A `Ulid` binds as text, and PostgreSQL compares a `char(26)` column with text
-                // as text, which no index on the column serves. A `varchar(26)` uses its index.
+                // A `Ulid` binds as text, and PostgreSQL compares a `char(26)` column with text...
+                // as text, which no index on the column serves. A `varchar(26)` uses its index...
                 Type::Ulid => "varchar(26)".into(),
-                Type::IpAddress => "varchar(45)".into(),
+                Type::IpAddress => "inet".into(),
                 Type::MacAddress => "varchar(17)".into(),
                 Type::Geometry => "geometry".into(),
                 Type::Geography => "geography(geometry, 4326)".into(),
                 Type::Vector(dimensions) => format!("vector({dimensions})"),
+                Type::Raw(definition) => definition.as_str().into(),
             },
             Driver::MySql | Driver::MariaDb => match &column.kind {
                 Type::Char(length) => format!("char({length})"),
@@ -856,7 +862,9 @@ impl Ddl {
                 Type::Set(values) => format!("set({})", self.list(values)?),
                 Type::Json | Type::Jsonb => "json".into(),
                 Type::Date => "date".into(),
-                Type::DateTime { precision } | Type::Timestamp { precision } => with_precision("datetime", *precision),
+                Type::DateTime { precision } | Type::Timestamp { precision, .. } => {
+                    with_precision("datetime", *precision)
+                }
                 Type::Time { precision, .. } => with_precision("time", *precision),
                 Type::Year => "year".into(),
                 Type::Binary {
@@ -883,6 +891,7 @@ impl Ddl {
                 Type::Geography => "geometry srid 4326".into(),
                 Type::Vector(dimensions) if self.driver == Driver::MariaDb => format!("vector({dimensions})"),
                 Type::Vector(_) => return Err(vector_error()),
+                Type::Raw(definition) => definition.as_str().into(),
             },
             Driver::Sqlite => match &column.kind {
                 Type::Char(_) | Type::String(_) | Type::Uuid | Type::Ulid | Type::IpAddress | Type::MacAddress => {
@@ -906,6 +915,7 @@ impl Ddl {
                 Type::Binary { .. } => "blob".into(),
                 Type::Geometry | Type::Geography => "geometry".into(),
                 Type::Vector(_) => return Err(vector_error()),
+                Type::Raw(definition) => definition.as_str().into(),
             },
         };
 
@@ -949,9 +959,7 @@ impl Ddl {
     }
 
     fn quote(&self, name: &str) -> String {
-        let mut sql = String::new();
-        push_quoted(&mut sql, self.driver, name);
-        sql
+        quote(self.driver, name)
     }
 
     fn table(&self, table: &TableName) -> String {
@@ -986,6 +994,8 @@ impl Parameters for Literals {
     fn write(&mut self, driver: Driver, sql: &mut String, value: Value<'static>) {
         let written = literal(value).and_then(|literal| match (driver, literal) {
             (Driver::MariaDb, Literal::Text(text)) if self.expression => expression_text(&text),
+            (_, Literal::Integer(value)) if !self.expression => Ok(value.to_string()),
+            (_, Literal::Float(value)) if !self.expression && value.is_finite() => Ok(value.to_string()),
             (_, literal) => Ok(escape(driver, literal)?.as_str().to_owned()),
         });
         match written {
@@ -1044,7 +1054,7 @@ fn current_timestamp(driver: Driver, kind: &Type) -> String {
         (Driver::MySql | Driver::MariaDb, Type::Time { .. }) => "(curtime())".into(),
         (_, Type::Date) => "current_date".into(),
         (_, Type::Time { .. }) => "current_time".into(),
-        (Driver::MySql | Driver::MariaDb, Type::DateTime { precision } | Type::Timestamp { precision })
+        (Driver::MySql | Driver::MariaDb, Type::DateTime { precision } | Type::Timestamp { precision, .. })
             if *precision > 0 =>
         {
             format!("current_timestamp({precision})")

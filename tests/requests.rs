@@ -177,7 +177,7 @@ async fn json_values_keep_the_submitted_number_spelling() {
         assert_eq!(request.parse::<Payload>().unwrap().value.get(), text);
     }
 
-    // An untrusted object with `$serde_json::private::RawValue` must remain a JSON object, not spoof raw JSON.
+    // An untrusted object with `$serde_json::private::RawValue` must remain a JSON object, not spoof raw JSON...
     let spoof = json(r#"{"value":{"$serde_json::private::RawValue":"not valid json"}}"#.to_owned()).await;
     assert_eq!(
         spoof.parse::<Payload>().unwrap().value.get(),
@@ -319,6 +319,8 @@ mod bodies {
     #[derive(Debug, Deserialize, laravel::validation::Validate)]
     struct Item {
         sku: String,
+        #[serde(default)]
+        note: Option<String>,
     }
 
     #[derive(Debug, Deserialize, laravel::validation::Validate)]
@@ -374,6 +376,10 @@ mod bodies {
                     route.post("/count", |request: Request| async move {
                         let count: u32 = request.json()?;
                         Ok::<_, laravel::Error>(count.to_string())
+                    });
+                    route.post("/note", |request: Request| async move {
+                        let note: Option<String> = request.json()?;
+                        Ok::<_, laravel::Error>(format!("{note:?}"))
                     });
                     route
                         .post("/webhook", |request: Request| async move {
@@ -456,6 +462,58 @@ mod bodies {
             (status, text.as_str()),
             (200, r#"Post { title: "Hello", summary: None }"#)
         );
+    }
+
+    #[tokio::test]
+    async fn json_lists_pass_through_the_input_middleware() {
+        let (status, text) = send("/api/import", r#"[{"sku":"  A  "},{"sku":"B "}]"#, &[]).await;
+        assert_eq!((status, text.as_str()), (200, "A,B"));
+
+        let (status, text) = send("/api/note", r#""  hello  ""#, &[]).await;
+        assert_eq!((status, text.as_str()), (200, r#"Some("hello")"#));
+
+        let (status, text) = send("/api/note", r#""   ""#, &[]).await;
+        assert_eq!((status, text.as_str()), (200, "None"));
+    }
+
+    #[tokio::test]
+    async fn json_list_transforms_respect_except_paths_and_ignore_object_only_transforms() {
+        struct AddSource;
+
+        impl Middleware for AddSource {
+            async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+                request.transform_input(|input| {
+                    input.insert("source".to_owned(), serde_json::json!("api"));
+                });
+                Ok(next.run(request).await)
+            }
+        }
+
+        let app = Application::configure()
+            .replace_env(Env::default())
+            .with_middleware(|middleware, _| {
+                middleware.replace(laravel::http::middleware::TrimStrings::except(["0.sku", "*.note"]));
+            })
+            .with_routing(|routing, _| {
+                routing.api(|route: &mut Router| {
+                    route
+                        .post(
+                            "/import",
+                            |Json(items): Json<Vec<Item>>| async move { format!("{items:?}") },
+                        )
+                        .middleware(AddSource);
+                });
+            })
+            .create();
+
+        app.post("/api/import")
+            .json(serde_json::json!([
+                { "sku": "  A  ", "note": "" },
+                { "sku": "  B  ", "note": "  hi  " },
+            ]))
+            .await
+            .assert_ok()
+            .assert_see(r#"[Item { sku: "  A  ", note: None }, Item { sku: "B", note: Some("  hi  ") }]"#);
     }
 
     #[tokio::test]

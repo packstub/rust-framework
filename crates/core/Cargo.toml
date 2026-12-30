@@ -17,10 +17,10 @@ name = "laravel"
 doc = false
 
 [features]
-database = ["dep:sqlx"]
-database-mysql = ["database", "sqlx/mysql"]
-database-postgres = ["database", "sqlx/postgres"]
-database-sqlite = ["database", "sqlx/sqlite"]
+database = []
+database-mysql = ["database"]
+database-postgres = ["database"]
+database-sqlite = ["database"]
 inertia = []
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
 
@@ -38,26 +38,31 @@ cbc.workspace = true
 cookie.workspace = true
 deunicode.workspace = true
 dotenvy.workspace = true
+fixed_decimal.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 hmac.workspace = true
 http.workspace = true
 http-body.workspace = true
+icu_locale_core.workspace = true
+icu_locale_fallback.workspace = true
+icu_plurals.workspace = true
 idna.workspace = true
 indexmap.workspace = true
 inventory.workspace = true
 jiff.workspace = true
 log.workspace = true
+laravel_inflector.workspace = true
 laravel-rust-macros.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
-pluralizer.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
-sqlx = { workspace = true, optional = true }
+subtle.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-opentelemetry = { workspace = true, optional = true }

@@ -2,8 +2,8 @@
 //! as `local.rs`, refusing every operation. Configure an S3 or R2 disk instead.
 
 use super::{ByteStream, EntryStream, Metadata, ReadFile, error};
-use crate::Result;
 use crate::config::filesystems::LocalDisk;
+use crate::{Error, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -66,6 +66,13 @@ impl Local {
         Err(error::unsupported(REASON))
     }
 
+    pub async fn delete_many(&self, paths: &[String]) -> Vec<(String, Error)> {
+        paths
+            .iter()
+            .map(|path| (path.clone(), error::unsupported(REASON)))
+            .collect()
+    }
+
     pub async fn make_directory(&self, _path: &str) -> Result<()> {
         Err(error::unsupported(REASON))
     }
@@ -91,6 +98,6 @@ impl Local {
     }
 }
 
-pub(crate) fn stream_file(_file: std::fs::File) -> ByteStream {
+pub(crate) fn stream_file(_file: impl Into<tokio::fs::File>) -> ByteStream {
     Box::pin(futures_util::stream::once(async { Err(error::unsupported(REASON)) }))
 }

@@ -1,21 +1,18 @@
-use crate::console::ConsoleInternals as _;
 use std::ffi::OsString;
-use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use futures_util::{FutureExt, future::FusedFuture};
+use tracing::Instrument;
+
 #[cfg(not(target_arch = "wasm32"))]
-use super::connections::LimitedListener;
-use super::{Application, LoggingError, shutdown_signal};
+use super::connections::{self, LimitedListener};
+use super::{Application, LoggingError, shutdown_signal, telemetry};
 use crate::config::dotenv;
 use crate::console::markup::clean;
-use crate::console::{CommandsInternals as _, Console};
+use crate::console::{CommandsInternals as _, Console, ConsoleInternals as _};
 use crate::context::{App, Context, Internals};
-use crate::error::ErrorInternals as _;
 use crate::errors::panic;
-#[cfg(not(target_arch = "wasm32"))]
-use axum::serve::ListenerExt as _;
-use futures_util::{FutureExt, future::FusedFuture};
 
 impl Application {
     /// Run the console command given on the command line, or serve the application when there's
@@ -44,6 +41,28 @@ impl Application {
     /// either way. A second after that, the process exits without waiting for blocking work that's
     /// still running.
     pub fn run(self) -> ExitCode {
+        if let Err(code) = Self::export_dotenv(&self.dotenv) {
+            return code;
+        }
+
+        self.run_command_line()
+    }
+
+    pub(super) fn export_dotenv(vars: &[(String, String)]) -> Result<(), ExitCode> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            Console::terminal().error(
+                "`Application::run` starts its own async runtime, so call it from a synchronous `fn main`; \
+                 inside a runtime, use `Application::serve`",
+            );
+            return Err(ExitCode::FAILURE);
+        }
+
+        // SAFETY: the check above returned inside a runtime; the runtime and logging threads start later...
+        unsafe { dotenv::export(vars) };
+        Ok(())
+    }
+
+    pub(super) fn run_command_line(self) -> ExitCode {
         let mut arguments = std::env::args_os();
         let program = arguments.next().unwrap_or_else(|| OsString::from("app"));
 
@@ -51,19 +70,6 @@ impl Application {
     }
 
     fn run_with(self, program: OsString, arguments: Vec<OsString>) -> ExitCode {
-        // Fail before exporting `.env`, which is only safe before any runtime thread starts...
-        if tokio::runtime::Handle::try_current().is_ok() {
-            Console::terminal().error(
-                "`Application::run` starts its own async runtime, so call it from a synchronous `fn main`; \
-                 inside a runtime, use `Application::serve`",
-            );
-            return ExitCode::FAILURE;
-        }
-
-        // Export `.env` for external libraries before the runtime and logging threads can read it...
-        // SAFETY: the check above returned inside a runtime; the runtime and logging threads start later...
-        unsafe { dotenv::export(&self.dotenv) };
-
         let _logs = match self.init_logging() {
             Ok(logs) => Some(logs),
             Err(LoggingError::AlreadyInstalled) => None,
@@ -119,48 +125,50 @@ impl Application {
         let context = Context::new(Arc::clone(&self.shared), None);
         context
             .clone()
-            .scope(async {
+            .run_work(async {
                 let result = panic::catch(async {
-                    self.boot().await?;
                     default_to_serve(&mut arguments);
+                    let commands = self.shared.part::<crate::console::Commands>();
+                    if let Err(error) = self.boot().await {
+                        commands.record(program, arguments);
+                        return Err(error);
+                    }
                     let _ = context.local::<CommandApplication>().0.set(self.clone());
                     let _ = context.local::<crate::console::Invoker>().0.set(self.invoke());
-                    let code = self
-                        .shared
-                        .part::<crate::console::Commands>()
-                        .run(program, arguments, console)
-                        .await?;
+                    let code = commands.run(program, arguments, console).await?;
                     console.ensure_written()?;
                     Ok(code)
                 })
                 .await;
 
-                let span = crate::console::command_span(&context).entered();
-                let code = match result {
+                let span = crate::console::command_span(&context);
+                let code = span.in_scope(|| match result {
                     Ok(code) => {
                         if code != 0 {
-                            crate::foundation::telemetry::fail(
-                                &span,
-                                &crate::foundation::telemetry::Summary::exit_code(i64::from(code)),
-                            );
+                            telemetry::fail(&span, &telemetry::Summary::exit_code(i64::from(code)));
                         }
                         code
                     }
                     Err(error) => {
                         let code = self.command_failed(&error, console);
                         if code != 0 {
-                            crate::foundation::telemetry::fail(&span, &error);
+                            telemetry::fail(&span, &error);
                         }
                         code
                     }
-                };
-                span.record("process.exit.code", i64::from(code));
-                tracing::debug!(
-                    target: super::telemetry::COMMAND_TARGET,
-                    exit_code = code,
-                    duration_ms = crate::foundation::telemetry::duration_ms(started.elapsed()),
-                    "Command finished",
-                );
+                });
+                if let Some(finish) = context.finish() {
+                    finish.instrument(span.clone()).await;
+                }
+                span.in_scope(|| {
+                    span.record("process.exit.code", i64::from(code));
+                    tracing::debug!(
+                        target: telemetry::COMMAND_TARGET,
+                        exit_code = code,
+                        duration_ms = telemetry::duration_ms(started.elapsed()),
+                        "Command finished",
+                    );
+                });
 
                 code
             })
@@ -210,9 +218,7 @@ impl Application {
         let shared = Arc::clone(&self.shared);
         let result = async {
             self.check_auth_pages().map_err(std::io::Error::other)?;
-            self.boot()
-                .await
-                .map_err(|error| std::io::Error::other(error.for_boot("the application failed to boot")))?;
+            self.boot().await.map_err(std::io::Error::other)?;
 
             let listener = tokio::net::TcpListener::bind(address).await?;
             self.serve_on(listener, console, shutdown_signal()).await
@@ -232,6 +238,8 @@ impl Application {
         let address = listener.local_addr()?;
         let grace = self.config().server.shutdown_timeout;
         let max_connections = self.config().server.max_connections;
+        let idle_timeout = self.config().server.idle_timeout;
+        let body_timeout = self.config().server.body_timeout;
         let shared = Arc::clone(&self.shared);
         crate::task::ticks::start(
             &Context::new(Arc::clone(&self.shared), None),
@@ -241,13 +249,10 @@ impl Application {
         console.info(format!("Server running at `http://{address}`. Press Ctrl+C to stop."));
 
         let (stopping, stopped) = tokio::sync::oneshot::channel();
-        // axum gives any `TapIo` listener `ConnectInfo<SocketAddr>`, which our own listener can't implement...
-        let listener = LimitedListener::new(listener, max_connections).tap_io(|_| ());
-        let server = axum::serve(
-            listener,
-            self.router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
+        let listener = LimitedListener::new(listener, max_connections);
+        let idle = (!idle_timeout.is_zero()).then_some(*idle_timeout);
+        let body_timeout = (!body_timeout.is_zero()).then_some(*body_timeout);
+        let server = connections::serve(listener, self.router, idle, body_timeout, async move {
             shutdown.await;
             shared.shutdown.begin();
             let _ = stopping.send(());
@@ -262,7 +267,7 @@ impl Application {
             }
         };
 
-        let mut server = std::pin::pin!(server.into_future().fuse());
+        let mut server = std::pin::pin!(server.fuse());
         tokio::select! {
             result = async {
                 let result = server.as_mut().await;
@@ -319,11 +324,11 @@ async fn finish(shared: &Arc<App>, interrupted: impl Future<Output = ()>) {
         biased;
         () = shared.shutdown.background_finished() => true,
         () = tokio::time::sleep_until(deadline) => {
-            tracing::warn!(target: super::telemetry::COMMAND_TARGET, "Cutting off background work still in progress after {grace}");
+            tracing::warn!(target: telemetry::COMMAND_TARGET, "Cutting off background work still in progress after {grace}");
             false
         }
         () = interrupted => {
-            tracing::warn!(target: super::telemetry::COMMAND_TARGET, "Interrupted: cutting off background work still in progress");
+            tracing::warn!(target: telemetry::COMMAND_TARGET, "Interrupted: cutting off background work still in progress");
             false
         }
     };
@@ -333,7 +338,7 @@ async fn finish(shared: &Arc<App>, interrupted: impl Future<Output = ()>) {
         && tokio::time::timeout_at(deadline, shared.part::<crate::task::ticks::Ticking>().finish(shared))
             .await
             .inspect_err(|_| {
-                tracing::warn!(target: super::telemetry::COMMAND_TARGET, "Cutting off shutdown ticks still running after {grace}");
+                tracing::warn!(target: telemetry::COMMAND_TARGET, "Cutting off shutdown ticks still running after {grace}");
             })
             .is_ok();
 
@@ -364,13 +369,51 @@ fn default_to_serve(arguments: &mut Vec<OsString>) {
 
 const CLOSING: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// The application a command runs in, for a command that takes `&Application`.
+#[derive(Default)]
+struct CommandApplication(std::sync::OnceLock<Application>);
+
+impl Application {
+    /// How a command runs another command in this application, as the scheduler does.
+    fn invoke(&self) -> crate::console::Invoke {
+        let app = self.clone();
+
+        crate::console::Invoke(Arc::new(move |arguments, console| {
+            let app = app.clone();
+            Box::pin(async move { app.run_command(OsString::from("app"), arguments, console).await })
+        }))
+    }
+
+    /// The application of the running command.
+    ///
+    /// `#[command]` passes this application to a handler that takes `&Application`.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a console command.
+    #[doc(hidden)]
+    #[must_use]
+    #[track_caller]
+    pub fn __of_command() -> Self {
+        Context::expect("a command's `&Application` argument")
+            .local::<CommandApplication>()
+            .0
+            .get()
+            .cloned()
+            .expect("a command takes `&Application` only when the application runs it")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::logging::LogChannel;
     use crate::event::{self, Event};
+    use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
     use tokio::sync::Notify;
 
     use crate::console::clap;
@@ -588,22 +631,19 @@ mod tests {
 
     #[test]
     fn the_process_stops_when_its_log_files_cant_be_written() {
-        let file = std::env::temp_dir().join(format!("laravel-unwritable-logs-{}", std::process::id()));
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("base");
         std::fs::write(&file, "").unwrap();
         let app = Application::configure()
             .replace_env(crate::config::Env::default())
-            .with_config({
-                let file = file.clone();
-                move |config, _| {
-                    config.app.base_path = file;
-                    config.logging.channels = vec![LogChannel::stderr(), LogChannel::daily()];
-                }
+            .with_config(move |config, _| {
+                config.app.base_path = file;
+                config.logging.channels = vec![LogChannel::stderr(), LogChannel::daily()];
             })
             .create();
 
         let code = app.run_with("app".into(), vec!["route:list".into()]);
 
-        let _ = std::fs::remove_file(file);
         assert_eq!(code, ExitCode::FAILURE);
     }
 
@@ -684,7 +724,7 @@ mod tests {
     #[tokio::test]
     async fn server_drains_database_work_before_closing_pools_and_bounds_external_leases() -> crate::Result<()> {
         use crate::config::database::ConnectionConfig;
-        use crate::db::{DatabaseManager, sqlx::Sqlite};
+        use crate::db::{DatabaseError, DatabaseManager};
 
         for held_lease in [false, true] {
             let app = Application::configure()
@@ -699,13 +739,17 @@ mod tests {
                 })
                 .create();
             let manager = app.resolve::<DatabaseManager>().await;
-            let connection = manager.default_connection()?.typed::<Sqlite>()?;
-            let pool = connection.native_pool().await?;
-            let lease = if held_lease { Some(pool.acquire().await?) } else { None };
+            let connection = manager.default_connection()?;
+            let lease = if held_lease {
+                Some(connection.begin().await?)
+            } else {
+                None
+            };
             let entered = Arc::new(Notify::new());
             let release = Arc::new(Notify::new());
             let finished = Arc::new(AtomicUsize::new(0));
             app.scope({
+                let connection = connection.clone();
                 let entered = Arc::clone(&entered);
                 let release = Arc::clone(&release);
                 let finished = Arc::clone(&finished);
@@ -726,38 +770,29 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), entered.notified())
                 .await
                 .unwrap();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let observer = app.clone();
-            let (stop, stopped) = tokio::sync::oneshot::channel();
-            let mut server = tokio::spawn(async move {
-                app.serve_on(listener, &mut Console::captured(), async {
-                    let _ = stopped.await;
-                })
-                .await
-            });
+            let (_, stop, server) = serving(app).await;
             stop.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(5), observer.shared.shutdown.begun())
                 .await
                 .unwrap();
-            assert!(
-                !pool.is_closed(),
+            assert_eq!(
+                connection.query("SELECT 1").scalar::<i64>().await?,
+                Some(1),
                 "in-flight work may still acquire database connections"
             );
             release.notify_one();
-            let result = tokio::time::timeout(Duration::from_secs(4), &mut server).await;
-            if result.is_err() {
-                server.abort();
-            }
-            result
-                .expect("held native leases cannot hang server shutdown")
-                .unwrap()?;
+            stopped(server).await?;
             assert_eq!(finished.load(Ordering::SeqCst), 1);
-            assert!(pool.is_closed());
+            let after_stop = connection.query("SELECT 1").scalar::<i64>().await.unwrap_err();
+            assert!(matches!(
+                after_stop.downcast_ref::<DatabaseError>(),
+                Some(DatabaseError::PoolClosed)
+            ));
             drop(lease);
             tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
                 .await
                 .unwrap();
-            assert_eq!(pool.size(), 0);
         }
         Ok(())
     }
@@ -766,7 +801,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_command_closes_database_pools_after_its_background_work() -> crate::Result<()> {
         use crate::config::database::ConnectionConfig;
-        use crate::db::{DatabaseManager, sqlx::Sqlite};
+        use crate::db::{DatabaseError, DatabaseManager};
 
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -776,10 +811,7 @@ mod tests {
             let release = Arc::clone(&release);
             let finished = Arc::clone(&finished);
             async move {
-                let connection = crate::resolve::<DatabaseManager>()
-                    .await?
-                    .default_connection()?
-                    .typed::<Sqlite>()?;
+                let connection = crate::resolve::<DatabaseManager>().await?.default_connection()?;
                 let mut tx = connection.begin().await?;
                 entered.notify_one();
                 release.notified().await;
@@ -798,13 +830,7 @@ mod tests {
             config.database.default = "sqlite".into();
         })
         .create();
-        let pool = app
-            .resolve::<DatabaseManager>()
-            .await
-            .default_connection()?
-            .typed::<Sqlite>()?
-            .native_pool()
-            .await?;
+        let connection = app.resolve::<DatabaseManager>().await.default_connection()?;
 
         let finishing = run_and_finish(&app, "work", std::future::pending());
         let ((code, _), ()) = tokio::join!(finishing, async {
@@ -814,8 +840,9 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), app.shared.shutdown.begun())
                 .await
                 .unwrap();
-            assert!(
-                !pool.is_closed(),
+            assert_eq!(
+                connection.query("SELECT 1").scalar::<i64>().await.unwrap(),
+                Some(1),
                 "background work may still acquire database connections"
             );
             release.notify_one();
@@ -823,19 +850,17 @@ mod tests {
 
         assert_eq!(code, 0);
         assert_eq!(finished.load(Ordering::SeqCst), 1);
-        assert!(pool.is_closed());
+        let after_stop = connection.query("SELECT 1").scalar::<i64>().await.unwrap_err();
+        assert!(matches!(
+            after_stop.downcast_ref::<DatabaseError>(),
+            Some(DatabaseError::PoolClosed)
+        ));
         Ok(())
     }
 
     #[tokio::test]
     async fn an_idle_server_waits_for_background_work_then_enforces_its_deadline() {
         for (complete, event) in [(true, true), (false, true), (true, false), (false, false)] {
-            struct Payload(Arc<AtomicUsize>);
-            impl Drop for Payload {
-                fn drop(&mut self) {
-                    self.0.fetch_add(1, Ordering::SeqCst);
-                }
-            }
             let entered = Arc::new(Notify::new());
             let release = Arc::new(Notify::new());
             let dropped = Arc::new(AtomicUsize::new(0));
@@ -848,7 +873,7 @@ mod tests {
                     let entered = Arc::clone(&entered);
                     let release = Arc::clone(&release);
                     move |events, _| {
-                        events.listen(move |event: Event<Payload>| {
+                        events.listen(move |event: Event<Dropped>| {
                             let entered = Arc::clone(&entered);
                             let release = Arc::clone(&release);
                             async move {
@@ -861,7 +886,7 @@ mod tests {
                 })
                 .create();
             app.scope(async || {
-                let payload = Payload(Arc::clone(&dropped));
+                let payload = Dropped(Arc::clone(&dropped));
                 if event {
                     event::dispatch_background(payload).unwrap();
                 } else {
@@ -880,15 +905,8 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), entered.notified())
                 .await
                 .unwrap();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let observer = app.clone();
-            let (stop, stopped) = tokio::sync::oneshot::channel();
-            let mut server = tokio::spawn(async move {
-                app.serve_on(listener, &mut Console::captured(), async {
-                    let _ = stopped.await;
-                })
-                .await
-            });
+            let (_, stop, server) = serving(app).await;
             stop.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(5), observer.shared.shutdown.begun())
                 .await
@@ -902,56 +920,49 @@ mod tests {
             if complete {
                 release.notify_one();
             }
-            let result = tokio::time::timeout(Duration::from_secs(5), &mut server).await;
-            if result.is_err() {
-                server.abort();
-            }
-            result
-                .expect("shutdown is bounded")
-                .expect("server did not panic")
-                .unwrap();
+            stopped(server).await.unwrap();
             assert_eq!(dropped.load(Ordering::SeqCst), 1);
         }
     }
 
-    fn serving(
+    async fn serving(
         app: Application,
     ) -> (
+        SocketAddr,
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<std::io::Result<()>>,
     ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             app.serve_on(listener, &mut Console::captured(), async {
                 let _ = stopped.await;
             })
             .await
         });
-        (stop, server)
+        (address, stop, server)
     }
 
-    async fn stopped(server: tokio::task::JoinHandle<std::io::Result<()>>) -> std::io::Result<()> {
-        tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .expect("shutdown is bounded")
-            .expect("server did not panic")
+    async fn stopped(mut server: tokio::task::JoinHandle<std::io::Result<()>>) -> std::io::Result<()> {
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut server).await;
+        if result.is_err() {
+            server.abort();
+        }
+        result.expect("shutdown is bounded").expect("server did not panic")
+    }
+
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    async fn connect(address: SocketAddr, request: &[u8]) -> TcpStream {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        stream
     }
 
     #[tokio::test]
     async fn connections_past_the_limit_wait_until_an_open_one_closes() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        async fn request(address: SocketAddr) -> tokio::net::TcpStream {
-            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-            stream
-                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                .await
-                .unwrap();
-            stream
-        }
-
-        async fn status_line(stream: &mut tokio::net::TcpStream, wait: Duration) -> Option<String> {
+        async fn status_line(stream: &mut TcpStream, wait: Duration) -> Option<String> {
             let mut buffer = [0; 12];
             tokio::time::timeout(wait, stream.read_exact(&mut buffer))
                 .await
@@ -965,22 +976,14 @@ mod tests {
                 .replace_env(crate::config::Env::default())
                 .with_config(move |config, _| config.server.max_connections = max)
                 .create();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let server = tokio::spawn(async move {
-                app.serve_on(listener, &mut Console::captured(), async {
-                    let _ = stopped.await;
-                })
-                .await
-            });
+            let (address, stop, server) = serving(app).await;
 
             // The first connection stays open after its response, as a keep-alive connection does...
-            let mut first = request(address).await;
+            let mut first = connect(address, REQUEST).await;
             let status = status_line(&mut first, Duration::from_secs(5)).await;
             assert_eq!(status.as_deref(), Some("HTTP/1.1 404"));
 
-            let mut second = request(address).await;
+            let mut second = connect(address, REQUEST).await;
             let early = status_line(&mut second, Duration::from_millis(300)).await;
             assert_eq!(early.is_none(), waits, "max_connections = {max}");
 
@@ -992,11 +995,676 @@ mod tests {
 
             drop(second);
             stop.send(()).unwrap();
-            tokio::time::timeout(Duration::from_secs(5), server)
+            stopped(server).await.unwrap();
+        }
+    }
+
+    mod idle_timeout {
+        use super::*;
+        use crate::http::Request;
+        use crate::http::sse::EventStream;
+        use hyper_util::rt::TokioIo;
+
+        const IDLE: Duration = Duration::from_millis(200);
+
+        fn app(idle: Duration, max_connections: usize) -> Application {
+            app_noting(idle, max_connections, Arc::default())
+        }
+
+        fn app_noting(idle: Duration, max_connections: usize, entered: Arc<Notify>) -> Application {
+            Application::configure()
+                .replace_env(crate::config::Env::from_iter([("APP_KEY", "")]))
+                .with_config(move |config, _| {
+                    config.server.idle_timeout = idle.into();
+                    config.server.max_connections = max_connections;
+                })
+                .with_routing(|routing, _| {
+                    routing.api_prefix("");
+                    routing.api(|route| {
+                        route.get("/", || async { "Home" });
+                        route.get("/slow", move || {
+                            let entered = Arc::clone(&entered);
+                            async move {
+                                entered.notify_one();
+                                tokio::time::sleep(Duration::from_millis(600)).await;
+                                "Slow"
+                            }
+                        });
+                        route.get("/ip", |request: Request| async move { request.ip().to_string() });
+                        route.get("/stream", || async {
+                            EventStream::channel(async |events| {
+                                events.send("ping").await?;
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                Ok(())
+                            })
+                        });
+                        route.get("/upgrade", |mut request: Request| async move {
+                            let upgrade = request
+                                .extensions_mut()
+                                .remove::<hyper::upgrade::OnUpgrade>()
+                                .expect("the request can be upgraded");
+                            tokio::spawn(async move {
+                                let (mut reader, mut writer) = tokio::io::split(TokioIo::new(upgrade.await.unwrap()));
+                                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                            });
+                            http::Response::builder()
+                                .status(101)
+                                .header("connection", "upgrade")
+                                .header("upgrade", "test")
+                                .body(axum::body::Body::empty())
+                                .unwrap()
+                        });
+                    });
+                })
+                .create()
+        }
+
+        async fn until_closed(stream: &mut TcpStream) -> Vec<u8> {
+            let mut received = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut received))
                 .await
-                .expect("shutdown is bounded")
-                .unwrap()
+                .expect("the server closes the connection");
+            received
+        }
+
+        async fn closed_after(address: SocketAddr, request: &[u8]) -> (Duration, Vec<u8>) {
+            let started = Instant::now();
+            let received = until_closed(&mut connect(address, request).await).await;
+            (started.elapsed(), received)
+        }
+
+        async fn until_received(stream: &mut TcpStream, text: &str) -> String {
+            let mut received = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !String::from_utf8_lossy(&received).contains(text) {
+                    let mut chunk = [0; 512];
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    assert_ne!(read, 0, "the connection closed before `{text}` arrived");
+                    received.extend_from_slice(&chunk[..read]);
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("`{text}` did not arrive"));
+            String::from_utf8_lossy(&received).into_owned()
+        }
+
+        async fn stays_open(stream: &mut TcpStream) -> bool {
+            tokio::time::timeout(Duration::from_millis(600), async {
+                let mut chunk = [0; 512];
+                while matches!(stream.read(&mut chunk).await, Ok(read) if read > 0) {}
+            })
+            .await
+            .is_err()
+        }
+
+        fn around_the_timeout(elapsed: Duration) {
+            assert!(elapsed >= Duration::from_millis(150), "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        }
+
+        async fn stop(stop: tokio::sync::oneshot::Sender<()>, server: tokio::task::JoinHandle<std::io::Result<()>>) {
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_connection_that_never_finishes_its_request_head_is_closed() {
+            let (address, stopper, server) = serving(app(IDLE, 0)).await;
+
+            for sent in [&b""[..], b"GET / HTTP/1.1\r\nHost: localhost\r\n"] {
+                let (elapsed, received) = closed_after(address, sent).await;
+
+                around_the_timeout(elapsed);
+                assert!(received.is_empty());
+            }
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn headers_that_trickle_in_are_cut_off_at_the_timeout_in_total() {
+            let (address, stopper, server) = serving(app(IDLE, 0)).await;
+
+            let started = Instant::now();
+            let mut stream = connect(address, b"").await;
+            for byte in REQUEST.iter().take(REQUEST.len() - 4) {
+                if stream.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let received = until_closed(&mut stream).await;
+            let elapsed = started.elapsed();
+
+            around_the_timeout(elapsed);
+            assert!(elapsed < Duration::from_millis(1200), "{elapsed:?}");
+            assert!(received.is_empty());
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn a_keep_alive_connection_is_closed_once_it_sits_idle() {
+            let (address, stopper, server) = serving(app(IDLE, 0)).await;
+
+            let (elapsed, received) = closed_after(address, REQUEST).await;
+
+            around_the_timeout(elapsed);
+            assert!(received.starts_with(b"HTTP/1.1 200"), "{received:?}");
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn a_handler_may_take_longer_than_the_timeout() {
+            let (address, stopper, server) = serving(app(IDLE, 0)).await;
+
+            let mut stream = connect(address, b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+            let started = Instant::now();
+            let response = until_received(&mut stream, "Slow").await;
+
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(started.elapsed() >= Duration::from_millis(600));
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn event_streams_and_upgraded_connections_outlive_the_timeout() {
+            let (address, stopper, server) = serving(app(IDLE, 0)).await;
+
+            let mut events = connect(address, b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+            until_received(&mut events, "ping").await;
+            assert!(stays_open(&mut events).await, "the event stream stays open");
+
+            let mut upgraded = connect(
+                address,
+                b"GET /upgrade HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n",
+            )
+            .await;
+            until_received(&mut upgraded, "\r\n\r\n").await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            upgraded.write_all(b"x").await.unwrap();
+            let echoed = tokio::time::timeout(Duration::from_secs(5), upgraded.read_u8())
+                .await
+                .expect("the upgraded connection answers");
+            assert_eq!(echoed.unwrap(), b'x');
+
+            drop((events, upgraded));
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn a_silent_connection_no_longer_holds_the_only_place_under_the_limit() {
+            let (address, stopper, server) = serving(app(IDLE, 1)).await;
+
+            let started = Instant::now();
+            let _silent = connect(address, b"").await;
+            let response = until_received(&mut connect(address, REQUEST).await, "Home").await;
+
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            around_the_timeout(started.elapsed());
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn a_timeout_of_zero_waits_for_silent_connections_forever() {
+            let (address, stopper, server) = serving(app(Duration::ZERO, 1)).await;
+
+            let mut silent = connect(address, b"").await;
+            assert!(stays_open(&mut silent).await, "the silent connection stays open");
+
+            let mut waiting = connect(address, REQUEST).await;
+            assert!(
+                stays_open(&mut waiting).await,
+                "the silent connection holds the only place"
+            );
+
+            drop(silent);
+            until_received(&mut waiting, "Home").await;
+            drop(waiting);
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn requests_served_by_the_server_know_their_peer() {
+            let (address, stopper, server) = serving(app(IDLE, 0)).await;
+
+            let mut stream = connect(
+                address,
+                b"GET /ip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            let received = until_closed(&mut stream).await;
+
+            let response = String::from_utf8_lossy(&received);
+            assert!(response.ends_with("127.0.0.1"), "{response}");
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn a_timeout_too_long_to_count_does_not_stop_the_server_answering() {
+            let (address, stopper, server) = serving(app(Duration::from_secs(u64::MAX), 0)).await;
+
+            let response = until_received(&mut connect(address, REQUEST).await, "Home").await;
+
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn stopping_finishes_requests_in_flight_and_ignores_silent_connections() {
+            let entered = Arc::new(Notify::new());
+            let (address, stopper, server) =
+                serving(app_noting(Duration::from_secs(75), 0, Arc::clone(&entered))).await;
+
+            let _silent = connect(address, b"").await;
+            let mut running = connect(address, b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("the request reaches its handler");
+            let stopping = Instant::now();
+            stopper.send(()).unwrap();
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!server.is_finished(), "the server waits for the request in flight");
+            let response = until_received(&mut running, "Slow").await;
+            stopped(server).await.unwrap();
+
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(stopping.elapsed() < Duration::from_secs(2), "{:?}", stopping.elapsed());
+        }
+    }
+
+    mod body_timeout {
+        use super::*;
+        use crate::http::Request;
+
+        fn app(timeout: Duration) -> Application {
+            Application::configure()
+                .replace_env(crate::config::Env::from_iter([("APP_KEY", "")]))
+                .with_config(move |config, _| config.server.body_timeout = timeout.into())
+                .with_routing(|routing, _| {
+                    routing.api_prefix("");
+                    routing.api(|route| {
+                        route.post("/ignore", || async { "ignored" });
+                        route.post("/read", |mut request: Request| async move {
+                            request.load_input().await?;
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            Ok::<_, crate::Error>("read")
+                        });
+                        route
+                            .post("/hurried", |_request: Request| async { "read" })
+                            .middleware(crate::http::middleware::Timeout::after(Duration::from_millis(300)));
+                        route.post("/late", |body: axum::body::Body| async move {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            axum::body::to_bytes(body, usize::MAX)
+                                .await
+                                .map(|_| "read")
+                                .map_err(|_| crate::abort(400))
+                        });
+                    });
+                })
+                .create()
+        }
+
+        async fn status_line(stream: &mut TcpStream, wait: Duration) -> Option<String> {
+            let mut buffer = [0; 12];
+            tokio::time::timeout(wait, stream.read_exact(&mut buffer))
+                .await
+                .ok()?
+                .ok()?;
+            Some(String::from_utf8_lossy(&buffer).into_owned())
+        }
+
+        async fn until_closed(stream: &mut TcpStream, wait: Duration) -> String {
+            let mut received = Vec::new();
+            let _ = tokio::time::timeout(wait, stream.read_to_end(&mut received))
+                .await
+                .expect("the server closes the connection");
+            String::from_utf8_lossy(&received).into_owned()
+        }
+
+        async fn assert_trickle_times_out(stream: TcpStream, chunk: &'static [u8], chunks: usize) {
+            let (mut reader, mut writer) = stream.into_split();
+            let trickle = tokio::spawn(async move {
+                for _ in 0..chunks {
+                    if writer.write_all(chunk).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+
+            let mut buffer = [0; 12];
+            tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut buffer))
+                .await
+                .expect("the server answers a trickling body")
                 .unwrap();
+            assert_eq!(&buffer, b"HTTP/1.1 408");
+            trickle.abort();
+        }
+
+        #[tokio::test]
+        async fn a_response_doesnt_wait_for_a_body_that_never_arrives() {
+            let (address, stop, server) = serving(app(Duration::from_secs(60))).await;
+
+            let mut stream = connect(
+                address,
+                b"POST /ignore HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n",
+            )
+            .await;
+            let response = until_closed(&mut stream, Duration::from_secs(5)).await;
+
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.ends_with("ignored"), "{response}");
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_body_that_stops_arriving_fails_with_408() {
+            let (address, stop, server) = serving(app(Duration::from_millis(200))).await;
+
+            let started = Instant::now();
+            let mut stream = connect(
+                address,
+                b"POST /read HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{\"a\"",
+            )
+            .await;
+            let response = until_closed(&mut stream, Duration::from_secs(5)).await;
+
+            assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+            assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn the_wait_starts_when_the_handler_reads_the_body() {
+            let (address, stop, server) = serving(app(Duration::from_millis(200))).await;
+
+            let mut stream = connect(
+                address,
+                b"POST /late HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n",
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            stream.write_all(b"{\"a\":1}\n").await.unwrap();
+            let status = status_line(&mut stream, Duration::from_secs(5)).await;
+
+            assert_eq!(status.as_deref(), Some("HTTP/1.1 200"));
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn an_upload_that_stops_arriving_fails_with_408() {
+            let (address, stop, server) = serving(app(Duration::from_millis(200))).await;
+
+            let mut stream = connect(
+                address,
+                b"POST /read HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 1000\r\n\r\n--b\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"a.jpg\"\r\n\r\nabc",
+            )
+            .await;
+            let response = until_closed(&mut stream, Duration::from_secs(5)).await;
+
+            assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn an_upload_that_trickles_in_fails_with_408() {
+            let (address, stop, server) = serving(app(Duration::from_millis(300))).await;
+
+            let stream = connect(
+                address,
+                b"POST /read HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 1000\r\n\r\n--b\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"a.jpg\"\r\n\r\n",
+            )
+            .await;
+            assert_trickle_times_out(stream, b"a", 1000).await;
+
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_slow_body_that_keeps_arriving_is_read() {
+            let (address, stop, server) = serving(app(Duration::from_millis(300))).await;
+
+            let body = format!("{{\"a\":\"{}\"}}", "a".repeat(48 * 1024));
+            let (first, rest) = body.as_bytes().split_at(24 * 1024);
+            let request = format!(
+                "POST /read HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let mut stream = connect(address, request.as_bytes()).await;
+            for chunk in [first, rest] {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                stream.write_all(chunk).await.unwrap();
+            }
+            let status = status_line(&mut stream, Duration::from_secs(5)).await;
+
+            assert_eq!(status.as_deref(), Some("HTTP/1.1 200"));
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn spoofing_methods_waits_for_a_form_only_so_long_in_all() {
+            let (address, stop, server) = serving(app(Duration::from_millis(300))).await;
+
+            let stream = connect(
+                address,
+                b"POST /ignore HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1048576\r\n\r\n",
+            )
+            .await;
+            assert_trickle_times_out(stream, &[b'a'; 8192], 128).await;
+
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_client_waiting_to_send_its_body_is_answered_at_once() {
+            let (address, stop, server) = serving(app(Duration::from_secs(60))).await;
+
+            let mut stream = connect(
+                address,
+                b"POST /ignore HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 10\r\n\r\n",
+            )
+            .await;
+            let status = status_line(&mut stream, Duration::from_secs(2)).await;
+
+            assert_eq!(status.as_deref(), Some("HTTP/1.1 200"));
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn bodies_that_arrive_keep_the_connection_open() {
+            let (address, stop, server) = serving(app(Duration::from_millis(100))).await;
+
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            for path in ["/read", "/ignore", "/read"] {
+                let request = format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{{\"a\":1}}\n"
+                );
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut received = Vec::new();
+                let expected = if path == "/read" { "read" } else { "ignored" };
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !String::from_utf8_lossy(&received).ends_with(expected) {
+                        let mut chunk = [0; 512];
+                        let read = stream.read(&mut chunk).await.unwrap();
+                        assert_ne!(read, 0, "the connection closed after POST {path}");
+                        received.extend_from_slice(&chunk[..read]);
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("POST {path} wasn't answered"));
+
+                let response = String::from_utf8_lossy(&received);
+                assert!(response.starts_with("HTTP/1.1 200"), "POST {path}: {response}");
+            }
+
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn without_a_body_timeout_the_routes_timeout_still_ends_a_stalled_body() {
+            let (address, stop, server) = serving(app(Duration::ZERO)).await;
+
+            let mut stream = connect(
+                address,
+                b"POST /hurried HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{\"a\"",
+            )
+            .await;
+            let status = status_line(&mut stream, Duration::from_secs(5)).await;
+
+            assert_eq!(status.as_deref(), Some("HTTP/1.1 503"));
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_zero_body_timeout_waits_for_the_body() {
+            let (address, stop, server) = serving(app(Duration::ZERO)).await;
+
+            let mut stream = connect(
+                address,
+                b"POST /read HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{\"a\"",
+            )
+            .await;
+            let early = status_line(&mut stream, Duration::from_millis(500)).await;
+
+            assert_eq!(early, None);
+            stream.write_all(b":1}\n\n\n").await.unwrap();
+            let status = status_line(&mut stream, Duration::from_secs(5)).await;
+            assert_eq!(status.as_deref(), Some("HTTP/1.1 200"));
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_huge_body_timeout_still_reads_the_body() {
+            let (address, stop, server) = serving(app(Duration::MAX)).await;
+
+            let mut stream = connect(
+                address,
+                b"POST /read HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{\"a\"",
+            )
+            .await;
+            stream.write_all(b":1}\n\n\n").await.unwrap();
+
+            let status = status_line(&mut stream, Duration::from_secs(5)).await;
+            assert_eq!(status.as_deref(), Some("HTTP/1.1 200"));
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_stalled_multipart_post_fails_with_408_before_routing() {
+            let (address, stop, server) = serving(app(Duration::from_millis(200))).await;
+
+            for path in ["/ignore", "/nonexistent"] {
+                let request = format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 1000\r\n\r\n"
+                );
+                let mut stream = connect(address, request.as_bytes()).await;
+                let response = until_closed(&mut stream, Duration::from_secs(5)).await;
+
+                assert!(response.starts_with("HTTP/1.1 408"), "POST {path}: {response}");
+            }
+
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        fn web_app(timeout: Duration) -> Application {
+            Application::configure()
+                .replace_env(crate::config::Env::from_iter([("APP_KEY", "")]))
+                .with_config(move |config, _| {
+                    config.app.key = Some(crate::crypt::Encrypter::generate_key(crate::crypt::Cipher::Aes256Cbc));
+                    config.session.driver = crate::config::session::Driver::Memory;
+                    config.server.body_timeout = timeout.into();
+                })
+                .with_routing(|routing, _| {
+                    routing.web(|route| {
+                        route.post("/submit", || async { "ok" });
+                        route
+                            .put("/upload", || async { "ok" })
+                            .middleware(crate::http::middleware::LimitUploads::none());
+                    });
+                })
+                .create()
+        }
+
+        #[tokio::test]
+        async fn csrf_peeking_a_stalled_multipart_body_fails_with_408() {
+            let (address, stop, server) = serving(web_app(Duration::from_millis(200))).await;
+
+            let mut stream = connect(
+                address,
+                b"PUT /upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 1000\r\n\r\n--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n",
+            )
+            .await;
+            let response = until_closed(&mut stream, Duration::from_secs(5)).await;
+
+            assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn csrf_waits_for_a_trickled_body_only_so_long_in_all() {
+            let (address, stop, server) = serving(web_app(Duration::from_millis(300))).await;
+
+            let stream = connect(
+                address,
+                b"POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\n\r\n",
+            )
+            .await;
+            assert_trickle_times_out(stream, &[b' '; 8192], 128).await;
+
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_stalled_signed_upload_fails_with_408_and_stores_nothing() {
+            let root = tempfile::tempdir().unwrap();
+            let root_path = root.path().to_owned();
+            let app = Application::configure()
+                .replace_env(crate::config::Env::from_iter([("APP_KEY", "")]))
+                .with_config(move |config, _| {
+                    config.app.key = Some(crate::crypt::Encrypter::generate_key(crate::crypt::Cipher::Aes256Cbc));
+                    config.app.url = "http://localhost".into();
+                    config.server.body_timeout = Duration::from_millis(200).into();
+                    config.filesystems.add_disk(
+                        "local",
+                        crate::config::filesystems::LocalDisk::new(root_path.to_str().unwrap()).mount("/media/private"),
+                    );
+                })
+                .create();
+            let upload = app
+                .scope(async || {
+                    crate::storage::disk("local")
+                        .unwrap()
+                        .temporary_upload_url("stalled.txt", Duration::from_secs(60))
+                        .await
+                        .unwrap()
+                })
+                .await;
+            let path = upload.url.strip_prefix("http://localhost").unwrap().to_owned();
+            let (address, stop, server) = serving(app).await;
+
+            let request = format!("PUT {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\nabc");
+            let mut stream = connect(address, request.as_bytes()).await;
+            let response = until_closed(&mut stream, Duration::from_secs(5)).await;
+
+            assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+            assert!(!root.path().join("stalled.txt").exists());
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
         }
     }
 
@@ -1048,7 +1716,7 @@ mod tests {
             })
             .create();
         let ticked = app.resolve::<Ticked>().await;
-        let (stop, server) = serving(app);
+        let (_, stop, server) = serving(app).await;
 
         tokio::time::timeout(Duration::from_secs(5), async {
             while reported.load(Ordering::SeqCst) < 3 {
@@ -1065,6 +1733,59 @@ mod tests {
         let total = ticked.0.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(ticked.0.load(Ordering::SeqCst), total, "ticks stop with the server");
+    }
+
+    #[tokio::test]
+    async fn only_the_isolated_command_that_takes_the_lock_starts_ticks() {
+        #[derive(clap::Parser)]
+        #[command(name = "watch")]
+        struct Watch {
+            #[arg(long)]
+            probe: bool,
+        }
+
+        #[crate::console::command(isolated, isolated_exit_code = 8, with_ticks)]
+        impl Watch {
+            async fn handle(self, app: &Application) -> u8 {
+                if self.probe {
+                    return app
+                        .run_command(
+                            "app".into(),
+                            vec!["watch".into(), "-q".into()],
+                            &mut Console::terminal(),
+                        )
+                        .await;
+                }
+                0
+            }
+        }
+
+        let app = Application::configure()
+            .replace_env(crate::config::Env::default())
+            .with_commands(|commands, _| {
+                commands.add::<Watch>();
+            })
+            .create();
+        let code = app
+            .run_command(
+                "app".into(),
+                vec!["watch".into(), "--probe".into()],
+                &mut Console::captured(),
+            )
+            .await;
+        assert_eq!(code, 8);
+        assert!(app.host().is_none());
+
+        let code = app
+            .run_and_finish(
+                "app".into(),
+                vec!["watch".into()],
+                &mut Console::terminal(),
+                std::future::pending(),
+            )
+            .await;
+        assert_eq!(code, 0);
+        assert!(matches!(app.host(), Some(crate::foundation::Host::Command(name)) if name == "watch"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1144,6 +1865,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_commands_ticks_report_to_laravel_cloud_as_the_command() {
+        use crate::time::ToSpan;
+        use std::io::BufRead as _;
+
+        #[derive(clap::Parser)]
+        #[command(name = "orders:watch")]
+        struct WatchOrders;
+
+        #[crate::console::command]
+        impl WatchOrders {
+            async fn handle(self) -> crate::Result<()> {
+                let host = crate::foundation::Host::Command("orders:watch".to_owned());
+                crate::task::ticks::start(&Context::expect("orders:watch"), host);
+                Ok(())
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = format!("tcp://{}", listener.local_addr().unwrap());
+        let app = Application::configure()
+            .replace_env(crate::config::Env::from_iter([
+                ("LARAVEL_CLOUD_LOG_SOCKET", socket.as_str()),
+                ("LARAVEL_CLOUD_ERROR_MONITORING", "{}"),
+            ]))
+            .with_commands(|commands, _| {
+                commands.add::<WatchOrders>();
+            })
+            .with_ticks(|ticks, _| {
+                ticks
+                    .every(1.hour(), || async { Err::<(), _>(crate::error::fail("no metrics")) })
+                    .run_on_shutdown();
+            })
+            .create();
+
+        run_and_finish(&app, "orders:watch", std::future::pending()).await;
+
+        let (stream, _) = listener.accept().unwrap();
+        let line = std::io::BufReader::new(stream).lines().next().unwrap().unwrap();
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["message"], "no metrics");
+        assert_eq!(event["execution_type"], "command");
+        assert_eq!(event["execution_context"]["command"], "app orders:watch");
+    }
+
+    #[tokio::test]
     async fn shutdown_ticks_flush_what_background_work_from_requests_buffered() {
         use crate::time::ToSpan;
 
@@ -1176,7 +1942,7 @@ mod tests {
             .unwrap();
         })
         .await;
-        let (stop, server) = serving(app);
+        let (_, stop, server) = serving(app).await;
 
         tokio::time::sleep(Duration::from_millis(20)).await;
         stop.send(()).unwrap();
@@ -1226,7 +1992,7 @@ mod tests {
                     }
                 })
                 .create();
-            let (stop, mut server) = serving(app);
+            let (_, stop, server) = serving(app).await;
             tokio::time::timeout(Duration::from_secs(5), entered.notified())
                 .await
                 .unwrap();
@@ -1237,48 +2003,9 @@ mod tests {
             if complete {
                 release.notify_one();
             }
-            let result = tokio::time::timeout(Duration::from_secs(5), &mut server).await;
-            if result.is_err() {
-                server.abort();
-            }
-            result.expect("shutdown is bounded").unwrap().unwrap();
+            stopped(server).await.unwrap();
             let expected: &[&str] = if complete { &["held", "final"] } else { &[] };
             assert_eq!(*events.lock().unwrap(), expected);
         }
-    }
-}
-
-/// The application a command runs in, for a command that takes `&Application`.
-#[derive(Default)]
-struct CommandApplication(std::sync::OnceLock<Application>);
-
-impl Application {
-    /// How a command runs another command in this application, as the scheduler does.
-    fn invoke(&self) -> crate::console::Invoke {
-        let app = self.clone();
-
-        crate::console::Invoke(Arc::new(move |arguments, console| {
-            let app = app.clone();
-            Box::pin(async move { app.run_command(OsString::from("app"), arguments, console).await })
-        }))
-    }
-
-    /// The application of the running command.
-    ///
-    /// `#[command]` passes this application to a handler that takes `&Application`.
-    ///
-    /// # Panics
-    ///
-    /// Panics outside a console command.
-    #[doc(hidden)]
-    #[must_use]
-    #[track_caller]
-    pub fn __of_command() -> Self {
-        Context::expect("a command's `&Application` argument")
-            .local::<CommandApplication>()
-            .0
-            .get()
-            .cloned()
-            .expect("a command takes `&Application` only when the application runs it")
     }
 }

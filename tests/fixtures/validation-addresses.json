@@ -1474,6 +1474,52 @@
         "schemes": [],
         "nullable": false,
         "input": {
+            "contact": "https://example.com/products?filter[status]=active&sort[]=name#top"
+        },
+        "classic_errors": {},
+        "errors": {}
+    },
+    {
+        "rule": "url",
+        "schemes": [],
+        "nullable": false,
+        "input": {
+            "contact": "https://example.com/a[b]"
+        },
+        "classic_errors": {
+            "contact": [
+                "The Contact address field must be a valid URL."
+            ]
+        },
+        "errors": {
+            "contact": [
+                "The Contact address field must be a valid URL."
+            ]
+        }
+    },
+    {
+        "rule": "url",
+        "schemes": [],
+        "nullable": false,
+        "input": {
+            "contact": "https://example.com/?a=1#b[c]"
+        },
+        "classic_errors": {
+            "contact": [
+                "The Contact address field must be a valid URL."
+            ]
+        },
+        "errors": {
+            "contact": [
+                "The Contact address field must be a valid URL."
+            ]
+        }
+    },
+    {
+        "rule": "url",
+        "schemes": [],
+        "nullable": false,
+        "input": {
             "contact": "example.com"
         },
         "classic_errors": {
@@ -1630,6 +1676,70 @@
                 "The Contact address field must be a valid URL."
             ]
         }
+    },
+    {
+        "rule": "url",
+        "schemes": [],
+        "nullable": false,
+        "input": {
+            "contact": "https://."
+        },
+        "classic_errors": {
+            "contact": [
+                "The Contact address field must be a valid URL."
+            ]
+        },
+        "errors": {
+            "contact": [
+                "The Contact address field must be a valid URL."
+            ]
+        }
+    },
+    {
+        "rule": "url",
+        "schemes": [],
+        "nullable": false,
+        "input": {
+            "contact": "https://example..com"
+        },
+        "classic_errors": {
+            "contact": [
+                "The Contact address field must be a valid URL."
+            ]
+        },
+        "errors": {
+            "contact": [
+                "The Contact address field must be a valid URL."
+            ]
+        }
+    },
+    {
+        "rule": "url",
+        "schemes": [],
+        "nullable": false,
+        "input": {
+            "contact": "https://example.com.."
+        },
+        "classic_errors": {
+            "contact": [
+                "The Contact address field must be a valid URL."
+            ]
+        },
+        "errors": {
+            "contact": [
+                "The Contact address field must be a valid URL."
+            ]
+        }
+    },
+    {
+        "rule": "url",
+        "schemes": [],
+        "nullable": false,
+        "input": {
+            "contact": "https://example.com."
+        },
+        "classic_errors": {},
+        "errors": {}
     },
     {
         "rule": "url",

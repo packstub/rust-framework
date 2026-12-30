@@ -5,8 +5,10 @@ use super::QueueManagerInternals as _;
 use std::fmt;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use super::{Attempt, Job, JobOptions};
-use crate::time::Moment;
+use crate::time::{ExactDuration, Moment};
 use crate::{Error, Result};
 
 /// Where a delivery job goes and how long it waits, as `on_connection`, `on_queue`, and `delay`
@@ -31,6 +33,14 @@ impl Placement {
             self.queue.as_deref().or(queue),
         )
     }
+}
+
+/// How often one delivery job is tried, and how long it waits before each retry, in place of the
+/// `tries` and `backoff` of its type's [`JobOptions`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Retries {
+    pub tries: u32,
+    pub backoff: Vec<ExactDuration>,
 }
 
 /// A delivery job's options: three tries, 10 seconds and then a minute apart.
@@ -67,11 +77,34 @@ pub fn refused(error: &Error) -> bool {
     })
 }
 
-/// A message that sending again can't deliver, without an HTTP error that says so, such as an
-/// email over the size limit or Slack's `channel_not_found`. A queued delivery fails without
-/// another attempt.
+/// A message that sending again can't deliver, such as one to a user who blocked the bot.
+///
+/// A mail transport or notification channel returns this error when the provider refuses a message
+/// for good without a 4xx response that says so. A queued delivery then fails without another
+/// attempt. Any other job fails for good with [`Attempt::fail`] instead.
+///
+/// ```
+/// use laravel::queue::Refused;
+///
+/// fn check(error: Option<&str>) -> laravel::Result<()> {
+///     match error {
+///         Some("bot_blocked") => Err(Refused::new("the user blocked the bot").into()),
+///         Some(error) => Err(laravel::Error::msg(format!("the provider failed: {error}"))),
+///         None => Ok(()),
+///     }
+/// }
+/// # assert!(check(Some("bot_blocked")).unwrap_err().is::<Refused>());
+/// ```
 #[derive(Debug)]
-pub struct Refused(#[doc(hidden)] pub String);
+pub struct Refused(String);
+
+impl Refused {
+    /// A refusal for `reason`, which appears in your logs and with the failed job, so leave out
+    /// secrets such as a webhook URL.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self(reason.into())
+    }
+}
 
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -160,15 +193,20 @@ inventory::submit! {
     })
 }
 
-/// Push a delivery job to `connection` and `queue`, after `delay`, shown as what it delivers.
+/// Push a delivery job to `connection` and `queue`, after `delay`, shown as what it delivers. The
+/// job follows `retries`, or else its type's options.
 pub async fn dispatch<J: Job>(
     job: J,
     display_name: Option<&str>,
     connection: String,
     queue: String,
     delay: Option<Moment>,
+    retries: Option<Retries>,
 ) -> Result<()> {
-    let mut dispatch = super::dispatch(job).on_connection(connection).on_queue(queue);
+    let mut dispatch = super::dispatch(job)
+        .on_connection(connection)
+        .on_queue(queue)
+        .retries(retries);
     if let Some(name) = display_name {
         dispatch = dispatch.display_name(name);
     }

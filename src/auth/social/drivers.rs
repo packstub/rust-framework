@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -65,7 +64,7 @@ pub trait Driver: Send + Sync + 'static {
     fn user(&self, tokens: &Tokens<'_>) -> impl Future<Output = Result<Profile, Error>> + Send;
 }
 
-trait ErasedDriver: Send + Sync + 'static {
+pub(super) trait ErasedDriver: Send + Sync + 'static {
     fn authorize_url(&self) -> String;
     fn token_url(&self) -> String;
     fn scopes(&self) -> &[&str];
@@ -90,7 +89,7 @@ impl<D: Driver> ErasedDriver for D {
     }
 }
 
-type Factory = Box<dyn FnOnce(&Config) -> Arc<dyn ErasedDriver> + Send + Sync>;
+type Factory = Box<dyn FnOnce(&Config) -> Box<dyn ErasedDriver> + Send + Sync>;
 
 /// The providers that users can log in with, by name. `google`, `github`, and `microsoft` are
 /// registered already, and you may add your own:
@@ -163,13 +162,8 @@ impl Drivers {
         D: Driver,
         F: FnOnce(&Config) -> D + Send + Sync + 'static,
     {
-        self.factories.insert(
-            name,
-            (
-                label.into(),
-                Box::new(move |config| Arc::new(factory(config)) as Arc<dyn ErasedDriver>),
-            ),
-        );
+        self.factories
+            .insert(name, (label.into(), Box::new(move |config| Box::new(factory(config)))));
     }
 
     /// Builds every registered provider's driver.
@@ -196,33 +190,17 @@ impl fmt::Debug for Registered {
 }
 
 impl Registered {
-    pub(super) fn get(&self, provider: &Provider) -> Option<&Registration> {
-        self.0.get(provider)
+    pub(super) fn get(&self, provider: &Provider) -> Result<&Registration, Error> {
+        self.0
+            .get(provider)
+            .ok_or_else(|| Error::UnknownProvider(provider.clone()))
     }
 }
 
 pub(super) struct Registration {
     /// The provider's name in messages, such as `GitHub`.
     pub(super) label: String,
-    driver: Arc<dyn ErasedDriver>,
-}
-
-impl Registration {
-    pub(super) fn authorize_url(&self) -> String {
-        self.driver.authorize_url()
-    }
-
-    pub(super) fn token_url(&self) -> String {
-        self.driver.token_url()
-    }
-
-    pub(super) fn scopes(&self) -> &[&str] {
-        self.driver.scopes()
-    }
-
-    pub(super) async fn user(&self, tokens: &Tokens<'_>) -> Result<Profile, Error> {
-        self.driver.user(tokens).await
-    }
+    pub(super) driver: Box<dyn ErasedDriver>,
 }
 
 /// The tokens that the provider issued for a login, which [`Driver::user`] reads the profile
@@ -314,11 +292,7 @@ impl Tokens<'_> {
         }
 
         Ok(Profile {
-            id: match claims.get("sub") {
-                Some(Value::String(id)) => id.clone(),
-                Some(Value::Number(id)) => id.to_string(),
-                _ => String::new(),
-            },
+            id: id(&claims, "sub").unwrap_or_default(),
             name: string(&claims, "name"),
             nickname: string(&claims, "preferred_username"),
             email: email(&claims),
@@ -353,6 +327,14 @@ pub struct Profile {
     pub avatar: Option<String>,
     /// The profile exactly as the provider sent it.
     pub raw: Value,
+}
+
+pub(super) fn id(value: &Value, name: &str) -> Option<String> {
+    match value.get(name) {
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(Value::Number(id)) => Some(id.to_string()),
+        _ => None,
+    }
 }
 
 pub(super) fn string(value: &Value, name: &str) -> Option<String> {

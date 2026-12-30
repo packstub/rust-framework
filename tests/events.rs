@@ -80,6 +80,9 @@ async fn derived_generic_events_dispatch_themselves() {
         })
         .create();
     app.scope(async || {
+        assert!(event::has_listeners::<Imported<u64>>());
+        assert!(!event::has_listeners::<Imported<&'static str>>());
+
         Imported(7_u64).dispatch().await.unwrap();
         Imported("unheard").dispatch().await.unwrap();
     })

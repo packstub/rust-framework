@@ -1,20 +1,16 @@
 //! Tests of `console::signals` that need an application.
-use crate::console::ConsoleInternals as _;
-use crate::console::signals::Listener;
-
-use crate::console::Console;
-use std::io;
-use std::sync::Mutex;
 
 use std::ffi::OsString;
+use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command as Process, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::Application;
 use crate::config::Env;
-use crate::console::clap;
-use crate::console::signals::*;
+use crate::console::signals::{Listener, Signal};
+use crate::console::{Console, ConsoleInternals as _, clap};
 use crate::container::Inject;
 
 #[derive(Default)]

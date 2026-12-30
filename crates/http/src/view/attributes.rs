@@ -141,13 +141,14 @@ impl fmt::Display for Attributes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut markup = String::new();
         for (name, value) in &self.0 {
-            let start = markup.len();
-            if start > 0 {
+            if matches!(value, AttributeValue::Flag(false)) {
+                continue;
+            }
+            if !markup.is_empty() {
                 markup.push(' ');
             }
             match value {
-                AttributeValue::Flag(false) => markup.truncate(start),
-                AttributeValue::Flag(true) => markup.push_str(name),
+                AttributeValue::Flag(_) => markup.push_str(name),
                 AttributeValue::Text(text) => {
                     markup.push_str(name);
                     markup.push_str("=\"");

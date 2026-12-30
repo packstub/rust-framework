@@ -376,15 +376,6 @@ impl Config {
         self
     }
 
-    #[doc(hidden)]
-    pub fn validate_env(&self, env: &Env) -> Result<(), InvalidEnv> {
-        for problems in self.section_problems.values() {
-            env.record_all(problems);
-        }
-
-        env.validate()
-    }
-
     /// Returns the section of type `T`, or `None` when no such section is set.
     ///
     /// `T` may be one of the application's own sections or one of the framework's. For a
@@ -461,6 +452,26 @@ impl Config {
         };
 
         section
+    }
+}
+
+/// Framework-only operations on [`Config`], kept out of the public `laravel::config` API.
+pub trait ConfigInternals {
+    /// Collects any parse errors recorded by custom config sections and validates `env`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidEnv`] when one or more environment variables failed to parse.
+    fn validate_env(&self, env: &Env) -> Result<(), InvalidEnv>;
+}
+
+impl ConfigInternals for Config {
+    fn validate_env(&self, env: &Env) -> Result<(), InvalidEnv> {
+        for problems in self.section_problems.values() {
+            env.record_all(problems);
+        }
+
+        env.validate()
     }
 }
 

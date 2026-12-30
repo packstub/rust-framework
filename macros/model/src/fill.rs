@@ -40,8 +40,7 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     }
     let name = &input.ident;
 
-    // The higher-ranked bounds hold off the check until a fill by reference, so a struct with a field
-    // that isn't `Clone` still fills by value...
+    // Higher-ranked bounds defer the check to by-ref fills so non-`Clone` fields fill by value...
     Ok(quote! {
         impl ::laravel::model::Fill<#model> for #name {
             fn __fill(self, __laravel_values: &mut <#model as ::laravel::model::FillTarget>::Values) {

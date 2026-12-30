@@ -139,7 +139,9 @@ async fn the_fake_records_rendered_email_with_merged_recipients_and_the_configur
 
         assert_eq!(sent, SentMessage::default());
         mail.assert_sent_times::<OrderShipped>(2)
-            .assert_queued_times::<Welcome>(1);
+            .assert_sent_to::<OrderShipped>(&user)
+            .assert_queued_times::<Welcome>(1)
+            .assert_queued_to::<Welcome>("ADMIN@example.com");
         mail.assert_sent_where::<OrderShipped>(|sent| sent.mailable().order_id == 7 && sent.has_to("ops@acme.test"));
         let shipped: Vec<_> = mail
             .sent::<OrderShipped>()
@@ -164,6 +166,25 @@ async fn the_fake_records_rendered_email_with_merged_recipients_and_the_configur
         mail.assert_not_sent::<Message>();
     })
     .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "was sent to ops@acme.test")]
+async fn a_copy_does_not_count_as_sending_to_the_recipient() {
+    let root = views();
+    configure(&root)
+        .create()
+        .scope(async || {
+            let mail = mail::fake();
+            mail::to("customer@acme.test")
+                .cc("ops@acme.test")
+                .send(Welcome)
+                .await
+                .unwrap();
+
+            mail.assert_sent_to::<Welcome>("ops@acme.test");
+        })
+        .await;
 }
 
 #[derive(Serialize)]
@@ -286,6 +307,8 @@ async fn the_fake_records_where_queued_email_goes() {
             .on_connection("sync")
             .on_queue("priority")
             .delay(10.minutes())
+            .tries(8)
+            .backoff([10.seconds(), 10.minutes()])
             .await
             .unwrap();
 
@@ -295,6 +318,10 @@ async fn the_fake_records_where_queued_email_goes() {
         assert_eq!((queued[1].connection(), queued[1].queue()), ("sync", "priority"));
         assert_eq!(queued[1].delay(), 10.minutes());
         assert_ne!(queued[1].delay(), 9.minutes());
+        assert_eq!(queued[0].tries(), 3);
+        assert_eq!(queued[0].backoff(), [10.seconds(), 60.seconds()]);
+        assert_eq!(queued[1].tries(), 8);
+        assert_eq!(queued[1].backoff(), [10.seconds(), 600.seconds()]);
         mail.assert_queued_where::<Welcome>(|email| {
             email.has_to("admin@example.com") && email.queue() == "priority" && email.delay() == 600.seconds()
         });
@@ -1263,7 +1290,8 @@ async fn ses_sends_raw_mime_with_every_recipient_in_the_envelope() {
     assert_eq!(sent.id(), Some("ses-message-1"));
     let (path, body) = received.lock().unwrap()[0].clone();
     assert_eq!(path, "/v2/email/outbound-emails");
-    assert_eq!(body["FromEmailAddress"], "orders@acme.test");
+    // SES would put a `FromEmailAddress` over the raw `From` header and drop the display name...
+    assert_eq!(body.get("FromEmailAddress"), None);
     assert_eq!(
         body["Destination"],
         json!({
@@ -1281,6 +1309,11 @@ async fn ses_sends_raw_mime_with_every_recipient_in_the_envelope() {
     )
     .unwrap();
     assert!(raw.contains("Subject: Hi") && raw.contains("Hello"), "{raw}");
+    // "Café Zoë", encoded...
+    assert!(
+        raw.contains("From: =?utf-8?B?Q2Fmw6kgWm/Dqw==?= <orders@acme.test>"),
+        "{raw}"
+    );
     assert!(!raw.contains("audit@acme.test"), "{raw}");
     assert!(raw.contains("xn--bcher-kva.de") && !raw.contains("bücher"), "{raw}");
 }
@@ -1289,10 +1322,10 @@ async fn ses_sends_raw_mime_with_every_recipient_in_the_envelope() {
 #[tokio::test]
 async fn queued_and_background_email_waits_for_the_commit_and_rollbacks_discard_it() {
     use laravel::config::database::ConnectionConfig;
-    use laravel::db::{self, sqlx::Sqlite};
+    use laravel::db;
 
     async fn transaction(work: impl AsyncFnOnce() -> laravel::Result<()>, commit: bool) {
-        let result = db::default_connection_for::<Sqlite>()
+        let result = db::default_connection()
             .unwrap()
             .transaction(async |_| {
                 work().await?;
@@ -1355,23 +1388,18 @@ async fn queued_and_background_email_waits_for_the_commit_and_rollbacks_discard_
     .await;
 }
 
+/// An application whose jobs go to a database queue, which records how each attempt ends.
 #[cfg(feature = "database-sqlite")]
-#[tokio::test]
-async fn queued_email_a_provider_refuses_fails_for_good_and_a_transient_error_retries() {
+fn configure_worker(views: &TempDir, database: &TempDir) -> ApplicationBuilder {
     use laravel::config::database::ConnectionConfig;
     use laravel::config::queue::DatabaseQueue;
-    use laravel::db;
     use laravel::event::Event;
     use laravel::queue::events::JobProcessed;
-    use laravel::testing::MakesConsoleRequests;
 
     use crate::queue::Records;
-    use crate::queue::database::{create_failed_table, create_table};
 
-    let root = views();
-    let database = TempDir::new("mail-queue");
     let url = format!("sqlite://{}?mode=rwc", database.join("queue.sqlite").display());
-    let app = configure(&root)
+    configure(views)
         .with_config(move |config, _| {
             config.database.default = "primary".into();
             config
@@ -1391,14 +1419,34 @@ async fn queued_email_a_provider_refuses_fails_for_good_and_a_transient_error_re
                 },
             );
         })
-        .create();
+}
+
+#[cfg(feature = "database-sqlite")]
+async fn create_queue_tables() -> laravel::Result<()> {
+    use crate::queue::database::{create_failed_table, create_table};
+
+    let connection = laravel::db::default_connection()?;
+    connection.query(create_table(connection.driver())).statement().await?;
+    connection
+        .query(create_failed_table(connection.driver()))
+        .statement()
+        .await?;
+
+    Ok(())
+}
+
+#[cfg(feature = "database-sqlite")]
+#[tokio::test]
+async fn queued_email_a_provider_refuses_fails_for_good_and_a_transient_error_retries() {
+    use laravel::testing::MakesConsoleRequests;
+
+    use crate::queue::Records;
+
+    let root = views();
+    let database = TempDir::new("mail-queue");
+    let app = configure_worker(&root, &database).create();
     app.scope(async || {
-        let connection = db::default_connection()?;
-        connection.query(create_table(connection.driver())).statement().await?;
-        connection
-            .query(create_failed_table(connection.driver()))
-            .statement()
-            .await?;
+        create_queue_tables().await?;
         let _http = client::fake()
             .with("api.resend.com/emails", client::sequence().push(422).push(503))
             .prevent_stray_requests();
@@ -1425,6 +1473,61 @@ async fn queued_email_a_provider_refuses_fails_for_good_and_a_transient_error_re
         app.resolve::<Records>().await.all(),
         ["attempt 1 failed", "attempt 1 retrying"]
     );
+}
+
+#[cfg(feature = "database-sqlite")]
+#[tokio::test]
+async fn queued_email_retries_as_its_own_tries_and_backoff_or_the_configured_ones_say() {
+    use laravel::testing::MakesConsoleRequests;
+    use laravel::time::ToSpan;
+
+    use crate::queue::Records;
+
+    let root = views();
+    let database = TempDir::new("mail-retries");
+    let app = configure_worker(&root, &database)
+        .with_config(|config, _| {
+            config.mail.tries = 2;
+            config.mail.backoff = vec![5.seconds().into()];
+        })
+        .create();
+    app.scope(async || {
+        create_queue_tables().await?;
+        let _http = client::fake().with("api.resend.com/emails", 503);
+        let attempts = app.resolve::<Records>().await;
+        app.travel_to(laravel::now());
+
+        mail::to("taylor@laravel.com").queue(Message::new().text("Hi")).await?;
+        app.command("queue:work --stop-when-empty").await;
+        app.travel(4.seconds());
+        app.command("queue:work --stop-when-empty").await;
+        assert_eq!(attempts.all(), ["attempt 1 retrying"]);
+        app.travel(1.seconds());
+        app.command("queue:work --stop-when-empty").await;
+        assert_eq!(attempts.all(), ["attempt 1 retrying", "attempt 2 failed"]);
+
+        mail::to("taylor@laravel.com")
+            .queue(Message::new().text("Hi"))
+            .tries(4)
+            .backoff([10.seconds(), 1.minutes()])
+            .await?;
+        for wait in [0, 10, 60, 60] {
+            app.travel(wait.seconds());
+            app.command("queue:work --stop-when-empty").await;
+        }
+        assert_eq!(
+            attempts.all()[2..],
+            [
+                "attempt 1 retrying",
+                "attempt 2 retrying",
+                "attempt 3 retrying",
+                "attempt 4 failed"
+            ]
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

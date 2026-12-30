@@ -4,4 +4,4 @@
 
 {% block header %}{{ mail.header(app_name, app_url, logo=mail_logo) }}{% endblock %}
 
-{% block footer %}{% call mail.footer() %}&copy; {{ app_name }}. All rights reserved.{% endcall %}{% endblock %}
+{% block footer %}{% call mail.footer() %}&copy; {{ app_name }}. {{ __("All rights reserved.") }}{% endcall %}{% endblock %}

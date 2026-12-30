@@ -54,6 +54,11 @@ path = "tests/opentelemetry_exporter.rs"
 required-features = ["opentelemetry"]
 
 [[test]]
+name = "cloud_queue_credentials"
+path = "tests/cloud_queue_credentials.rs"
+required-features = ["sqs"]
+
+[[test]]
 name = "tracing_policy"
 path = "tests/tracing_policy.rs"
 required-features = ["opentelemetry", "database-sqlite"]
@@ -74,6 +79,11 @@ path = "tests/model_users.rs"
 required-features = ["database-sqlite"]
 
 [[test]]
+name = "two_factor"
+path = "tests/two_factor.rs"
+required-features = ["database-sqlite"]
+
+[[test]]
 name = "testing_attribute"
 path = "tests/testing_attribute.rs"
 
@@ -81,22 +91,27 @@ path = "tests/testing_attribute.rs"
 name = "feature_names"
 path = "tests/feature_names.rs"
 
+[[test]]
+name = "ai"
+path = "tests/ai.rs"
+required-features = ["ai"]
+
 [features]
 default = ["inertia", "minijinja"]
 ## S3-compatible object storage, with the AWS default credential chain.
 s3 = ["dep:aws-sdk-s3", "dep:aws-smithy-http-client", "laravel_http/s3", "laravel_queue/s3", "laravel_notifications/s3"]
 ## First-party Inertia support: `laravel::inertia`.
-inertia = ["dep:inertia-laravel-rust", "laravel_core/inertia", "laravel_database/inertia", "laravel_http/inertia", "laravel_queue/inertia", "laravel_events/inertia", "laravel_notifications/inertia", "laravel_workflow/inertia", "laravel_schedule/inertia", "laravel_feature/inertia"]
+inertia = ["dep:inertia-laravel-rust", "laravel_core/inertia", "laravel_database/inertia", "laravel_http/inertia", "laravel_queue/inertia", "laravel_events/inertia", "laravel_notifications/inertia", "laravel_workflow/inertia", "laravel_schedule/inertia", "laravel_feature/inertia", "laravel_ai?/inertia"]
 ## The built-in view engine: MiniJinja, for `.html` views in Jinja's syntax.
 minijinja = ["dep:minijinja", "laravel_http/minijinja", "laravel_feature/minijinja"]
 ## Named, lazy database connections: `laravel::db`. Enable it through a driver feature below.
-database = ["dep:sqlx", "dep:fake", "dep:laravel-rust-model-macros", "laravel_core/database", "laravel_database/database", "laravel_cache/database", "laravel_http/database", "laravel_queue/database", "laravel_events/database", "laravel_notifications/database", "laravel_workflow/database", "laravel_schedule/database", "laravel_feature/database"]
+database = ["dep:fake", "dep:laravel-rust-model-macros", "laravel_core/database", "laravel_database/database", "laravel_cache/database", "laravel_http/database", "laravel_queue/database", "laravel_events/database", "laravel_notifications/database", "laravel_workflow/database", "laravel_schedule/database", "laravel_feature/database", "laravel_ai?/database"]
 ## SQLite database connections.
-database-sqlite = ["database", "sqlx/sqlite", "laravel_core/database-sqlite", "laravel_database/database-sqlite", "laravel_cache/database-sqlite", "laravel_http/database-sqlite", "laravel_queue/database-sqlite", "laravel_events/database-sqlite", "laravel_notifications/database-sqlite", "laravel_workflow/database-sqlite", "laravel_schedule/database-sqlite", "laravel_feature/database-sqlite", "laravel_search?/database-sqlite"]
+database-sqlite = ["database", "laravel_core/database-sqlite", "laravel_database/database-sqlite", "laravel_cache/database-sqlite", "laravel_http/database-sqlite", "laravel_queue/database-sqlite", "laravel_events/database-sqlite", "laravel_notifications/database-sqlite", "laravel_workflow/database-sqlite", "laravel_schedule/database-sqlite", "laravel_feature/database-sqlite", "laravel_search?/database-sqlite", "laravel_ai?/database-sqlite"]
 ## PostgreSQL database connections.
-database-postgres = ["database", "sqlx/postgres", "laravel_core/database-postgres", "laravel_database/database-postgres", "laravel_cache/database-postgres", "laravel_http/database-postgres", "laravel_queue/database-postgres", "laravel_events/database-postgres", "laravel_notifications/database-postgres", "laravel_workflow/database-postgres", "laravel_schedule/database-postgres", "laravel_feature/database-postgres", "laravel_search?/database-postgres"]
+database-postgres = ["database", "laravel_core/database-postgres", "laravel_database/database-postgres", "laravel_cache/database-postgres", "laravel_http/database-postgres", "laravel_queue/database-postgres", "laravel_events/database-postgres", "laravel_notifications/database-postgres", "laravel_workflow/database-postgres", "laravel_schedule/database-postgres", "laravel_feature/database-postgres", "laravel_search?/database-postgres", "laravel_ai?/database-postgres"]
 ## MySQL and MariaDB database connections.
-database-mysql = ["database", "sqlx/mysql", "laravel_core/database-mysql", "laravel_database/database-mysql", "laravel_cache/database-mysql", "laravel_http/database-mysql", "laravel_queue/database-mysql", "laravel_events/database-mysql", "laravel_notifications/database-mysql", "laravel_workflow/database-mysql", "laravel_schedule/database-mysql", "laravel_feature/database-mysql", "laravel_search?/database-mysql"]
+database-mysql = ["database", "laravel_core/database-mysql", "laravel_database/database-mysql", "laravel_cache/database-mysql", "laravel_http/database-mysql", "laravel_queue/database-mysql", "laravel_events/database-mysql", "laravel_notifications/database-mysql", "laravel_workflow/database-mysql", "laravel_schedule/database-mysql", "laravel_feature/database-mysql", "laravel_search?/database-mysql", "laravel_ai?/database-mysql"]
 ## Named, lazy Redis connections: `laravel::redis`, and the `redis` cache store, session driver and queue driver.
 redis = ["laravel_redis/redis", "laravel_cache/redis", "laravel_http/redis", "laravel_queue/redis"]
 ## A local Reverb WebSocket server, which the `reverb:start` command runs.
@@ -107,6 +122,8 @@ sqs = ["dep:aws-sdk-sqs", "dep:aws-smithy-http-client", "laravel_queue/sqs", "la
 ses = ["laravel_queue/ses", "laravel_notifications/ses"]
 ## Full-text search over models: `laravel::search`, with the `database` engine. Enable a database driver feature too.
 search = ["dep:laravel_search", "database", "laravel-rust-model-macros/search"]
+## AI agents, text generation, structured output, tools, and streaming: `laravel::ai`.
+ai = ["dep:laravel_ai"]
 ## Export traces to OpenTelemetry over OTLP, configured by the standard `OTEL_*` variables.
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry", "laravel_core/opentelemetry", "laravel_client/opentelemetry", "laravel_http/opentelemetry", "laravel_queue/opentelemetry"]
 
@@ -123,6 +140,7 @@ laravel_cache.workspace = true
 laravel_redis.workspace = true
 laravel_reverb = { workspace = true, optional = true }
 laravel_search = { workspace = true, optional = true }
+laravel_ai = { workspace = true, optional = true }
 laravel_database.workspace = true
 laravel_console.workspace = true
 laravel_core.workspace = true
@@ -152,6 +170,8 @@ hmac.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 inertia-laravel-rust = { workspace = true, features = ["axum", "ssr"], optional = true }
 inventory.workspace = true
 jiff.workspace = true
@@ -169,7 +189,6 @@ serde_urlencoded.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 shlex.workspace = true
-sqlx = { workspace = true, optional = true }
 subtle.workspace = true
 thiserror.workspace = true
 tower.workspace = true
@@ -213,6 +232,7 @@ serde_urlencoded.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true
 uuid.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
@@ -224,7 +244,7 @@ members = ["crates/*", "macros/*"]
 exclude = ["wasm"]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -235,28 +255,31 @@ documentation = "https://docs.rs/laravel-rust"
 readme = "README.md"
 
 [workspace.dependencies]
-laravel_feature = { package = "laravel-rust-feature", path = "crates/feature", version = "=0.1.5", default-features = false }
-laravel_schedule = { package = "laravel-rust-schedule", path = "crates/schedule", version = "=0.1.5", default-features = false }
-laravel_workflow = { package = "laravel-rust-workflow", path = "crates/workflow", version = "=0.1.5", default-features = false }
-laravel_notifications = { package = "laravel-rust-notifications", path = "crates/notifications", version = "=0.1.5", default-features = false }
-laravel_events = { package = "laravel-rust-events", path = "crates/events", version = "=0.1.5", default-features = false }
-laravel_queue = { package = "laravel-rust-queue", path = "crates/queue", version = "=0.1.5", default-features = false }
-laravel_http = { package = "laravel-rust-http", path = "crates/http", version = "=0.1.5", default-features = false }
-laravel_client = { package = "laravel-rust-client", path = "crates/client", version = "=0.1.5", default-features = false }
-laravel_cache = { package = "laravel-rust-cache", path = "crates/cache", version = "=0.1.5", default-features = false }
-laravel_search = { package = "laravel-rust-search", path = "crates/search", version = "=0.1.5", default-features = false }
-laravel_reverb = { package = "laravel-rust-reverb", path = "crates/reverb", version = "=0.1.5", default-features = false }
-laravel_redis = { package = "laravel-rust-redis", path = "crates/redis", version = "=0.1.5", default-features = false }
-laravel_database = { package = "laravel-rust-database", path = "crates/database", version = "=0.1.5", default-features = false }
-laravel_console = { package = "laravel-rust-console", path = "crates/console", version = "=0.1.5", default-features = false }
-laravel_core = { package = "laravel-rust-core", path = "crates/core", version = "=0.1.5", default-features = false }
-laravel-rust-macro-support = { path = "macros/support", version = "=0.1.5" }
-laravel-rust-macros = { path = "macros/core", version = "=0.1.5" }
-laravel-rust-database-macros = { path = "macros/database", version = "=0.1.5" }
-laravel-rust-model-macros = { path = "macros/model", version = "=0.1.5" }
-laravel-rust-http-macros = { path = "macros/http", version = "=0.1.5" }
-laravel-rust-validation-macros = { path = "macros/validation", version = "=0.1.5" }
-laravel-rust-queue-macros = { path = "macros/queue", version = "=0.1.5" }
+laravel_feature = { package = "laravel-rust-feature", path = "crates/feature", version = "=0.7.0", default-features = false }
+laravel_schedule = { package = "laravel-rust-schedule", path = "crates/schedule", version = "=0.7.0", default-features = false }
+laravel_workflow = { package = "laravel-rust-workflow", path = "crates/workflow", version = "=0.7.0", default-features = false }
+laravel_notifications = { package = "laravel-rust-notifications", path = "crates/notifications", version = "=0.7.0", default-features = false }
+laravel_events = { package = "laravel-rust-events", path = "crates/events", version = "=0.7.0", default-features = false }
+laravel_queue = { package = "laravel-rust-queue", path = "crates/queue", version = "=0.7.0", default-features = false }
+laravel_http = { package = "laravel-rust-http", path = "crates/http", version = "=0.7.0", default-features = false }
+laravel_client = { package = "laravel-rust-client", path = "crates/client", version = "=0.7.0", default-features = false }
+laravel_cache = { package = "laravel-rust-cache", path = "crates/cache", version = "=0.7.0", default-features = false }
+laravel_search = { package = "laravel-rust-search", path = "crates/search", version = "=0.7.0", default-features = false }
+laravel_ai = { package = "laravel-rust-ai", path = "crates/ai", version = "=0.7.0", default-features = false }
+laravel_reverb = { package = "laravel-rust-reverb", path = "crates/reverb", version = "=0.7.0", default-features = false }
+laravel_redis = { package = "laravel-rust-redis", path = "crates/redis", version = "=0.7.0", default-features = false }
+laravel_database = { package = "laravel-rust-database", path = "crates/database", version = "=0.7.0", default-features = false }
+laravel_console = { package = "laravel-rust-console", path = "crates/console", version = "=0.7.0", default-features = false }
+laravel_core = { package = "laravel-rust-core", path = "crates/core", version = "=0.7.0", default-features = false }
+laravel_inflector = { package = "laravel-rust-inflector", path = "crates/inflector", version = "=0.7.0" }
+laravel-rust-macro-support = { path = "macros/support", version = "=0.7.0" }
+laravel-rust-macros = { path = "macros/core", version = "=0.7.0" }
+laravel-rust-database-macros = { path = "macros/database", version = "=0.7.0" }
+laravel-rust-model-macros = { path = "macros/model", version = "=0.7.0" }
+laravel-rust-http-macros = { path = "macros/http", version = "=0.7.0" }
+laravel-rust-validation-macros = { path = "macros/validation", version = "=0.7.0" }
+laravel-rust-queue-macros = { path = "macros/queue", version = "=0.7.0" }
+laravel-rust-ai-macros = { path = "macros/ai", version = "=0.7.0" }
 
 aes = "0.9"
 aes-gcm = "0.11"
@@ -267,7 +290,7 @@ aws-config = { version = "1.13", default-features = false, features = ["rt-tokio
 aws-sdk-s3 = { version = "1", default-features = false, features = ["sigv4a", "http-1x", "rt-tokio"] }
 aws-sdk-sesv2 = { version = "1.143", default-features = false, features = ["rt-tokio"] }
 aws-sdk-sqs = { version = "1.115", default-features = false, features = ["rt-tokio"] }
-aws-smithy-http-client = { version = "1.5", default-features = false, features = ["rustls-ring"] }
+aws-smithy-http-client = { version = "1.5", default-features = false, features = ["rustls-aws-lc"] }
 axum = { version = "0.8", features = ["original-uri", "matched-path"] }
 axum-core = "0.5"
 backtrace = "0.3"
@@ -282,11 +305,13 @@ cliclack = "0.5"
 comfy-table = { version = "7.2", default-features = false, features = ["tty"] }
 console = "0.16"
 cookie = { version = "0.18", features = ["percent-encode"] }
-cronexpr = "1.7"
+crc32fast = "1.5"
+cronexpr = "2"
 deunicode = "1"
 dotenvy = "0.15"
 email_address = { version = "0.2.9", default-features = false }
 fake = "5.1"
+fixed_decimal = "0.7"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 hex = "0.4"
@@ -294,14 +319,19 @@ hmac = "0.13"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
+hyper = { version = "1.6", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.5", default-features = false, features = ["tokio", "service"] }
+icu_locale_core = "2"
+icu_locale_fallback = "2"
+icu_plurals = "2"
 idna = "1"
 indexmap = { version = "2", features = ["serde"] }
-inertia-laravel-rust = { version = "0.1.1", default-features = false }
+inertia-laravel-rust = { version = "0.1.2", default-features = false }
 infer = "0.19"
 inventory = "0.3"
 ipnet = "2"
 jiff = { version = "1.0.0", features = ["serde", "tzdb-bundle-always"] }
-laravel-vite-rust = "0.1.1"
+laravel-vite-rust = "0.1.2"
 libc = "0.2"
 log = "0.4"
 mail-builder = { version = "2", default-features = false }
@@ -310,21 +340,24 @@ matchit = "=0.8.4"
 md-5 = "0.11"
 mime_guess = "2"
 minijinja = { version = "2", features = ["loader", "json", "urlencode", "loop_controls", "preserve_order"] }
-multer = "3"
+multer = "=4.0.0-rc.1"
+mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs"] }
 num-bigint = "0.5"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 # The exporter sends from the batch processor's own thread, so it needs the blocking client.
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "internal-logs"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "internal-logs"] }
 percent-encoding = "2"
-pluralizer = "0.6"
 proc-macro2 = "1"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 quote = "1"
 redis = { version = "1.7", default-features = false, features = ["acl", "cluster-async", "connection-manager", "geospatial", "script", "streams", "tokio-comp", "tokio-rustls-comp"] }
 regex = "1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "multipart", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "multipart", "stream"] }
 rstest = { version = "0.26", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 serde_urlencoded = "0.7"
@@ -332,14 +365,13 @@ sha1 = "0.11"
 sha2 = "0.11"
 shlex = "2"
 signal-hook = { version = "0.3.18", default-features = false }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "time", "bigdecimal", "uuid", "json"] }
-sqlx-core = { version = "0.9", default-features = false }
 subtle = "2"
 syn = { version = "2", default-features = false, features = ["derive", "full", "parsing", "proc-macro", "printing", "visit-mut"] }
 sync_wrapper = "1"
 tempfile = "3"
 thiserror = "2"
-time = { version = "0.3", default-features = false }
+tokio-postgres = { version = "0.7.18", default-features = false, features = ["runtime"] }
+tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["aws-lc-rs"] }
 tokio-rustls = { version = "0.26", default-features = false }
 tokio-tungstenite = "0.29"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
@@ -350,9 +382,10 @@ tracing-appender = "0.2"
 tracing-log = "0.2"
 tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-ulid = { version = "1", default-features = false, features = ["std", "serde"] }
+ulid = { version = "3", default-features = false, features = ["std", "serde"] }
 url = "2"
 uuid = { version = "1", default-features = false, features = ["std", "serde"] }
+webpki-roots = "1"
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [profile.dev]

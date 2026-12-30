@@ -6,7 +6,7 @@
 use super::lifecycle::Draft;
 use super::{Column, Field};
 use crate::Result;
-use crate::db::{AnyRow, IntoExpr, Value};
+use crate::db::{IntoExpr, Row, Value};
 
 /// A struct whose fields are columns of a model's table.
 ///
@@ -24,7 +24,7 @@ pub trait Embed: Clone + Send + Sync + Sized + 'static {
 
     /// Reads the struct from a row whose columns have the given `names`, in field order.
     #[doc(hidden)]
-    fn __decode(row: &AnyRow, names: &'static [&'static str]) -> Result<Self>;
+    fn __decode(row: &Row, names: &'static [&'static str]) -> Result<Self>;
 }
 
 /// The columns that one setter of a create or an update writes.
@@ -39,6 +39,9 @@ pub trait ColumnsOf<M>: Copy + Send + Sync + 'static {
     /// The name of the first column. A later value for the same name replaces an earlier one.
     fn __name(&self) -> &'static str;
 
+    /// Appends the name of each column to `names`.
+    fn __names(&self, names: &mut Vec<&'static str>);
+
     /// Inserts `value` into the columns of `draft`.
     fn __put(&self, value: Self::Value, draft: &mut Draft<M>);
 
@@ -51,6 +54,10 @@ impl<M: 'static, T: IntoExpr + Clone + Send + Sync + 'static> ColumnsOf<M> for C
 
     fn __name(&self) -> &'static str {
         self.name()
+    }
+
+    fn __names(&self, names: &mut Vec<&'static str>) {
+        names.push(self.name());
     }
 
     fn __put(&self, value: T, draft: &mut Draft<M>) {

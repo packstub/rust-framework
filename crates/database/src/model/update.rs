@@ -6,6 +6,8 @@
 use std::ops::{Add, Sub};
 use std::panic::Location;
 
+use futures_util::future::BoxFuture;
+
 use super::lifecycle::{Changes, Draft, Updated, fire};
 use super::loaded::Slot;
 use super::morph::{IntoMorph, MorphField, MorphSlot};
@@ -13,8 +15,7 @@ use super::query::{key_is, query_of};
 use super::write::{Assignments, FillValue, key_of};
 use super::{Column, ColumnsOf, Fill, ForeignKey, Model};
 use crate::Result;
-use crate::db::{Builder, Condition, Expr, IntoExpr, Value, Values, col};
-use futures_util::future::BoxFuture;
+use crate::db::{Builder, Condition, Expr, IntoExpr, Source, Value, Values, col};
 
 /// The builder that the setters of `#[model]`'s update builders write into.
 ///
@@ -173,16 +174,10 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         let step = Box::new(move |model: &mut M, current: Expr| {
             let field = column.__get_mut(model);
             *field = apply(field.clone(), amount.clone());
-            let value = M::META
-                .columns
-                .iter()
-                .find(|field| field.name == column.name())
-                .map(|field| (field.value)(model).into_owned())
-                .expect("a model's column is in its `META`");
             Arithmetic {
                 column: column.name(),
                 expr: write(current, amount),
-                value,
+                value: column_value(model, column.name()),
             }
         });
         self.arithmetic.push((column.name(), step));
@@ -231,13 +226,20 @@ impl<'a, M: Model> IntoFuture for UpdateBuilder<'a, M> {
             location,
         } = self;
         let update = async move {
+            if model.__connection().rolled_back() {
+                model.__refresh().await?;
+            }
             let key = key_of(model);
             let mut updated = model.clone();
             let mut set = Vec::new();
+            let track_columns = !arithmetic.is_empty() || M::META.updated_at.is_some();
             for value in values.resolve().await? {
-                set.push(value.column());
+                if track_columns {
+                    value.columns(&mut set);
+                }
                 value.apply(&mut updated);
             }
+            let updated_at_set = M::META.updated_at.is_some_and(|stamp| set.contains(&stamp.name));
             for parent in parents {
                 parent(&mut updated)?;
             }
@@ -252,7 +254,7 @@ impl<'a, M: Model> IntoFuture for UpdateBuilder<'a, M> {
             applied.retain(|arithmetic| !set.contains(&arithmetic.column));
 
             let before = model.__without_relations();
-            let event = write_changes(&mut updated, key, before, applied, location).await?;
+            let event = write_changes(&mut updated, key, before, applied, updated_at_set, location).await?;
             *model = updated;
             dispatch_updated(event).await
         };
@@ -464,7 +466,7 @@ pub async fn save<M: Model>(
     arithmetic: Vec<Arithmetic>,
     location: &'static Location<'static>,
 ) -> Result<()> {
-    let event = write_changes(model, key, before, arithmetic, location).await?;
+    let event = write_changes(model, key, before, arithmetic, false, location).await?;
     dispatch_updated(event).await
 }
 
@@ -473,6 +475,7 @@ async fn write_changes<M: Model>(
     key: M::Key,
     before: M,
     arithmetic: Vec<Arithmetic>,
+    updated_at_set: bool,
     location: &'static Location<'static>,
 ) -> Result<Option<Updated<M>>> {
     (M::META.keep_ciphertexts)(model, &before);
@@ -490,19 +493,20 @@ async fn write_changes<M: Model>(
         .updated_at
         .filter(|stamp| !changes.changed_by(model, stamp.name))
     {
+        Some(stamp) if updated_at_set => Some((stamp.name, column_value(model, stamp.name))),
         Some(stamp) => {
             // The model holds the time the database stores, so it equals its fresh copy...
             let precision = query.on.connection()?.configuration().time_precision;
             let now = crate::db::truncate_timestamp(crate::now().timestamp(), precision);
             (stamp.set)(model, now);
-            Some((stamp.name, now))
+            Some((stamp.name, Value::Timestamp(Some(now))))
         }
         None => None,
     };
     let changes = changes.to(model.clone());
     let mut values = changes.values();
-    if let Some((column, now)) = stamp {
-        values = values.set(column, now);
+    if let Some((column, value)) = stamp {
+        values = values.set(column, value);
     }
     for arithmetic in arithmetic {
         let unchanged_by_hook = changes
@@ -512,7 +516,9 @@ async fn write_changes<M: Model>(
             values = values.set(arithmetic.column, arithmetic.expr);
         }
     }
+    let transaction = query.on.connection()?.observe_transaction();
     query.filter(key_is::<M>(key)).update_rows(values).await?;
+    model.__connection_mut().set_synced_in(transaction);
 
     Ok(Some(Updated {
         model: model.clone(),
@@ -525,6 +531,15 @@ async fn dispatch_updated<M: Model>(event: Option<Updated<M>>) -> Result<()> {
         fire(event).await?;
     }
     Ok(())
+}
+
+fn column_value<M: Model>(model: &M, column: &'static str) -> Value<'static> {
+    M::META
+        .columns
+        .iter()
+        .find(|field| field.name == column)
+        .map(|field| (field.value)(model).into_owned())
+        .expect("a model's column is in its `META`")
 }
 
 /// Updates `model`'s row with `values`, like a query's `update_values`.
@@ -606,6 +621,58 @@ impl<M: Model> Builder<M> {
                 return Ok(0);
             }
             query.update_rows(values).await
+        }
+    }
+
+    /// Updates every row that the query matches with values from the rows of `source`, and returns
+    /// the number of rows it changed.
+    ///
+    /// `source` may be a table, a subquery from [`db::sub`](crate::db::sub), or raw SQL. `on` pairs
+    /// its rows with the model's rows, and rows without a pair don't change. When several rows of
+    /// `source` match one row, the database picks which of them to use. Otherwise it works like
+    /// [`update_values`](Self::update_values).
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] pub struct Product { pub id: i64, pub stock: i64 }
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::db::{self, col, values};
+    ///
+    /// let returned = db::table("returns")
+    ///     .select(("product_id", col("quantity").sum().alias("quantity")))
+    ///     .group_by(["product_id"]);
+    ///
+    /// Product::query()
+    ///     .update_from(
+    ///         db::sub(returned, "returned"),
+    ///         col("returned.product_id").eq(Product::id),
+    ///         values! { stock: col("products.stock") + col("returned.quantity") },
+    ///     )
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`update_values`](Self::update_values).
+    #[track_caller]
+    pub fn update_from<S, C>(
+        &self,
+        source: S,
+        on: C,
+        values: Values,
+    ) -> impl Future<Output = Result<u64>> + use<M, S, C>
+    where
+        S: Into<Source>,
+        C: Into<Condition>,
+    {
+        let query = single_table(self.clone().called_at(self.call_site()));
+        let (source, on) = (source.into(), on.into());
+        async move {
+            if values.0.is_empty() {
+                return Ok(0);
+            }
+            query.update_rows_from(&source, &on, values).await
         }
     }
 

@@ -16,7 +16,10 @@ mod http_client;
 mod http_client_retries;
 mod http_client_uploads;
 mod inertia;
+mod localization;
 mod middleware_functions;
+#[cfg(feature = "database-sqlite")]
+mod personal_access_tokens;
 mod rate_limiting;
 mod requests;
 mod resources;

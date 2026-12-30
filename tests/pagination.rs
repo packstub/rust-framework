@@ -615,6 +615,25 @@ async fn cursor_contract(app: Application) -> laravel::Result<()> {
         assert_eq!(start.previous_cursor(), None);
         assert!(start.next_cursor().is_some());
 
+        let connection = db::default_connection()?;
+        connection.schema().drop_if_exists("files").await?;
+        connection
+            .schema()
+            .create("files", |table| {
+                table.binary("hash");
+            })
+            .await?;
+        let [low, middle, high] = [vec![0x00_u8, 0xff], vec![0x9f, 0x86], vec![0xba, 0x78]];
+        db::table("files")
+            .insert([&high, &low, &middle].map(|hash| values! { hash: hash.clone() }))
+            .await?;
+        let files = db::table("files").select(["hash"]).order_by("hash");
+        let first = files.cursor_paginate::<Vec<u8>>(2).await?;
+        let next = files.cursor_paginate::<Vec<u8>>(2).cursor(first.next_cursor()).await?;
+        assert_eq!(first.items(), [low, middle]);
+        assert_eq!(next.items(), [high], "a cursor holds a binary column's bytes");
+        assert_eq!(next.next_cursor(), None);
+
         let articles = Article::query().with(Article::author).cursor_paginate(3).await?;
         let rest = Article::query()
             .with(Article::author)
@@ -629,8 +648,7 @@ async fn cursor_contract(app: Application) -> laravel::Result<()> {
         assert_eq!(titles_of(&rest, article_title), ["D", "E"]);
         assert_eq!(rest.items()[1].author.name, "Ursula");
 
-        // A model query ordered by a joined table's column selects it under an alias for the
-        // cursor, so it can't replace a model column of the same name.
+        // Ordering by a joined column aliases it for the cursor so it can't shadow model columns...
         let by_author = || {
             Article::query()
                 .join("authors", col("authors.id").eq(col("articles.author_id")))
@@ -908,4 +926,416 @@ async fn a_model_cursor_ordered_by_an_option_column_fails_before_any_query() {
         error.to_string(),
         "`cursor_paginate` can't order by `pinned_at`, an `Option` column, because a cursor can't place a NULL; order by columns that can't be NULL"
     );
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn cursor_paginate_orders_by_native_postgres_enum_across_pages() -> laravel::Result<()> {
+    use laravel::db::{self, col, values};
+
+    #[derive(db::FromRow)]
+    struct TaskRow {
+        priority: String,
+    }
+
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let app = cursor_app(ConnectionConfig::new(url));
+
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        connection
+            .query(
+                "DROP TABLE IF EXISTS laravel_enum_tasks;
+                 DROP TYPE IF EXISTS laravel_task_priority;
+                 CREATE TYPE laravel_task_priority AS ENUM ('low', 'medium', 'high');
+                 CREATE TABLE laravel_enum_tasks (id BIGSERIAL PRIMARY KEY, priority laravel_task_priority NOT NULL)",
+            )
+            .unprepared()
+            .await?;
+
+        for priority in ["low", "low", "medium", "high"] {
+            connection
+                .table("laravel_enum_tasks")
+                .insert(values! { priority: priority })
+                .await?;
+        }
+
+        let first = connection
+            .table("laravel_enum_tasks")
+            .order_by(col("priority").asc())
+            .order_by(col("id").asc())
+            .cursor_paginate::<TaskRow>(2)
+            .await?;
+        assert_eq!(
+            first.items().iter().map(|r| r.priority.as_str()).collect::<Vec<_>>(),
+            ["low", "low"]
+        );
+
+        let second = connection
+            .table("laravel_enum_tasks")
+            .order_by(col("priority").asc())
+            .order_by(col("id").asc())
+            .cursor_paginate::<TaskRow>(2)
+            .cursor(first.next_cursor())
+            .await?;
+        assert_eq!(
+            second.items().iter().map(|r| r.priority.as_str()).collect::<Vec<_>>(),
+            ["medium", "high"]
+        );
+        assert!(second.next_cursor().is_none());
+
+        connection
+            .query("DROP TABLE laravel_enum_tasks; DROP TYPE laravel_task_priority")
+            .unprepared()
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cursor_paginate_uses_row_comparison_for_same_direction_and_bounds_mixed_directions() -> laravel::Result<()> {
+    #[derive(db::FromRow)]
+    struct Item {
+        id: i64,
+        bucket: i64,
+        rank: i64,
+    }
+
+    let mut connection = ConnectionConfig::new("sqlite::memory:");
+    connection.max_connections = 1;
+    let app = cursor_app(connection);
+
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        connection
+            .query(
+                "CREATE TABLE cursor_items (
+                    id INTEGER PRIMARY KEY,
+                    active INTEGER NOT NULL,
+                    bucket INTEGER NOT NULL,
+                    rank INTEGER NOT NULL
+                )",
+            )
+            .unprepared()
+            .await?;
+
+        for id in 1_i64..=12 {
+            connection
+                .table("cursor_items")
+                .insert(values! {
+                    id: id,
+                    active: i64::from(id % 3 != 0),
+                    bucket: (id - 1) / 4,
+                    rank: (id - 1) % 2,
+                })
+                .await?;
+        }
+
+        let same = || {
+            connection
+                .table("cursor_items")
+                .filter(col("active").eq(1))
+                .order_by(col("bucket").desc())
+                .order_by(col("rank").desc())
+                .order_by(col("id").desc())
+        };
+        let first = same().cursor_paginate::<Item>(3).await?;
+        let first_ids: Vec<_> = first
+            .items()
+            .iter()
+            .map(|item| (item.id, item.bucket, item.rank))
+            .collect();
+        assert_eq!(first_ids, [(10, 2, 1), (11, 2, 0), (8, 1, 1)]);
+
+        let second = same().cursor_paginate::<Item>(3).cursor(first.next_cursor()).await?;
+        let second_ids: Vec<_> = second.items().iter().map(|item| item.id).collect();
+        assert_eq!(second_ids, [7, 5, 4]);
+
+        let back = same()
+            .cursor_paginate::<Item>(3)
+            .cursor(second.previous_cursor())
+            .await?;
+        assert_eq!(back.items().iter().map(|item| item.id).collect::<Vec<_>>(), [10, 11, 8]);
+
+        let mixed = || {
+            connection
+                .table("cursor_items")
+                .filter(col("active").eq(1))
+                .order_by(col("bucket").desc())
+                .order_by(col("rank").asc())
+                .order_by(col("id").asc())
+        };
+        let mixed_first = mixed().cursor_paginate::<Item>(3).await?;
+        assert_eq!(
+            mixed_first.items().iter().map(|item| item.id).collect::<Vec<_>>(),
+            [11, 10, 5]
+        );
+        let mixed_second = mixed()
+            .cursor_paginate::<Item>(3)
+            .cursor(mixed_first.next_cursor())
+            .await?;
+        assert_eq!(
+            mixed_second.items().iter().map(|item| item.id).collect::<Vec<_>>(),
+            [7, 8, 1]
+        );
+        let mixed_back = mixed()
+            .cursor_paginate::<Item>(3)
+            .cursor(mixed_second.previous_cursor())
+            .await?;
+        assert_eq!(
+            mixed_back.items().iter().map(|item| item.id).collect::<Vec<_>>(),
+            [11, 10, 5]
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn cursor_paginate_reads_only_the_page_deep_in_the_order_on_postgres() -> laravel::Result<()> {
+    #[derive(db::FromRow)]
+    struct OrderRow {
+        id: i64,
+    }
+
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let app = cursor_app(ConnectionConfig::new(url));
+
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        connection
+            .query(
+                "DROP TABLE IF EXISTS laravel_cursor_orders;
+                 CREATE TABLE laravel_cursor_orders (
+                     id BIGSERIAL PRIMARY KEY,
+                     placed_at TIMESTAMP NOT NULL,
+                     note TEXT NOT NULL
+                 );
+                 CREATE INDEX laravel_cursor_orders_placed_at_id_idx ON laravel_cursor_orders (placed_at, id);
+                 INSERT INTO laravel_cursor_orders (placed_at, note)
+                 SELECT TIMESTAMP '2025-01-01 00:00:00' + (n / 1000) * INTERVAL '1 minute', 'note'
+                 FROM generate_series(1, 10000) AS n;
+                 ANALYZE laravel_cursor_orders;
+
+                 DROP TABLE IF EXISTS laravel_cursor_mixed_orders;
+                 CREATE TABLE laravel_cursor_mixed_orders (
+                     id BIGSERIAL PRIMARY KEY,
+                     placed_at TIMESTAMP NOT NULL,
+                     note TEXT NOT NULL
+                 );
+                 CREATE INDEX laravel_cursor_mixed_orders_idx ON laravel_cursor_mixed_orders (placed_at DESC, id ASC);
+                 INSERT INTO laravel_cursor_mixed_orders (placed_at, note)
+                 SELECT TIMESTAMP '2025-01-01 00:00:00' + n * INTERVAL '1 minute', 'note'
+                 FROM generate_series(1, 10000) AS n;
+                 ANALYZE laravel_cursor_mixed_orders;",
+            )
+            .unprepared()
+            .await?;
+
+        // Build a real cursor standing at row 5,000, inside a 1,000-row batch that shares one timestamp.
+        let seed = connection
+            .table("laravel_cursor_orders")
+            .filter(col("id").le(5000))
+            .order_by(col("placed_at").desc())
+            .order_by(col("id").desc())
+            .cursor_paginate::<OrderRow>(1)
+            .await?;
+        let cursor = seed.next_cursor().expect("row 5000 has rows after it");
+
+        let stats = async |table: &str| -> laravel::Result<i64> {
+            Ok(connection
+                .query(
+                    "SELECT COALESCE(seq_tup_read + idx_tup_fetch, 0) FROM pg_stat_xact_user_tables WHERE relname = $1",
+                )
+                .bind(table)
+                .select_one_as::<i64>()
+                .await?
+                .unwrap_or(0))
+        };
+
+        let previous_cursor = connection
+            .transaction(async |_| {
+                let before = stats("laravel_cursor_orders").await?;
+                let page = connection
+                    .table("laravel_cursor_orders")
+                    .order_by(col("placed_at").desc())
+                    .order_by(col("id").desc())
+                    .cursor_paginate::<OrderRow>(10)
+                    .cursor(&cursor)
+                    .await?;
+                let ids: Vec<_> = page.items().iter().map(|row| row.id).collect();
+                assert_eq!(ids, (4990..=4999).rev().collect::<Vec<_>>());
+
+                let read = stats("laravel_cursor_orders").await? - before;
+                assert!(
+                    read <= 12,
+                    "reading a page of 10 read {read} rows, want at most 12 rather than scanning tied or earlier rows"
+                );
+
+                Ok(page.previous_cursor().expect("forward page has a previous cursor"))
+            })
+            .await?;
+
+        connection
+            .transaction(async |_| {
+                let before = stats("laravel_cursor_orders").await?;
+                let page = connection
+                    .table("laravel_cursor_orders")
+                    .order_by(col("placed_at").desc())
+                    .order_by(col("id").desc())
+                    .cursor_paginate::<OrderRow>(10)
+                    .cursor(&previous_cursor)
+                    .await?;
+                let ids: Vec<_> = page.items().iter().map(|row| row.id).collect();
+                assert_eq!(ids, (5000..=5009).rev().collect::<Vec<_>>());
+
+                let read = stats("laravel_cursor_orders").await? - before;
+                assert!(
+                    read <= 12,
+                    "reading a backward page of 10 read {read} rows, want at most 12"
+                );
+
+                Ok(())
+            })
+            .await?;
+
+        // Mixed sort directions bound the first column so PostgreSQL still starts the scan at the cursor.
+        let mixed_seed = connection
+            .table("laravel_cursor_mixed_orders")
+            .filter(col("id").le(5000))
+            .order_by(col("placed_at").desc())
+            .order_by(col("id").asc())
+            .cursor_paginate::<OrderRow>(1)
+            .await?;
+        let mixed_cursor = mixed_seed.next_cursor().expect("row 5000 has rows after it");
+
+        connection
+            .transaction(async |_| {
+                let before = stats("laravel_cursor_mixed_orders").await?;
+                let page = connection
+                    .table("laravel_cursor_mixed_orders")
+                    .order_by(col("placed_at").desc())
+                    .order_by(col("id").asc())
+                    .cursor_paginate::<OrderRow>(10)
+                    .cursor(&mixed_cursor)
+                    .await?;
+                let ids: Vec<_> = page.items().iter().map(|row| row.id).collect();
+                assert_eq!(ids, (4990..=4999).rev().collect::<Vec<_>>());
+
+                let read = stats("laravel_cursor_mixed_orders").await? - before;
+                assert!(
+                    read <= 12,
+                    "reading a mixed-direction page of 10 read {read} rows, want at most 12"
+                );
+
+                Ok(())
+            })
+            .await?;
+
+        connection
+            .query("DROP TABLE laravel_cursor_orders; DROP TABLE laravel_cursor_mixed_orders;")
+            .unprepared()
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
+async fn cursor_paginate_keeps_parenthesized_or_range_scan_on_mysql() -> laravel::Result<()> {
+    #[derive(db::FromRow)]
+    struct OrderRow {
+        id: i64,
+    }
+
+    let url = std::env::var("LARAVEL_TEST_MYSQL_URL")?;
+    let app = cursor_app(ConnectionConfig::new(url));
+
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        connection
+            .query(
+                "DROP TABLE IF EXISTS laravel_mysql_cursor_orders;
+                 CREATE TABLE laravel_mysql_cursor_orders (
+                     id BIGINT PRIMARY KEY,
+                     active BOOLEAN NOT NULL,
+                     placed_at DATETIME NOT NULL,
+                     INDEX laravel_mysql_cursor_orders_idx (placed_at, id)
+                 ) ENGINE=InnoDB;",
+            )
+            .unprepared()
+            .await?;
+
+        for id in 1_i64..=12 {
+            let minute = (id - 1) / 4;
+            let placed_at: laravel::time::civil::DateTime = format!("2025-01-01T00:0{minute}:00").parse().unwrap();
+            connection
+                .table("laravel_mysql_cursor_orders")
+                .insert(values! {
+                    id: id,
+                    active: id % 2 == 0,
+                    placed_at: placed_at,
+                })
+                .await?;
+        }
+
+        let query = || {
+            connection
+                .table("laravel_mysql_cursor_orders")
+                .filter(col("active").eq(true))
+                .order_by(col("placed_at").desc())
+                .order_by(col("id").desc())
+        };
+
+        let first = query().cursor_paginate::<OrderRow>(2).await?;
+        assert_eq!(first.items().iter().map(|row| row.id).collect::<Vec<_>>(), [12, 10]);
+
+        let second = query()
+            .cursor_paginate::<OrderRow>(2)
+            .cursor(first.next_cursor())
+            .await?;
+        assert_eq!(second.items().iter().map(|row| row.id).collect::<Vec<_>>(), [8, 6]);
+
+        let back = query()
+            .cursor_paginate::<OrderRow>(2)
+            .cursor(second.previous_cursor())
+            .await?;
+        assert_eq!(back.items().iter().map(|row| row.id).collect::<Vec<_>>(), [12, 10]);
+
+        let mixed = || {
+            connection
+                .table("laravel_mysql_cursor_orders")
+                .filter(col("active").eq(true))
+                .order_by(col("placed_at").desc())
+                .order_by(col("id").asc())
+        };
+        let mixed_first = mixed().cursor_paginate::<OrderRow>(2).await?;
+        assert_eq!(
+            mixed_first.items().iter().map(|row| row.id).collect::<Vec<_>>(),
+            [10, 12]
+        );
+
+        let mixed_second = mixed()
+            .cursor_paginate::<OrderRow>(2)
+            .cursor(mixed_first.next_cursor())
+            .await?;
+        assert_eq!(
+            mixed_second.items().iter().map(|row| row.id).collect::<Vec<_>>(),
+            [6, 8]
+        );
+
+        connection
+            .query("DROP TABLE laravel_mysql_cursor_orders")
+            .unprepared()
+            .await?;
+        Ok(())
+    })
+    .await
 }

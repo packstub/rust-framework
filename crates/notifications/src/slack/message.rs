@@ -162,7 +162,7 @@ impl Message {
         format!("https://app.slack.com/block-kit-builder#{encoded}")
     }
 
-    /// The message's JSON, which Slack's API and response URLs take...
+    /// The message's JSON, which Slack's API and response URLs take.
     pub(super) fn to_json(&self) -> Map<String, Value> {
         let mut message = Map::from_iter([("text".into(), self.text.as_str().into())]);
         if !self.blocks.is_empty() {

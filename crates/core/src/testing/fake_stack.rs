@@ -44,7 +44,8 @@ impl<R> Default for FakeStack<R> {
 
 impl<R> fmt::Debug for FakeStack<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FakeStack").field("active", &self.lock().len()).finish()
+        let active = self.lock().len();
+        f.debug_struct("FakeStack").field("active", &active).finish()
     }
 }
 
@@ -55,9 +56,9 @@ pub struct FakeGuard<R> {
     recording: Arc<R>,
 }
 
-impl<R> std::fmt::Debug for FakeGuard<R> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("FakeGuard").finish_non_exhaustive()
+impl<R> fmt::Debug for FakeGuard<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeGuard").finish_non_exhaustive()
     }
 }
 

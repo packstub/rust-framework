@@ -1,4 +1,5 @@
 use std::future::{Future, IntoFuture};
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::panic::Location;
 use std::pin::Pin;
@@ -202,6 +203,11 @@ impl TestRequest {
         self
     }
 
+    /// Send a live validation request and ask for JSON errors.
+    pub fn precognitive(self) -> Self {
+        self.header("precognition", "true").header("accept", "application/json")
+    }
+
     /// Authenticate with a bearer token in the `Authorization` header, as an API client does.
     ///
     /// ```no_run
@@ -369,6 +375,19 @@ impl TestRequest {
         self
     }
 
+    /// Send the request as a user who just confirmed their password.
+    ///
+    /// ```no_run
+    /// # use laravel::testing::MakesHttpRequests;
+    /// # async fn test<U: laravel::auth::Authenticatable>(app: laravel::Application, user: U) {
+    /// app.get("/settings/security").acting_as(&user).password_confirmed().await.assert_ok();
+    /// # }
+    /// ```
+    pub fn password_confirmed(self) -> Self {
+        let now = self.application.clock().now();
+        self.with_session(serde_json::json!({ (crate::auth::PASSWORD_CONFIRMED_AT): now }))
+    }
+
     /// Send the request as a logged-in user, for the guard that authenticates the user's type.
     ///
     /// The user isn't stored in the session, and
@@ -382,7 +401,19 @@ impl TestRequest {
     /// # }
     /// ```
     pub fn acting_as<U: crate::auth::Authenticatable>(mut self, user: &U) -> Self {
-        crate::auth::RequestUser::insert(&mut self.extensions, user.clone());
+        crate::auth::RequestUser::acting_as(&mut self.extensions, user.clone());
+        self
+    }
+
+    /// Limit the [`acting_as`](Self::acting_as) user to the given token scopes without
+    /// creating a token. Use [`token`](Self::token) to test a real token instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics if you haven't called `acting_as` on this request.
+    #[track_caller]
+    pub fn with_scopes(mut self, scopes: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        crate::auth::limit_scopes(&mut self.extensions, scopes);
         self
     }
 
@@ -523,9 +554,9 @@ impl TestRequest {
         let mut body = Vec::new();
         for (name, value) in fields {
             let name = escape_name(&name);
-            body.extend_from_slice(
-                format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
-                    .as_bytes(),
+            let _ = write!(
+                body,
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
             );
         }
         for (name, attachment) in std::mem::take(&mut self.attachments) {
@@ -540,16 +571,14 @@ impl TestRequest {
                         .unwrap_or_default();
                     panic!("{error}: {reason}\n\nat {}", self.location)
                 });
-            body.extend_from_slice(
-                format!(
-                    "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{file_name}\"\r\nContent-Type: {content_type}\r\n\r\n"
-                )
-                .as_bytes(),
+            let _ = write!(
+                body,
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{file_name}\"\r\nContent-Type: {content_type}\r\n\r\n"
             );
             body.extend_from_slice(&contents);
             body.extend_from_slice(b"\r\n");
         }
-        body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+        let _ = write!(body, "--{BOUNDARY}--\r\n");
 
         self.body = body.into();
         self.headers.insert(
@@ -560,7 +589,10 @@ impl TestRequest {
 
     async fn send(mut self) -> TestResponse {
         if let Err(error) = self.application.boot().await {
-            panic!("the application failed to boot: {error}\n\nat {}", self.location);
+            panic!("{error}\n\nat {}", self.location);
+        }
+        if let Err(problems) = self.application.check_auth_pages() {
+            panic!("{problems}");
         }
 
         if !self.attachments.is_empty() {
@@ -631,10 +663,6 @@ impl TestRequest {
             request.extensions_mut().insert(SessionSeed(values));
         }
         request.extensions_mut().insert(self.plaintext_cookies());
-
-        if let Err(problems) = self.application.check_auth_pages() {
-            panic!("{problems}");
-        }
 
         let response = self
             .application

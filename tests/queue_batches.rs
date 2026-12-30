@@ -189,7 +189,7 @@ pub(crate) async fn application(url: String, default: &'static str) -> Applicati
         let connection = db::default_connection()?;
         for table in ["job_batch_jobs", "job_batches", "failed_jobs", "jobs"] {
             connection
-                .query(db::sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
+                .query(db::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
                 .statement()
                 .await?;
         }
@@ -245,7 +245,7 @@ async fn find(app: &Application, id: BatchId) -> queue::Batch {
 async fn counts(app: &Application, id: BatchId) -> (i64, i64, i64) {
     app.scope(async || {
         let row = db::default_connection()?
-            .query(db::sqlx::AssertSqlSafe(format!(
+            .query(db::AssertSqlSafe(format!(
                 "SELECT total_jobs, pending_jobs, failed_jobs FROM job_batches WHERE id = '{id}'"
             )))
             .select_one()
@@ -383,7 +383,7 @@ async fn a_chain_can_start_with_a_batch_and_waits_for_it_to_finish() {
         })
         .await
         .unwrap();
-    let queue::ChainDispatched::Batch(id) = start else {
+    let Some(queue::ChainDispatched::Batch(id)) = start else {
         panic!("the chain should return its first batch's ID");
     };
 
@@ -522,7 +522,7 @@ async fn a_chain_that_cant_go_on_after_its_batch_fails_and_finishes_its_own_batc
     let id = dispatch(
         &app,
         queue::batch(
-            queue::chain(queue::batch([item("inner")]))
+            queue::chain(queue::batch([item("inner")]).on_connection("database"))
                 .then(item("never"))
                 .on_connection("missing")
                 .catch(Note("catch".into())),
@@ -810,7 +810,7 @@ async fn a_leading_batch_and_its_continuation_wait_for_commit_and_are_discarded_
                 let start = queue::chain(queue::batch([item("faked")]))
                     .then(item("not run"))
                     .await?;
-                assert!(matches!(start, queue::ChainDispatched::Batch(_)));
+                assert!(matches!(start, Some(queue::ChainDispatched::Batch(_))));
                 fake.assert_nothing_batched();
                 Ok(())
             })
@@ -887,6 +887,314 @@ async fn the_fake_records_batches_without_running_them() {
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn the_fake_asserts_on_batched_jobs_including_chains() {
+    let app = fake_application();
+
+    app.scope(async || {
+        let queue = queue::fake();
+        queue.assert_batched_job_times::<Item>(0);
+        assert!(queue.batched_jobs::<Item>().is_empty());
+
+        // Standalone pushed jobs and batches waiting inside a pushed chain are not recorded as batched jobs.
+        item("pushed").dispatch().await.unwrap();
+        queue::chain(item("chain-head"))
+            .then(queue::batch([item("later-batch")]))
+            .await
+            .unwrap();
+
+        queue.assert_batched_job_times::<Item>(0);
+
+        queue::batch((
+            queue::chain(item("pending")).then(item("complete")),
+            item("failed"),
+            placed("alpha"),
+        ))
+        .await
+        .unwrap();
+        queue::batch([item("queued")]).await.unwrap();
+        queue::chain(queue::batch([item("leading-batch")])).await.unwrap();
+
+        let names: Vec<String> = queue.batched_jobs::<Item>().into_iter().map(|job| job.name).collect();
+        assert_eq!(names, ["pending", "complete", "failed", "queued", "leading-batch"]);
+
+        queue
+            .assert_batched_job::<Item>()
+            .assert_batched_job_times::<Item>(5)
+            .assert_batched_job_where::<Item>(|job| job.name == "complete")
+            .assert_batched_job_where::<Item>(|job| job.name == "leading-batch")
+            .assert_batched_job::<Placed>()
+            .assert_batched_job_times::<Placed>(1)
+            .assert_batched_job_where::<Placed>(|job| job.name == "alpha")
+            .assert_batched_job_times::<Hold>(0);
+
+        let panic_message = |f: fn(&queue::QueueFake)| -> String {
+            let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&queue)))
+                .expect_err("expected assertion to panic");
+            err.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| err.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default()
+        };
+
+        assert!(
+            panic_message(|q| {
+                q.assert_batched_job::<Hold>();
+            })
+            .contains("to be batched at least once; recorded batched jobs:")
+        );
+        assert!(
+            panic_message(|q| {
+                q.assert_batched_job_where::<Item>(|job| job.name == "cancelled");
+            })
+            .contains("expected batched job")
+        );
+        assert!(
+            panic_message(|q| {
+                q.assert_batched_job_where::<Item>(|job| job.name == "pushed");
+            })
+            .contains("expected batched job")
+        );
+        assert!(
+            panic_message(|q| {
+                q.assert_batched_job_where::<Item>(|job| job.name == "later-batch");
+            })
+            .contains("expected batched job")
+        );
+        assert!(
+            panic_message(|q| {
+                q.assert_batched_job_times::<Item>(2);
+            })
+            .contains("to be batched 2 time(s), but recorded 5")
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_batch_in_a_chain_takes_the_chains_queue_unless_it_sets_its_own() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config
+                .queue
+                .add_connection("reports", laravel::config::queue::ConnectionConfig::Sync);
+        })
+        .with_services(|services| {
+            services.instance(Records::default());
+            services.instance(Repaired::default());
+            services.instance(Notes::default());
+        })
+        .create();
+
+    app.scope(async || {
+        let queue = queue::fake();
+
+        queue::chain(queue::batch([item("x")]).name("inherits"))
+            .on_connection("reports")
+            .on_queue("emails")
+            .await
+            .unwrap();
+        queue::chain(queue::batch([item("y")]).name("overrides").on_queue("priority"))
+            .on_connection("reports")
+            .on_queue("emails")
+            .await
+            .unwrap();
+        queue::chain(item("first"))
+            .then(queue::batch([item("a")]).name("later-inherits"))
+            .then(queue::batch([item("b")]).name("later-overrides").on_queue("priority"))
+            .on_connection("reports")
+            .on_queue("emails")
+            .await
+            .unwrap();
+        queue::batch((
+            queue::chain(item("outer-first")).then(queue::batch([item("nested")]).name("nested-later")),
+            queue::chain(queue::batch([item("nested-lead")]).name("nested-first")),
+        ))
+        .name("outer")
+        .on_connection("reports")
+        .on_queue("emails")
+        .await
+        .unwrap();
+
+        queue.assert_batched(|batch| {
+            batch.name() == Some("inherits") && batch.connection() == Some("reports") && batch.queue() == Some("emails")
+        });
+        queue.assert_batched(|batch| {
+            batch.name() == Some("overrides")
+                && batch.connection() == Some("reports")
+                && batch.queue() == Some("priority")
+        });
+        queue.assert_pushed_where::<Item>(|job| {
+            job.name == "first"
+                && job.connection() == "reports"
+                && job.queue() == "emails"
+                && job.chain().batch(0).is_some_and(|batch| {
+                    batch.name() == Some("later-inherits")
+                        && batch.connection() == Some("reports")
+                        && batch.queue() == Some("emails")
+                })
+                && job.chain().batch(1).is_some_and(|batch| {
+                    batch.name() == Some("later-overrides")
+                        && batch.connection() == Some("reports")
+                        && batch.queue() == Some("priority")
+                })
+        });
+        queue.assert_batched(|outer| {
+            outer.name() == Some("outer")
+                && outer.chain(0).batch(0).is_some_and(|batch| {
+                    batch.name() == Some("nested-later")
+                        && batch.connection() == Some("reports")
+                        && batch.queue() == Some("emails")
+                })
+                && outer.jobs().batch(1).is_some_and(|batch| {
+                    batch.name() == Some("nested-first")
+                        && batch.connection() == Some("reports")
+                        && batch.queue() == Some("emails")
+                })
+        });
+    })
+    .await;
+}
+
+#[derive(Debug, Queueable)]
+struct Placed {
+    name: String,
+    add: Option<String>,
+}
+
+fn placed(name: &str) -> Placed {
+    Placed {
+        name: name.into(),
+        add: None,
+    }
+}
+
+#[job]
+impl Placed {
+    async fn handle(self, records: Inject<Records>, attempt: &Attempt) {
+        records.push(format!("{}@{}/{}", self.name, attempt.connection(), attempt.queue()));
+        if let Some(add) = self.add {
+            attempt.add_to_batch(placed(&add));
+        }
+    }
+}
+
+#[tokio::test]
+async fn batches_in_chains_run_on_their_chains_connection_and_queue_unless_overridden() {
+    let directory = crate::support::TempDir::new("queue-batches-chain-routing");
+    let url = format!("sqlite://{}?mode=rwc", directory.join("batches.sqlite").display());
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |config, _| {
+            config.queue.default = "database".into();
+            config.queue.add_connection(
+                "secondary",
+                laravel::config::queue::DatabaseQueue::new().table("secondary_jobs"),
+            );
+            config.database.default = "primary".into();
+            config
+                .database
+                .connections
+                .insert("primary".into(), DatabaseConnection::new(url));
+        })
+        .with_services(|services| {
+            services.instance(Records::default());
+        })
+        .create();
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        let driver = connection.driver();
+        for sql in [create_table(driver), create_failed_table(driver)]
+            .into_iter()
+            .chain(create_batch_tables(driver))
+        {
+            connection.query(sql).statement().await?;
+        }
+        connection
+            .query(db::AssertSqlSafe(
+                create_table(driver).replace("TABLE jobs", "TABLE secondary_jobs"),
+            ))
+            .statement()
+            .await
+    })
+    .await
+    .unwrap();
+
+    let work_on = |connection: &'static str, queues: &'static str| {
+        let app = app.clone();
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                app.command(&format!("queue:work {connection} --stop-when-empty --queue={queues}")),
+            )
+            .await
+            .expect("the worker should stop once no job is available")
+            .assert_successful();
+        }
+    };
+
+    // A leading batch inherits both the connection and the queue...
+    app.scope(async || {
+        queue::chain(queue::batch([placed("lead")]))
+            .then(placed("after"))
+            .on_connection("secondary")
+            .on_queue("emails")
+            .await
+    })
+    .await
+    .unwrap();
+    work_on("secondary", "emails").await;
+    assert_eq!(records(&app).await, ["lead@secondary/emails", "after@secondary/emails"]);
+
+    // Later batches inherit the routing, pass it to `add_to_batch`, and keep their own overrides to themselves...
+    clear(&app).await;
+    app.scope(async || {
+        queue::chain(placed("first"))
+            .then(queue::batch([Placed {
+                name: "inherit".into(),
+                add: Some("added".into()),
+            }]))
+            .then(queue::batch([placed("override-q")]).on_queue("priority"))
+            .then(queue::batch([placed("override-conn")]).on_connection("database"))
+            .then(queue::batch([placed("after-overrides")]))
+            .then(placed("last"))
+            .on_connection("secondary")
+            .on_queue("emails")
+            .await
+    })
+    .await
+    .unwrap();
+    work_on("secondary", "emails,priority").await;
+    work_on("database", "emails").await;
+    work_on("secondary", "emails").await;
+    assert_eq!(
+        records(&app).await,
+        [
+            "first@secondary/emails",
+            "inherit@secondary/emails",
+            "added@secondary/emails",
+            "override-q@secondary/priority",
+            "override-conn@database/emails",
+            "after-overrides@secondary/emails",
+            "last@secondary/emails",
+        ]
+    );
+
+    // A batch in a chain in an outer batch inherits the outer batch's routing...
+    clear(&app).await;
+    app.scope(async || {
+        queue::batch(queue::chain(placed("bc1")).then(queue::batch([placed("bb1")])))
+            .on_connection("secondary")
+            .on_queue("emails")
+            .await
+    })
+    .await
+    .unwrap();
+    work_on("secondary", "emails").await;
+    assert_eq!(records(&app).await, ["bc1@secondary/emails", "bb1@secondary/emails"]);
 }
 
 #[tokio::test]
@@ -1019,6 +1327,42 @@ async fn retry_batch_pushes_back_the_failed_jobs_of_batches_that_were_not_cancel
 }
 
 #[tokio::test]
+async fn application_code_retries_a_batchs_failed_job_unless_the_batch_was_cancelled() {
+    let directory = crate::support::TempDir::new("queue-batches-retry-function");
+    let app = sqlite(&directory, "database").await;
+    let failed_ids = async || {
+        app.scope(async || db::table("failed_jobs").order_by("id").pluck::<String>("job_id").await)
+            .await
+            .unwrap()
+    };
+
+    dispatch(&app, queue::batch([item_then("a", "fail")])).await;
+    work(&app, "").await.assert_successful();
+    let cancelled = failed_ids().await;
+    let error = app
+        .scope(async || queue::retry(cancelled[0].parse()?).await)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("was cancelled"), "{error}");
+    assert_eq!(failed_ids().await, cancelled, "the failed job is kept");
+
+    let id = dispatch(&app, queue::batch([item_then("b", "fail")]).allow_failures()).await;
+    work(&app, "").await.assert_successful();
+    clear(&app).await;
+    app.resolve::<Repaired>().await.0.store(true, Ordering::SeqCst);
+    let failed = failed_ids().await;
+    assert!(
+        app.scope(async || queue::retry(failed[1].parse()?).await)
+            .await
+            .unwrap()
+    );
+    work(&app, "").await.assert_successful();
+    assert_eq!(records(&app).await, ["b"]);
+    assert_eq!(counts(&app, id).await, (1, 0, 0));
+    assert_eq!(failed_ids().await, cancelled);
+}
+
+#[tokio::test]
 async fn prune_batches_deletes_old_batches_with_their_jobs() {
     let directory = crate::support::TempDir::new("queue-batches-prune");
     let app = sqlite(&directory, "database").await;
@@ -1047,10 +1391,11 @@ async fn prune_batches_deletes_old_batches_with_their_jobs() {
         .await
         .assert_successful()
         .assert_error_output_contains("1 finished batch deleted.");
-    assert_eq!(
-        stored_batches(&app).await,
-        [(ids[1], 2), (ids[2], 2), (ids[3], 2)].map(|(id, jobs)| (id.to_string(), jobs))
-    );
+    // Batch IDs are UUIDv7: two made in the same millisecond sort by their random tail,
+    // not in dispatch order, so compare against the expected rows in ID order too.
+    let mut expected = [(ids[1], 2), (ids[2], 2), (ids[3], 2)].map(|(id, jobs)| (id.to_string(), jobs));
+    expected.sort();
+    assert_eq!(stored_batches(&app).await, expected);
 
     let result = app.command("queue:prune-batches --unfinished=24 --cancelled=24").await;
     result.assert_successful();
@@ -1068,7 +1413,7 @@ async fn prune_batches_deletes_old_batches_with_their_jobs() {
 async fn statement(app: &Application, sql: &str) {
     app.scope(async || {
         db::default_connection()?
-            .query(db::sqlx::AssertSqlSafe(sql.to_owned()))
+            .query(db::AssertSqlSafe(sql.to_owned()))
             .statement()
             .await
     })

@@ -2,16 +2,19 @@
 //! S3-compatible API. Requests are signed with AWS Signature Version 4 and sent with `reqwest`,
 //! so the driver needs neither the AWS SDK nor a Cargo feature.
 
-use std::future::Future;
-
-use super::bucket::{Bucket, Head, ListPage, Object, Range, backend, invalid_response};
+use super::bucket::{
+    Bucket, Head, ListPage, MAX_SERVER_SIDE_COPY_SIZE, Object, Range, backend, invalid_response, refused_delete,
+    should_stream_copy,
+};
 use super::{Metadata, error};
-use crate::Result;
 use crate::config::filesystems::LaravelCloudDisk;
+use crate::{Error, Result};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use md5::Md5;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -29,6 +32,33 @@ const MAX_PRESIGNED_SECONDS: u64 = 7 * 24 * 60 * 60;
 pub(crate) struct LaravelCloud {
     pub config: Arc<LaravelCloudDisk>,
     client: Arc<OnceLock<reqwest::Client>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Response = reqwest::Response;
+
+/// reqwest's response on wasm32, where it holds a JavaScript object and isn't `Send`: the same
+/// methods, asserted to be `Send` (see [`crate::wasm`]).
+#[cfg(target_arch = "wasm32")]
+struct Response(crate::wasm::AssertSend<reqwest::Response>);
+
+#[cfg(target_arch = "wasm32")]
+impl Response {
+    fn status(&self) -> StatusCode {
+        self.0.0.status()
+    }
+
+    fn headers(&self) -> &HeaderMap {
+        self.0.0.headers()
+    }
+
+    fn text(self) -> impl Future<Output = reqwest::Result<String>> + Send {
+        crate::wasm::assert_send(self.0.0.text())
+    }
+
+    fn bytes_stream(self) -> impl futures_util::Stream<Item = reqwest::Result<Bytes>> + Send {
+        crate::wasm::assert_send_stream(self.0.0.bytes_stream())
+    }
 }
 
 /// An error response from the bucket, such as `403 AccessDenied`.
@@ -106,11 +136,11 @@ impl LaravelCloud {
         query: &[(&str, &str)],
         mut headers: HeaderMap,
         body: Bytes,
-    ) -> Result<reqwest::Response> {
+    ) -> Result<Response> {
         let url = self.url(&self.path(key), &canonical_query(query))?;
-        let date = amz_date(SystemTime::now())?;
+        let date = amz_date(crate::wasm::system_time())?;
         let payload = hex::encode(Sha256::digest(&body));
-        // R2 rejects a `PUT` or `POST` without a length, and `reqwest` sends none for an empty body.
+        // R2 rejects a `PUT` or `POST` without a length, and `reqwest` sends none for an empty body...
         if matches!(method, Method::PUT | Method::POST) {
             headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
         }
@@ -127,12 +157,11 @@ impl LaravelCloud {
             let value = value.to_str().map_err(backend)?.trim().to_owned();
             signed.insert(name.as_str().to_owned(), value);
         }
-        let scope = self.scope(&date);
+        let scope = scope(&date, &self.config.region);
         let (names, signature) = sign(
             &self.config.credentials.secret_key,
             &self.config.region,
             &date,
-            &scope,
             &method,
             &url,
             &signed,
@@ -146,14 +175,10 @@ impl LaravelCloud {
             header::AUTHORIZATION,
             HeaderValue::from_str(&authorization).map_err(backend)?,
         );
-        let response = self
-            .client()?
-            .request(method.clone(), url)
-            .headers(headers)
-            .body(body)
-            .send()
-            .await
-            .map_err(backend)?;
+        let request = self.client()?.request(method.clone(), url).headers(headers).body(body);
+        let response = crate::wasm::assert_send(request.send()).await.map_err(backend)?;
+        #[cfg(target_arch = "wasm32")]
+        let response = Response(crate::wasm::AssertSend(response));
         let status = response.status();
         if status.is_success() {
             return Ok(response);
@@ -170,65 +195,68 @@ impl LaravelCloud {
         }))
     }
 
-    fn scope(&self, date: &str) -> String {
-        format!("{}/{}/s3/aws4_request", &date[..8], self.config.region)
-    }
-
     pub fn public_url(&self) -> Option<String> {
         self.config.public_url.clone()
     }
 
-    pub fn copy_from(&self, source: &Self, path: &str, destination: &str) -> impl Future<Output = Result<bool>> + Send {
-        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
-        crate::wasm::assert_send(async move {
-            if self.config.endpoint != source.config.endpoint {
-                return Ok(false);
-            }
-            if source.metadata(path).await?.size > 5 * 1024 * 1024 * 1024 {
-                return Ok(false);
-            }
-            let mut headers = HeaderMap::new();
-            let copy_source = format!("/{}/{}", encode(&source.config.bucket), encode_path(path));
-            headers.insert(
-                "x-amz-copy-source",
-                HeaderValue::from_str(&copy_source).map_err(backend)?,
-            );
-            let result = match self.send(Method::PUT, destination, &[], headers, Bytes::new()).await {
-                Ok(response) => succeeded(response).await,
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(()) => Ok(true),
-                Err(error) if matches!(service_code(&error), Some("AccessDenied" | "NotImplemented")) => Ok(false),
-                Err(error) => Err(error),
-            }
-        })
+    pub async fn copy_from(&self, source: &Self, path: &str, destination: &str) -> Result<bool> {
+        if self.config.endpoint != source.config.endpoint {
+            return Ok(false);
+        }
+        if source.metadata(path).await?.size > MAX_SERVER_SIDE_COPY_SIZE {
+            return Ok(false);
+        }
+
+        let mut headers = HeaderMap::new();
+        let copy_source = format!("/{}/{}", encode(&source.config.bucket), encode_path(path));
+        headers.insert(
+            "x-amz-copy-source",
+            HeaderValue::from_str(&copy_source).map_err(backend)?,
+        );
+        let result = match self.send(Method::PUT, destination, &[], headers, Bytes::new()).await {
+            Ok(response) => succeeded(response).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) if should_stream_copy(service_code(&error)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
-    pub fn presign(&self, path: &str, expires: SystemTime, upload: bool) -> Result<super::web::SignedRequest> {
-        let now = SystemTime::now();
+    pub(super) fn presign(
+        &self,
+        path: &str,
+        expires: SystemTime,
+        operation: super::web::Operation<'_>,
+    ) -> Result<super::web::SignedRequest> {
+        let now = crate::wasm::system_time();
         let seconds = expires
             .duration_since(now)
             .map_err(|_| error::unsupported("Laravel Cloud can't sign a URL whose expiration has passed"))?;
-        // `expires` was computed a moment ago, so `5.minutes()` leaves a hair under 300 seconds.
+        // `expires` was computed a moment ago, so `5.minutes()` leaves a hair under 300 seconds...
         let seconds = (seconds + std::time::Duration::from_millis(500)).as_secs().max(1);
         if seconds > MAX_PRESIGNED_SECONDS {
             return Err(error::unsupported(
                 "Laravel Cloud can't sign a URL that lasts more than seven days",
             ));
         }
-        let method = if upload { Method::PUT } else { Method::GET };
-        let url = self.presigned_url(&method, path, now, seconds)?;
-        Ok(super::web::SignedRequest {
-            url,
-            method,
-            headers: HeaderMap::new(),
-        })
-    }
-
-    fn presigned_url(&self, method: &Method, path: &str, now: SystemTime, seconds: u64) -> Result<String> {
+        let method = operation.method();
+        let mut url = self.url(&self.path(path), "")?;
+        let mut headers = BTreeMap::from([("host".to_owned(), host(&url))]);
+        let mut required = HeaderMap::new();
+        if let super::web::Operation::Upload(Some(value)) = operation {
+            required.insert(header::CONTENT_TYPE, HeaderValue::try_from(value)?);
+            let canonical = value
+                .split(' ')
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            headers.insert("content-type".into(), canonical);
+        }
+        let names = signed_header_names(&headers);
         let date = amz_date(now)?;
-        let scope = self.scope(&date);
+        let scope = scope(&date, &self.config.region);
         let credential = format!("{}/{scope}", self.config.credentials.access_key);
         let expires = seconds.to_string();
         let mut query = vec![
@@ -236,181 +264,169 @@ impl LaravelCloud {
             ("X-Amz-Credential", credential.as_str()),
             ("X-Amz-Date", date.as_str()),
             ("X-Amz-Expires", expires.as_str()),
-            ("X-Amz-SignedHeaders", "host"),
+            ("X-Amz-SignedHeaders", names.as_str()),
         ];
         if let Some(token) = &self.config.credentials.session_token {
             query.push(("X-Amz-Security-Token", token));
         }
-        let url = self.url(&self.path(path), &canonical_query(&query))?;
-        let headers = BTreeMap::from([("host".to_owned(), host(&url))]);
+        query.extend(operation.response_parameters());
+        url.set_query(Some(&canonical_query(&query)));
         let (_, signature) = sign(
             &self.config.credentials.secret_key,
             &self.config.region,
             &date,
-            &scope,
-            method,
+            &method,
             &url,
             &headers,
             "UNSIGNED-PAYLOAD",
         );
-        Ok(format!("{url}&X-Amz-Signature={signature}"))
+        Ok(super::web::SignedRequest {
+            url: format!("{url}&X-Amz-Signature={signature}"),
+            method,
+            headers: required,
+        })
     }
 }
 
 impl Bucket for LaravelCloud {
-    fn head(&self, key: &str) -> impl Future<Output = Result<Head>> + Send {
-        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
-        crate::wasm::assert_send(async move {
-            let response = self
-                .send(Method::HEAD, key, &[], HeaderMap::new(), Bytes::new())
-                .await?;
-            Ok(Head {
-                metadata: response_metadata(response.headers()),
-                etag: text(response.headers(), header::ETAG).map(str::to_owned),
-            })
+    async fn head(&self, key: &str) -> Result<Head> {
+        let response = self
+            .send(Method::HEAD, key, &[], HeaderMap::new(), Bytes::new())
+            .await?;
+        Ok(Head {
+            metadata: response_metadata(response.headers()),
+            etag: text(response.headers(), header::ETAG).map(str::to_owned),
         })
     }
 
-    fn get(&self, key: &str, range: Option<&Range>) -> impl Future<Output = Result<Object>> + Send {
-        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
-        crate::wasm::assert_send(async move {
-            let mut headers = HeaderMap::new();
-            if let Some(range) = range {
-                headers.insert(header::RANGE, HeaderValue::from_str(&range.header()).map_err(backend)?);
-                headers.insert(header::IF_MATCH, HeaderValue::from_str(&range.etag).map_err(backend)?);
-            }
-            let response = self.send(Method::GET, key, &[], headers, Bytes::new()).await?;
-            let content_range = (response.status() == StatusCode::PARTIAL_CONTENT)
-                .then(|| text(response.headers(), header::CONTENT_RANGE).map(str::to_owned))
-                .flatten();
-            Ok(Object {
-                metadata: response_metadata(response.headers()),
-                content_range,
-                stream: Box::pin(crate::wasm::assert_send_stream(
-                    response.bytes_stream().map(|chunk| chunk.map_err(backend)),
-                )),
-            })
+    async fn get(&self, key: &str, range: Option<&Range>) -> Result<Object> {
+        let mut headers = HeaderMap::new();
+        if let Some(range) = range {
+            headers.insert(header::RANGE, HeaderValue::from_str(&range.header()).map_err(backend)?);
+            headers.insert(header::IF_MATCH, HeaderValue::from_str(&range.etag).map_err(backend)?);
+        }
+        let response = self.send(Method::GET, key, &[], headers, Bytes::new()).await?;
+        let content_range = (response.status() == StatusCode::PARTIAL_CONTENT)
+            .then(|| text(response.headers(), header::CONTENT_RANGE).map(str::to_owned))
+            .flatten();
+        Ok(Object {
+            metadata: response_metadata(response.headers()),
+            content_range,
+            stream: Box::pin(response.bytes_stream().map(|chunk| chunk.map_err(backend))),
         })
     }
 
-    fn put(&self, key: &str, body: Bytes) -> impl Future<Output = Result<()>> + Send {
-        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
-        crate::wasm::assert_send(async move {
-            self.send(Method::PUT, key, &[], content_type(key), body).await?;
-            Ok(())
-        })
+    async fn put(&self, key: &str, body: Bytes) -> Result<()> {
+        self.send(Method::PUT, key, &[], content_type(key), body).await?;
+        Ok(())
     }
 
-    fn delete(&self, key: &str) -> impl Future<Output = Result<()>> + Send {
-        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
-        crate::wasm::assert_send(async move {
-            self.send(Method::DELETE, key, &[], HeaderMap::new(), Bytes::new())
-                .await?;
-            Ok(())
-        })
+    async fn delete(&self, key: &str) -> Result<()> {
+        self.send(Method::DELETE, key, &[], HeaderMap::new(), Bytes::new())
+            .await?;
+        Ok(())
     }
 
-    fn list_page(
-        &self,
-        prefix: &str,
-        delimiter: bool,
-        max_keys: u16,
-        token: Option<&str>,
-    ) -> impl Future<Output = Result<ListPage>> + Send {
-        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
-        crate::wasm::assert_send(async move {
-            let max_keys = max_keys.to_string();
-            let mut query = vec![("list-type", "2"), ("prefix", prefix), ("max-keys", max_keys.as_str())];
-            if delimiter {
-                query.push(("delimiter", "/"));
-            }
-            if let Some(token) = token {
-                query.push(("continuation-token", token));
-            }
-            let response = self
-                .send(Method::GET, "", &query, HeaderMap::new(), Bytes::new())
-                .await?;
-            let xml = response.text().await.map_err(backend)?;
-            Ok(ListPage {
-                keys: elements(&xml, "Contents")
-                    .filter_map(|contents| element(contents, "Key"))
-                    .collect(),
-                prefixes: elements(&xml, "CommonPrefixes")
-                    .filter_map(|prefixes| element(prefixes, "Prefix"))
-                    .collect(),
-                token: element(&xml, "NextContinuationToken").filter(|token| !token.is_empty()),
-            })
-        })
-    }
-
-    fn start_upload(&self, key: &str) -> impl Future<Output = Result<String>> + Send {
-        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
-        crate::wasm::assert_send(async move {
-            let response = self
-                .send(Method::POST, key, &[("uploads", "")], content_type(key), Bytes::new())
-                .await?;
-            let xml = response.text().await.map_err(backend)?;
-            element(&xml, "UploadId").ok_or_else(|| invalid_response("didn't return a multipart upload ID"))
-        })
-    }
-
-    fn upload_part(
-        &self,
-        key: &str,
-        id: &str,
-        number: usize,
-        body: Bytes,
-    ) -> impl Future<Output = Result<String>> + Send {
-        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
-        crate::wasm::assert_send(async move {
-            let number = number.to_string();
-            let response = self
-                .send(
-                    Method::PUT,
-                    key,
-                    &[("partNumber", &number), ("uploadId", id)],
-                    HeaderMap::new(),
-                    body,
+    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<(String, Error)>> {
+        let mut xml = String::from("<Delete><Quiet>true</Quiet>");
+        for key in keys {
+            let _ = write!(xml, "<Object><Key>{}</Key></Object>", escape(key));
+        }
+        xml.push_str("</Delete>");
+        let digest = STANDARD.encode(Md5::digest(&xml));
+        let headers = HeaderMap::from_iter([(
+            header::HeaderName::from_static("content-md5"),
+            HeaderValue::from_str(&digest).map_err(backend)?,
+        )]);
+        let response = self
+            .send(Method::POST, "", &[("delete", "")], headers, xml.into())
+            .await?;
+        let xml = response.text().await.map_err(backend)?;
+        elements(&xml, "Error")
+            .map(|error| {
+                refused_delete(
+                    element(error, "Key"),
+                    &element(error, "Code").unwrap_or_default(),
+                    &element(error, "Message").unwrap_or_default(),
                 )
-                .await?;
-            text(response.headers(), header::ETAG)
-                .map(str::to_owned)
-                .ok_or_else(|| invalid_response("didn't return a part ETag"))
+            })
+            .collect()
+    }
+
+    async fn list_page(&self, prefix: &str, delimiter: bool, max_keys: u16, token: Option<&str>) -> Result<ListPage> {
+        let max_keys = max_keys.to_string();
+        let mut query = vec![("list-type", "2"), ("prefix", prefix), ("max-keys", max_keys.as_str())];
+        if delimiter {
+            query.push(("delimiter", "/"));
+        }
+        if let Some(token) = token {
+            query.push(("continuation-token", token));
+        }
+        let response = self
+            .send(Method::GET, "", &query, HeaderMap::new(), Bytes::new())
+            .await?;
+        let xml = response.text().await.map_err(backend)?;
+        Ok(ListPage {
+            keys: elements(&xml, "Contents")
+                .filter_map(|contents| element(contents, "Key"))
+                .collect(),
+            prefixes: elements(&xml, "CommonPrefixes")
+                .filter_map(|prefixes| element(prefixes, "Prefix"))
+                .collect(),
+            token: element(&xml, "NextContinuationToken").filter(|token| !token.is_empty()),
         })
     }
 
-    fn complete_upload(&self, key: &str, id: &str, etags: &[String]) -> impl Future<Output = Result<()>> + Send {
-        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
-        crate::wasm::assert_send(async move {
-            let mut xml = String::from("<CompleteMultipartUpload>");
-            for (number, etag) in etags.iter().enumerate() {
-                let _ = write!(
-                    xml,
-                    "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
-                    number + 1,
-                    escape(etag)
-                );
-            }
-            xml.push_str("</CompleteMultipartUpload>");
-            let response = self
-                .send(Method::POST, key, &[("uploadId", id)], HeaderMap::new(), xml.into())
-                .await?;
-            succeeded(response).await
-        })
+    async fn start_upload(&self, key: &str) -> Result<String> {
+        let response = self
+            .send(Method::POST, key, &[("uploads", "")], content_type(key), Bytes::new())
+            .await?;
+        let xml = response.text().await.map_err(backend)?;
+        element(&xml, "UploadId").ok_or_else(|| invalid_response("didn't return a multipart upload ID"))
     }
 
-    fn abort_upload(&self, key: &str, id: &str) -> impl Future<Output = Result<()>> + Send {
-        // `fetch` futures are not `Send`; on wasm32 there is one thread (see `laravel::wasm`).
-        crate::wasm::assert_send(async move {
-            self.send(Method::DELETE, key, &[("uploadId", id)], HeaderMap::new(), Bytes::new())
-                .await?;
-            Ok(())
-        })
+    async fn upload_part(&self, key: &str, id: &str, number: usize, body: Bytes) -> Result<String> {
+        let number = number.to_string();
+        let response = self
+            .send(
+                Method::PUT,
+                key,
+                &[("partNumber", &number), ("uploadId", id)],
+                HeaderMap::new(),
+                body,
+            )
+            .await?;
+        text(response.headers(), header::ETAG)
+            .map(str::to_owned)
+            .ok_or_else(|| invalid_response("didn't return a part ETag"))
+    }
+
+    async fn complete_upload(&self, key: &str, id: &str, etags: &[String]) -> Result<()> {
+        let mut xml = String::from("<CompleteMultipartUpload>");
+        for (number, etag) in etags.iter().enumerate() {
+            let _ = write!(
+                xml,
+                "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
+                number + 1,
+                escape(etag)
+            );
+        }
+        xml.push_str("</CompleteMultipartUpload>");
+        let response = self
+            .send(Method::POST, key, &[("uploadId", id)], HeaderMap::new(), xml.into())
+            .await?;
+        succeeded(response).await
+    }
+
+    async fn abort_upload(&self, key: &str, id: &str) -> Result<()> {
+        self.send(Method::DELETE, key, &[("uploadId", id)], HeaderMap::new(), Bytes::new())
+            .await?;
+        Ok(())
     }
 }
 
 /// Fails when a `200 OK` response's body reports an error, as a failed copy or completion may.
-async fn succeeded(response: reqwest::Response) -> Result<()> {
+async fn succeeded(response: Response) -> Result<()> {
     let body = response.text().await.map_err(backend)?;
     if !body.contains("<Error>") {
         return Ok(());
@@ -492,20 +508,27 @@ fn hmac(key: &[u8], data: &str) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+fn scope(date: &str, region: &str) -> String {
+    format!("{}/{region}/s3/aws4_request", &date[..8])
+}
+
+fn signed_header_names(headers: &BTreeMap<String, String>) -> String {
+    headers.keys().map(String::as_str).collect::<Vec<_>>().join(";")
+}
+
 /// Signs a request with AWS Signature Version 4. `headers` holds every signed header, including
 /// `host`, by lowercase name. Returns the signed header names and the signature.
-#[expect(clippy::too_many_arguments, reason = "the parts of SigV4's canonical request")]
 fn sign(
     secret: &str,
     region: &str,
     date: &str,
-    scope: &str,
     method: &Method,
     url: &url::Url,
     headers: &BTreeMap<String, String>,
     payload: &str,
 ) -> (String, String) {
-    let names = headers.keys().map(String::as_str).collect::<Vec<_>>().join(";");
+    let scope = scope(date, region);
+    let names = signed_header_names(headers);
     let mut canonical = format!("{method}\n{}\n{}\n", url.path(), url.query().unwrap_or_default());
     for (name, value) in headers {
         let _ = writeln!(canonical, "{name}:{value}");
@@ -584,6 +607,8 @@ fn escape(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        // XML parsers read a bare carriage return as a line feed, which would name another object...
+        .replace('\r', "&#13;")
 }
 
 #[cfg(test)]
@@ -602,8 +627,7 @@ mod tests {
             .collect()
     }
 
-    // The examples in AWS's "Signature Calculations for the Authorization Header" and "Query
-    // String Authentication" documentation for S3.
+    // The examples from AWS's S3 documentation on signing the Authorization header and query strings...
     #[test]
     fn signatures_match_aws_examples() {
         let url = url::Url::parse("https://examplebucket.s3.amazonaws.com/test.txt").unwrap();
@@ -614,7 +638,7 @@ mod tests {
             ("x-amz-date", DATE),
         ]);
         assert_eq!(
-            sign(SECRET, "us-east-1", DATE, SCOPE, &Method::GET, &url, &get, EMPTY_SHA256),
+            sign(SECRET, "us-east-1", DATE, &Method::GET, &url, &get, EMPTY_SHA256),
             (
                 "host;range;x-amz-content-sha256;x-amz-date".to_owned(),
                 "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41".to_owned()
@@ -635,7 +659,7 @@ mod tests {
             ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
         ]);
         assert_eq!(
-            sign(SECRET, "us-east-1", DATE, SCOPE, &Method::PUT, &url, &put, &payload).1,
+            sign(SECRET, "us-east-1", DATE, &Method::PUT, &url, &put, &payload).1,
             "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
         );
 
@@ -649,17 +673,7 @@ mod tests {
         let url = url::Url::parse(&format!("https://examplebucket.s3.amazonaws.com/test.txt?{query}")).unwrap();
         let host = headers(&[("host", "examplebucket.s3.amazonaws.com")]);
         assert_eq!(
-            sign(
-                SECRET,
-                "us-east-1",
-                DATE,
-                SCOPE,
-                &Method::GET,
-                &url,
-                &host,
-                "UNSIGNED-PAYLOAD"
-            )
-            .1,
+            sign(SECRET, "us-east-1", DATE, &Method::GET, &url, &host, "UNSIGNED-PAYLOAD").1,
             "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
         );
     }

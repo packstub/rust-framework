@@ -4,8 +4,8 @@ use syn::{Attribute, Expr, LitStr, Token};
 
 #[derive(Default)]
 pub(super) struct Names {
-    pub(super) rename: Option<String>,
-    pub(super) rename_all: Option<LitStr>,
+    rename: Option<String>,
+    rename_all: Option<LitStr>,
     pub(super) aliases: Vec<String>,
     pub(super) skip: bool,
 }
@@ -59,8 +59,11 @@ pub(super) fn names(attrs: &[Attribute]) -> syn::Result<Names> {
     Ok(names)
 }
 
-pub(super) fn rename(name: &str, case: Option<&LitStr>) -> syn::Result<String> {
-    let Some(case) = case else {
+pub(super) fn input_name(name: &str, field: &Names, container: &Names) -> syn::Result<String> {
+    if let Some(rename) = &field.rename {
+        return Ok(rename.clone());
+    }
+    let Some(case) = &container.rename_all else {
         return Ok(name.to_owned());
     };
     let pascal = || {
@@ -76,7 +79,7 @@ pub(super) fn rename(name: &str, case: Option<&LitStr>) -> syn::Result<String> {
     };
     Ok(match case.value().as_str() {
         "snake_case" | "lowercase" => name.to_owned(),
-        "UPPERCASE" => name.to_ascii_uppercase(),
+        "UPPERCASE" | "SCREAMING_SNAKE_CASE" => name.to_ascii_uppercase(),
         "PascalCase" => pascal(),
         "camelCase" => {
             let value = pascal();
@@ -86,7 +89,6 @@ pub(super) fn rename(name: &str, case: Option<&LitStr>) -> syn::Result<String> {
                 .map(|first| first.to_ascii_lowercase().to_string() + chars.as_str())
                 .unwrap_or_default()
         }
-        "SCREAMING_SNAKE_CASE" => name.to_ascii_uppercase(),
         "kebab-case" => name.replace('_', "-"),
         "SCREAMING-KEBAB-CASE" => name.to_ascii_uppercase().replace('_', "-"),
         _ => {

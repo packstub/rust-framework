@@ -194,6 +194,12 @@ pub(crate) fn expand_action(options: Options, implementation: ItemImpl) -> syn::
             "a Slack action can't be debounced: Slack sends each click once",
         ));
     }
+    if options.unique {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "a Slack action can't be unique: Slack sends each click with its own interaction",
+        ));
+    }
     if let Some(name) = options.name().filter(|name| name.value().contains('#')) {
         return Err(syn::Error::new_spanned(name, "an action's name can't contain `#`"));
     }
@@ -263,5 +269,15 @@ mod tests {
                 Piece::Literal("}".into()),
             ]
         );
+    }
+
+    #[test]
+    fn actions_reject_unique_options() {
+        for options in ["unique", "unique_for = 1.minutes()"] {
+            let options = syn::parse_str::<Options>(options).unwrap();
+            let input = syn::parse_str("impl Refund { async fn handle(self) {} }").unwrap();
+            let error = expand_action(options, input).unwrap_err().to_string();
+            assert!(error.contains("can't be unique"), "{error}");
+        }
     }
 }

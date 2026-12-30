@@ -527,3 +527,96 @@ async fn required_choice_rejects_blank_values_for_any_as_ref_str_type() {
         .await
         .assert_successful();
 }
+
+#[derive(clap::Parser)]
+#[command(name = "find-user")]
+struct FindUser {
+    #[arg(long)]
+    fallback: bool,
+}
+
+#[laravel::console::command]
+impl FindUser {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let search = console
+            .search("User?", |query: String| async move {
+                assert!(!laravel::config().app.name.is_empty());
+                if query == "fail" {
+                    return Err(laravel::Error::msg("the users table is missing"));
+                }
+                Ok([(1u64, "Taylor"), (2, "Jess"), (3, "James")]
+                    .into_iter()
+                    .filter(move |(_, name)| name.to_lowercase().starts_with(&query))
+                    .map(|(id, name)| Choice::new(id, name)))
+            })
+            .validate(|&id| {
+                assert!(!laravel::config().app.name.is_empty());
+                if id == 2 {
+                    Err("That user is protected.")
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
+
+        let id = match search {
+            Ok(id) => id,
+            Err(laravel::console::PromptError::Search { .. }) if self.fallback => {
+                console.ask("User ID?").await?.parse()?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        console.line(format!("Picked {id}."));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn search_prompts_pick_a_typed_value_from_the_results_of_the_scripted_query() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_commands(|commands, _| {
+            commands.add::<FindUser>();
+        })
+        .create();
+
+    app.command("find-user")
+        .expects_search("User?", "j", 3u64)
+        .await
+        .assert_successful()
+        .assert_output_contains("Picked 3.");
+
+    let outside_results = failure(app.command("find-user").expects_search("User?", "j", 1u64)).await;
+    assert!(
+        outside_results.contains(r#"u64 isn't an option in the results for "j""#),
+        "{outside_results}"
+    );
+
+    let wrong_type = failure(app.command("find-user").expects_search("User?", "j", "James")).await;
+    assert!(
+        wrong_type.contains("expected value type `u64`, received `&str`"),
+        "{wrong_type}"
+    );
+    assert!(!wrong_type.contains("in the results for"), "{wrong_type}");
+
+    let rejected = failure(app.command("find-user").expects_search("User?", "j", 2u64)).await;
+    assert!(rejected.contains("That user is protected."), "{rejected}");
+
+    app.command("find-user")
+        .expects_search("User?", "fail", 1u64)
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("couldn't search the options for `User?`: the users table is missing");
+
+    app.command("find-user --fallback")
+        .expects_search("User?", "fail", 1u64)
+        .expects_question("User ID?", "42")
+        .await
+        .assert_successful()
+        .assert_output_contains("Picked 42.");
+
+    app.command("find-user -n")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("supply a default");
+}

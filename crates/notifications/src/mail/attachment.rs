@@ -436,7 +436,7 @@ fn unreadable(path: &std::path::Path, error: std::io::Error) -> Error {
 pub(super) fn too_large(name: &str) -> Error {
     Error::new(
         413,
-        crate::queue::delivery::Refused(format!(
+        crate::queue::Refused::new(format!(
             "the attachment `{name}` would take the email's attachments over 25 MiB"
         )),
     )

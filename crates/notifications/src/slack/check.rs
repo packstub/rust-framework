@@ -1,5 +1,5 @@
 //! Slack's documented Block Kit limits, checked before a message is sent so a message Slack
-//! would refuse fails in the code that sends it, and in tests...
+//! would refuse fails in the code that sends it, and in tests.
 
 use super::Message;
 use super::blocks::{Block, Button, Choices, Confirm, Context, Control, Image, Kind, Picker, Section, Target};
@@ -153,7 +153,7 @@ impl Check {
         }
     }
 
-    /// Check an action, which serializes into what the element carries...
+    /// Check an action, which serializes into what the element carries.
     fn action(&mut self, what: &str, action: &Encoded, carried: &str, most: usize) {
         match action.error() {
             Some(error) => self.fail(format!(
@@ -190,7 +190,7 @@ impl Check {
     }
 }
 
-/// `3214` as `3,214`...
+/// `3214` as `3,214`.
 fn thousands(number: usize) -> String {
     let digits = number.to_string();
     let mut grouped = String::new();

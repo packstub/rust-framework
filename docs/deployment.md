@@ -30,7 +30,7 @@ npm run build
 
 Cargo writes the binary to `target/release/`, named after your project, such as `target/release/example-app`. Release builds take longer than development builds, but they run much faster, so always deploy a release build.
 
-If you use Inertia [server-side rendering](https://inertiajs.com/docs/v3/advanced/server-side-rendering), build with `npm run build:ssr` instead, and set `INERTIA_SSR=true` in your production environment.
+If you use Inertia [server-side rendering](https://laravel.com/inertia/docs/server-side-rendering), build with `npm run build:ssr` instead, and set `INERTIA_SSR=true` in your production environment.
 
 <a name="what-goes-on-the-server"></a>
 ## What goes on the server
@@ -39,6 +39,7 @@ The binary holds your Rust code, but your application still reads a few director
 
 - `public/`, which holds the assets that `npm run build` writes to `public/build/`
 - `resources/views/`, which holds your [views](views.md) and the root view every page renders in
+- `lang/`, which holds your [translations](localization.md), if your application is translated
 - `storage/`, which your application writes to, such as for uploads and log files
 - `bootstrap/ssr/`, if you use server-side rendering
 
@@ -102,7 +103,7 @@ Most production servers sit behind a load balancer that handles HTTPS. Tell Lara
 })
 ```
 
-Not sure what to put in that list? The [trusting proxies](middleware.md#trusting-proxies) section of the middleware guide helps you find your load balancer's addresses, and explains when it's safe to trust every proxy instead.
+Not sure what to put in that list? The [trusting proxies](middleware.md#trusting-proxies) section of the middleware guide helps you find your load balancer's addresses, and explains when trusting whichever proxy calls your application with `"*"` is enough instead.
 
 <a name="health-checks"></a>
 ### Health checks
@@ -112,7 +113,7 @@ Load balancers and uptime monitors often need a way to tell whether your applica
 <a name="limiting-connections"></a>
 ### Limiting connections
 
-By default, Laravel accepts up to 8,192 concurrent TCP connections (including idle keep-alive connections and open [event streams](responses.md#event-streams)) so a sudden traffic spike or flood of slow clients can't exhaust your server's memory. Once the server reaches that limit, new connections wait until an open one closes.
+By default, Laravel accepts up to 8,192 concurrent TCP connections (including idle keep-alive connections and open [event streams](responses.md#event-streams)) so a sudden traffic spike can't exhaust your server's memory. Once the server reaches that limit, new connections wait until an open one closes.
 
 The default works well for most applications, though you may adjust it with the `SERVER_MAX_CONNECTIONS` environment variable:
 
@@ -121,6 +122,20 @@ SERVER_MAX_CONNECTIONS=2048
 ```
 
 Lower the limit on memory-constrained servers, such as a 512 MB container, or raise it if your application holds thousands of long-lived connections open at once. You may also set `SERVER_MAX_CONNECTIONS=0` to disable the limit.
+
+Laravel also closes connections that remain idle without sending a request for 75 seconds, without affecting active requests, [event streams](responses.md#event-streams), or upgraded connections. You may adjust this timeout in seconds with `SERVER_IDLE_TIMEOUT`, or set it to `0` to disable it:
+
+```ini
+SERVER_IDLE_TIMEOUT=75
+```
+
+If a reverse proxy or load balancer sits in front of your server, keep `SERVER_IDLE_TIMEOUT` above the proxy's upstream idle timeout so the proxy does not reuse a closing connection.
+
+So that slow clients can't hold connections, a request whose body arrives slower than 16 KB per 60 seconds on average fails with a `408` response. If clients upload bodies with long pauses, such as large uploads over unreliable mobile networks, you may give them more time with `SERVER_BODY_TIMEOUT`, in seconds, or set it to `0` to disable the limit:
+
+```ini
+SERVER_BODY_TIMEOUT=120
+```
 
 <a name="running-migrations"></a>
 ## Running migrations
@@ -182,6 +197,8 @@ npm ci && npm run build
 # Deploy commands
 example-app migrate --force
 ```
+
+Replace `example-app` with the `name` in your `Cargo.toml` file, because Cargo names your binary after your package. Cloud copies the binary to `/var/www/bin` and adds that directory to your `PATH`, so you don't need to write the full path. For example, you may run `example-app migrate:status` from your environment's [**Commands** tab](https://laravel.com/cloud/docs/environments#commands).
 
 Cloud runs your binary to serve your application. For queued jobs, enable the `sqs` feature and set `QUEUE_CONNECTION=cloud` to use Cloud's [managed queues](queues.md#laravel-cloud). For [broadcasting](broadcasting.md), use Cloud's managed Reverb instead of running the local [`reverb:start`](websockets.md) server in production.
 

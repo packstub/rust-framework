@@ -346,6 +346,46 @@ async fn conditional_scalar_values_use_request_form_conversions_without_recovery
         .assert_valid(&["label", "explanation", "fallback"]);
 }
 
+#[derive(Debug, Deserialize, Serialize, Validate)]
+#[validate(anyone)]
+struct CheckboxCheckout {
+    #[serde(default)]
+    same_as_shipping: bool,
+    #[validate(required_if(same_as_shipping, false))]
+    billing_address: Option<String>,
+    #[validate(prohibited_if(same_as_shipping, false))]
+    billing_note: Option<String>,
+    #[validate(required_if_declined(same_as_shipping))]
+    billing_zip: Option<String>,
+}
+
+#[tokio::test]
+async fn conditional_rules_read_an_unchecked_checkbox_as_its_default() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post("/checkout", |Valid(input): Valid<CheckboxCheckout>| async {
+                    Json(input)
+                });
+            });
+        })
+        .create();
+    // A browser leaves an unchecked checkbox out of the form, so `same_as_shipping` is `false`.
+    app.post("/api/checkout")
+        .form([("billing_note", "x")])
+        .await
+        .assert_invalid(&["billing_address", "billing_note", "billing_zip"]);
+    app.post("/api/checkout")
+        .form([("billing_address", "1 Main St"), ("billing_zip", "12345")])
+        .await
+        .assert_ok();
+    app.post("/api/checkout")
+        .form([("same_as_shipping", "on")])
+        .await
+        .assert_ok();
+}
+
 struct SameAsSibling;
 impl ValidationRule for SameAsSibling {
     async fn validate(&self, field: &Field<'_>) -> Result<(), RuleError> {

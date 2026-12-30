@@ -61,14 +61,24 @@ impl Drivers {
         );
         self
     }
+}
 
+/// Framework-only helpers on [`Drivers`].
+pub trait DriversInternals {
     /// Register the configured driver's backend.
     ///
     /// The `database` driver isn't built in here, because the database crate builds beside this
-    /// crate. `laravel-rust` adds the driver with [`extend`](Self::extend) before the application's
+    /// crate. `laravel-rust` adds the driver with [`Drivers::extend`] before the application's
     /// providers run.
-    #[doc(hidden)]
-    pub fn register(mut self, app: &mut Bindings) -> Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// Fails when the configured session driver isn't registered or requires an enabled feature.
+    fn register(self, app: &mut Bindings) -> Result<()>;
+}
+
+impl DriversInternals for Drivers {
+    fn register(mut self, app: &mut Bindings) -> Result<()> {
         let config = app.config();
         let name = match &config.session.driver {
             Driver::File => "file",

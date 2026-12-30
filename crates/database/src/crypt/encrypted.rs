@@ -9,9 +9,10 @@ use std::ops::Deref;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::Encrypter;
+use super::{Encrypter, EncrypterInternals};
+use crate::auth::{CredentialsInternals, TwoFactorCredentials};
 use crate::context::{Context, Internals};
-use crate::db::{AnyRow, Decode, Nullable, Value};
+use crate::db::{Decode, Nullable, Row, Value};
 use crate::model::FillValue;
 
 /// A column that the database stores encrypted with the application's key, such as a user's token
@@ -94,13 +95,13 @@ impl<T: Encryptable> Encrypted<T> {
 }
 
 impl<T> Encrypted<T> {
-    /// Return the plain value.
+    /// Returns the plain value.
     #[must_use]
     pub fn into_inner(self) -> T {
         self.value
     }
 
-    /// Return whether a key in `APP_PREVIOUS_KEYS` encrypted the value, instead of the current key.
+    /// Returns whether a key in `APP_PREVIOUS_KEYS` encrypted the value, instead of the current key.
     ///
     /// Setting the value again in an update encrypts it with the current key.
     #[must_use]
@@ -179,7 +180,7 @@ impl Encryptable for String {
 /// Encrypt a value's JSON, for the [`Encryptable`] impls of lists, maps, and `db::Json` types.
 #[doc(hidden)]
 pub fn __encrypt_json<T: Serialize>(value: &T, encrypter: &Encrypter) -> crate::Result<String> {
-    Ok(encrypter.encrypt_string(&serde_json::to_string(value)?)?)
+    Ok(encrypter.encrypt(value)?)
 }
 
 /// Decrypt a value's JSON, and whether a previous key decrypted it.
@@ -215,6 +216,20 @@ macro_rules! encrypted_as_json {
             }
         }
     )* };
+}
+
+impl Encryptable for TwoFactorCredentials {
+    fn __encrypt(&self, encrypter: &Encrypter) -> crate::Result<String> {
+        self.encrypt(encrypter)
+    }
+
+    fn __decrypt(payload: &str, encrypter: &Encrypter) -> crate::Result<(Self, bool)> {
+        Self::decrypt(payload, encrypter)
+    }
+
+    fn __same(&self, other: &Self) -> bool {
+        self == other
+    }
 }
 
 encrypted_as_json! {
@@ -255,7 +270,7 @@ impl<'a, T> From<&&'a Encrypted<T>> for Value<'a> {
 }
 
 impl<T: Encryptable> Decode for Encrypted<T> {
-    fn decode(row: &AnyRow, index: usize) -> crate::Result<Self> {
+    fn decode(row: &Row, index: usize) -> crate::Result<Self> {
         let payload = String::decode(row, index)?;
         let (value, previous_key) = T::__decrypt(&payload, Context::expect("laravel::crypt::Encrypted").encrypter()?)?;
 

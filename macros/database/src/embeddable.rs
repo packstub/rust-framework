@@ -119,6 +119,10 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 self.#first.name()
             }
 
+            fn __names(&self, names: &mut ::std::vec::Vec<&'static str>) {
+                #(names.push(self.#idents.name());)*
+            }
+
             fn __put(&self, value: #name, draft: &mut #laravel::Draft<M>) {
                 #(draft.set(self.#idents, value.#idents);)*
             }
@@ -134,7 +138,7 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             const __NAMES: &'static [&'static str] = &[#(#names),*];
 
             fn __decode(
-                __laravel_row: &::laravel::db::AnyRow,
+                __laravel_row: &::laravel::db::Row,
                 __laravel_names: &'static [&'static str],
             ) -> ::laravel::Result<Self> {
                 ::core::result::Result::Ok(Self {

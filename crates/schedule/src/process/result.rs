@@ -245,11 +245,7 @@ fn tail(text: &str) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
 
-    let mut start = text.len() - MESSAGE_OUTPUT_LIMIT;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-
+    let start = text.ceil_char_boundary(text.len() - MESSAGE_OUTPUT_LIMIT);
     Cow::Owned(format!("…{}", &text[start..]))
 }
 
@@ -281,13 +277,14 @@ mod tests {
 
     #[test]
     fn failures_show_only_the_end_of_long_output() {
-        let output = format!("{}é{}", "a".repeat(10), "b".repeat(MESSAGE_OUTPUT_LIMIT));
+        let suffix = "b".repeat(MESSAGE_OUTPUT_LIMIT - 1);
+        let output = format!("é{suffix}");
         let message = result(Some(1), &output, "")
             .ensure_successful()
             .unwrap_err()
             .to_string();
 
-        assert!(message.ends_with(&format!("\n\nOutput:\n…{}", "b".repeat(MESSAGE_OUTPUT_LIMIT))));
+        assert!(message.ends_with(&format!("\n\nOutput:\n…{suffix}")));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::ops::{Bound, RangeBounds};
+use std::ops::RangeBounds;
 
 pub(super) fn limit(value: &str, limit: usize, end: &str) -> String {
     match value.char_indices().nth(limit) {
@@ -73,21 +73,12 @@ fn find_ignoring_case(text: &str, phrase: &str) -> Option<(usize, usize)> {
 }
 
 pub(super) fn mask(value: &str, character: char, range: impl RangeBounds<usize>) -> String {
-    let start = match range.start_bound() {
-        Bound::Included(&start) => start,
-        Bound::Excluded(&start) => start.saturating_add(1),
-        Bound::Unbounded => 0,
-    };
-    let end = match range.end_bound() {
-        Bound::Included(&end) => end.saturating_add(1),
-        Bound::Excluded(&end) => end,
-        Bound::Unbounded => usize::MAX,
-    };
+    let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
 
     value
         .chars()
         .enumerate()
-        .map(|(index, c)| if (start..end).contains(&index) { character } else { c })
+        .map(|(index, c)| if bounds.contains(&index) { character } else { c })
         .collect()
 }
 
@@ -122,7 +113,8 @@ pub(super) fn word_wrap(value: &str, width: usize) -> String {
             for (index, word) in line.split(' ').enumerate() {
                 let word_length = word.chars().count();
                 if index > 0 {
-                    if length + 1 + word_length > width {
+                    // Break only after something, so a leading or repeated space doesn't make an empty line...
+                    if length > 0 && length + 1 + word_length > width {
                         wrapped.push('\n');
                         length = 0;
                     } else {
@@ -183,9 +175,23 @@ pub(super) fn swap(value: &str, replacements: &[(&str, &str)]) -> String {
 }
 
 pub(super) fn resembles(value: &str, pattern: &str) -> bool {
+    let Some(first) = pattern.find('*') else {
+        return value == pattern;
+    };
+    let Some(value) = value.strip_prefix(&pattern[..first]) else {
+        return false;
+    };
+    let rest = &pattern[first + 1..];
+    let Some(last) = rest.rfind('*') else {
+        return value.ends_with(rest);
+    };
+    let Some(value) = value.strip_suffix(&rest[last + 1..]) else {
+        return false;
+    };
+
     // Bytes match the same strings as characters: `*` is ASCII, and a literal character's first byte never equals
-    // another character's continuation byte, so a match can't start or end inside a character...
-    let (pattern, value) = (pattern.as_bytes(), value.as_bytes());
+    // another character's continuation byte, so a match can't start or end inside a character.
+    let (pattern, value) = (&pattern.as_bytes()[first..=first + 1 + last], value.as_bytes());
 
     let (mut p, mut v) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -279,6 +285,8 @@ mod tests {
     #[case("A very long woooooooooooord.", 8, "A very\nlong\nwoooooooooooord.")]
     #[case("Hello\nthe world", 5, "Hello\nthe\nworld")]
     #[case("Short", 20, "Short")]
+    #[case(" indented line", 8, " indented\nline")]
+    #[case("two  spaces", 3, "two\n spaces")]
     fn word_wrap_breaks_lines_at_spaces(#[case] value: &str, #[case] width: usize, #[case] expected: &str) {
         assert_eq!(word_wrap(value, width), expected);
     }
@@ -329,6 +337,11 @@ mod tests {
     #[case("Foo", "foo", false)]
     #[case("blah/baz", "blah/baz/foo", false)]
     #[case("ä*", "ä/", true)]
+    #[case("a*a", "a", false)]
+    #[case("a**b", "ab", true)]
+    #[case("a*b*c", "ac", false)]
+    #[case("*.sku", "0.sku", true)]
+    #[case("*.sku", "0.note", false)]
     fn patterns_match_with_wildcards(#[case] pattern: &str, #[case] value: &str, #[case] expected: bool) {
         assert_eq!(resembles(value, pattern), expected);
     }

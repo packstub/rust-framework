@@ -10,7 +10,8 @@ use serde::{Serialize, Serializer};
 use serde_json::{Map, Value as Json};
 
 use super::{Paginate, Urls, pending};
-use crate::db::Value;
+use crate::db::{Builder, Row, Value};
+use crate::error::ErrorInternals as _;
 
 /// URL-safe base64 that writes no padding and reads a cursor with or without it.
 const CURSOR: GeneralPurpose = GeneralPurpose::new(
@@ -159,14 +160,16 @@ impl<T: Serialize> Serialize for CursorPaginator<T> {
             prev_page_url: Option<String>,
         }
 
+        let next_cursor = self.next_cursor();
+        let prev_cursor = self.previous_cursor();
         Page {
             data: &self.items,
             path: &self.urls.path,
             per_page: self.per_page,
-            next_cursor: self.next_cursor(),
-            next_page_url: self.next_page_url(),
-            prev_cursor: self.previous_cursor(),
-            prev_page_url: self.previous_page_url(),
+            next_page_url: next_cursor.as_deref().map(|cursor| self.urls.url(cursor)),
+            next_cursor,
+            prev_page_url: prev_cursor.as_deref().map(|cursor| self.urls.url(cursor)),
+            prev_cursor,
         }
         .serialize(serializer)
     }
@@ -262,6 +265,7 @@ fn to_json(value: &Value<'static>) -> Json {
         Value::Decimal(Some(value)) => tagged("decimal", value.to_string()),
         Value::Uuid(Some(value)) => tagged("uuid", value.to_string()),
         Value::Ulid(Some(value)) => tagged("ulid", value.to_string()),
+        Value::Binary(Some(value)) => tagged("binary", CURSOR.encode(value)),
         _ => Json::Null,
     }
 }
@@ -289,6 +293,7 @@ fn from_json(json: Json) -> Option<Value<'static>> {
                 "decimal" => value.parse::<crate::numeric::Decimal>().ok()?.into(),
                 "uuid" => value.parse::<crate::str::Uuid>().ok()?.into(),
                 "ulid" => value.parse::<crate::str::Ulid>().ok()?.into(),
+                "binary" => CURSOR.decode(value).ok()?.into(),
                 _ => return None,
             }
         }
@@ -296,23 +301,18 @@ fn from_json(json: Json) -> Option<Value<'static>> {
     })
 }
 
-/// Fetch the page after or before the request's cursor: `rows` reads one row more than the page
-/// holds, and `map` turns the page's rows into items.
-pub(crate) fn cursor_paginate<M, T, R, F>(
-    query: crate::db::Builder<M>,
+/// Prepare the query and its row mapper together. Only map the rows that belong to the page,
+/// since mapping the extra row could load its relations.
+pub(crate) fn cursor_paginate<M, T, F, Fut>(
+    query: Builder<M>,
     per_page: u64,
-    rows: R,
-    map: F,
+    prepare: impl FnOnce(Builder<M>) -> crate::Result<(Builder, F)> + Send + 'static,
 ) -> Paginate<CursorPaginator<T>>
 where
     M: 'static,
     T: Send + 'static,
-    R: FnOnce(crate::db::Builder<M>) -> futures_util::future::BoxFuture<'static, crate::Result<Vec<crate::db::AnyRow>>>
-        + Send
-        + 'static,
-    F: FnOnce(Vec<crate::db::AnyRow>) -> futures_util::future::BoxFuture<'static, crate::Result<Vec<T>>>
-        + Send
-        + 'static,
+    F: FnOnce(Vec<Row>) -> Fut + Send + 'static,
+    Fut: Future<Output = crate::Result<Vec<T>>> + Send,
 {
     let location = query.call_site();
     pending("cursor", move |urls, requested| {
@@ -328,14 +328,15 @@ where
             let requested = requested.filter(|_| cursor.is_some());
             let backwards = cursor.as_ref().is_some_and(|cursor| !cursor.points_to_next);
             let page = query::page(query, &orders, cursor.as_ref(), backwards, per_page);
+            let (page, map) = prepare(page)?;
 
-            let mut rows = rows(page).await?;
+            let mut rows = page.into_query().select().await?;
             query::check_not_null(&rows, &orders).map_err(|error| error.at(location))?;
-            let has_more = rows.len() as u64 > per_page;
-            rows.truncate(usize::try_from(per_page).unwrap_or(usize::MAX));
+            let has_more = super::trim_page(&mut rows, per_page);
             if backwards {
                 rows.reverse();
             }
+
             let edges = match (rows.first(), rows.last()) {
                 (Some(first), Some(last)) => Some((
                     query::cursor_at(first, &orders, false).map_err(|error| error.at(location))?,
@@ -414,7 +415,9 @@ impl<T: AsRef<str>> IntoCursor for &Option<T> {
 
 mod query {
     use super::Cursor;
-    use crate::db::{AnyRow, Builder, ColumnName, Condition, Direction, Expr, ExprKind, Selection};
+    use crate::db::{
+        Builder, ColumnName, Condition, DatabaseError, Direction, Expr, ExprKind, Operator, Row, Selection,
+    };
 
     /// A column the page is ordered by.
     pub(super) struct Ordered {
@@ -512,7 +515,7 @@ mod query {
     }
 
     /// Fail when the ordering names a table's column, but the row holds another value under its
-    /// name, such as `posts.created_at` when the ordering names `topics.created_at`...
+    /// name, such as `posts.created_at` when the ordering names `topics.created_at`.
     fn check_source<M>(query: &Builder<M>, expr: &Expr, key: &str, column: &str) -> Result<(), String> {
         let ExprKind::Column(ordered) = &expr.0 else {
             return Ok(());
@@ -604,9 +607,10 @@ mod query {
             .iter()
             .map(|order| order.expr.clone().order(direction(order)))
             .collect();
-        query.select.offset = None;
 
-        query.limit(per_page.saturating_add(1).min(super::super::MAX_ROWS))
+        query
+            .without_offset()
+            .limit(super::super::limit_with_extra_row(per_page))
     }
 
     /// The rows past `cursor` in the order: those past its first column's value, or equal to it and
@@ -617,20 +621,51 @@ mod query {
             .value(&order.key)
             .cloned()
             .expect("the cursor has every ordered column");
-        let past = match direction(order) {
-            Direction::Asc => order.compared.clone().gt(value.clone()),
-            Direction::Desc => order.compared.clone().lt(value.clone()),
-        };
+        let first_direction = direction(order);
         if rest.is_empty() {
-            return past;
+            return match first_direction {
+                Direction::Asc => order.compared.clone().gt(value),
+                Direction::Desc => order.compared.clone().lt(value),
+            };
+        }
+        if orders.iter().all(|other| direction(other) == first_direction) {
+            let pairs = orders
+                .iter()
+                .map(|other| {
+                    let value = cursor
+                        .value(&other.key)
+                        .cloned()
+                        .expect("the cursor has every ordered column");
+                    (other.compared.clone(), Expr(ExprKind::Value(value)))
+                })
+                .collect();
+            let operator = match first_direction {
+                Direction::Asc => Operator::Gt,
+                Direction::Desc => Operator::Lt,
+            };
+
+            return Condition::compare_row(pairs, operator);
         }
 
-        past | (order.compared.clone().eq(value) & after(rest, cursor, direction))
+        // Mixed directions rule out a row comparison. PostgreSQL can't start an index scan from...
+        // a top-level OR, so bound the first column separately...
+        let (bound, past) = match first_direction {
+            Direction::Asc => (
+                order.compared.clone().ge(value.clone()),
+                order.compared.clone().gt(value.clone()),
+            ),
+            Direction::Desc => (
+                order.compared.clone().le(value.clone()),
+                order.compared.clone().lt(value.clone()),
+            ),
+        };
+
+        bound & (past | (order.compared.clone().eq(value) & after(rest, cursor, direction)))
     }
 
     /// Fail when a row holds NULL in an ordered column. A cursor can't place such a row, so pages
-    /// would skip rows...
-    pub(super) fn check_not_null(rows: &[AnyRow], orders: &[Ordered]) -> crate::Result<()> {
+    /// would skip rows.
+    pub(super) fn check_not_null(rows: &[Row], orders: &[Ordered]) -> crate::Result<()> {
         for row in rows {
             for order in orders {
                 if read(row, order)?.is_null() {
@@ -646,17 +681,19 @@ mod query {
         Ok(())
     }
 
-    fn read(row: &AnyRow, order: &Ordered) -> crate::Result<crate::db::Value<'static>> {
-        row.value(
-            order
-                .position
-                .map_or_else(|| order.column.as_str().into(), crate::db::ColumnIndex::Position),
-        )
-        .map_err(|_| crate::error::fail(order.missing.clone()))
+    fn read(row: &Row, order: &Ordered) -> crate::Result<crate::db::Value<'static>> {
+        let column = order
+            .position
+            .map_or_else(|| order.column.as_str().into(), crate::db::ColumnIndex::Position);
+        row.value(&column)
+            .map_err(|error| match error.downcast_ref::<DatabaseError>() {
+                Some(DatabaseError::ColumnNotFound(_)) => crate::error::fail(order.missing.clone()),
+                _ => error.context(format!("`cursor_paginate` can't read `{}`", order.key)),
+            })
     }
 
     /// The cursor at `row`, pointing at the rows after it, or before it.
-    pub(super) fn cursor_at(row: &AnyRow, orders: &[Ordered], points_to_next: bool) -> crate::Result<Cursor> {
+    pub(super) fn cursor_at(row: &Row, orders: &[Ordered], points_to_next: bool) -> crate::Result<Cursor> {
         let values = orders
             .iter()
             .map(|order| Ok((order.key.clone(), read(row, order)?)))

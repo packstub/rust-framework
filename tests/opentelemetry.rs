@@ -140,9 +140,8 @@ async fn charge() -> laravel::Result<String> {
         use laravel::config::database::{ConnectionConfig, Database};
         use laravel::db::{self, DatabaseManager};
 
-        let connection = DatabaseManager::new(&Database::default(), "/tmp")
-            .connect(ConnectionConfig::new("sqlite::memory:"))?
-            .typed::<db::sqlx::Sqlite>()?;
+        let connection =
+            DatabaseManager::new(&Database::default(), "/tmp").connect(ConnectionConfig::new("sqlite::memory:"))?;
         db::query!(connection, "select 1").select().await?;
         let id = 1i64;
         let pending = "pending";
@@ -324,6 +323,33 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
         .header("tracestate", "vendor=value")
         .await;
     response.assert_ok();
+
+    let isolated = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_logging(|logging, _| {
+            logging.continue_incoming_traces(false);
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.get("/public/ping", || async {
+                    let http = client::fake();
+                    client::get("https://downstream.test/ping").await?;
+                    let sent = &http.sent()[0];
+                    Ok::<_, laravel::Error>(format!(
+                        "{}|{}",
+                        sent.header("traceparent").unwrap_or_default(),
+                        sent.header("tracestate").unwrap_or_default()
+                    ))
+                });
+            });
+        })
+        .create();
+    let isolated_response = isolated
+        .get("/public/ping")
+        .header("traceparent", format!("00-{TRACE}-{CALLER}-01"))
+        .header("tracestate", "vendor=value")
+        .await;
+    isolated_response.assert_ok();
     app.get("/up").await.assert_ok();
     app.post("/orders/7/refund").await.assert_status(500);
     app.request(laravel::http::Method::from_bytes(b"PURGE").unwrap(), "/orders/7/charge")
@@ -350,6 +376,28 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
     assert_eq!(attributes["url.scheme"], Value::from("http"));
     assert_eq!(attributes["http.response.status_code"], Value::from(200));
     assert_eq!(request.status, Status::Unset);
+
+    let isolated_span = find(&spans, "GET /public/ping");
+    assert_eq!(isolated_span.span_kind, SpanKind::Server);
+    assert_ne!(
+        isolated_span.span_context.trace_id(),
+        TraceId::from_hex(TRACE).unwrap(),
+        "ignoring incoming trace headers starts a fresh trace"
+    );
+    assert_eq!(isolated_span.parent_span_id, SpanId::INVALID);
+    assert!(!isolated_span.parent_span_is_remote);
+    let isolated_body = isolated_response.text();
+    let (downstream_traceparent, downstream_tracestate) = isolated_body
+        .split_once('|')
+        .expect("outgoing traceparent and tracestate");
+    assert!(
+        downstream_traceparent.starts_with(&format!("00-{}-", isolated_span.span_context.trace_id())),
+        "outgoing requests propagate the fresh trace, not the caller's: {downstream_traceparent}"
+    );
+    assert!(
+        downstream_tracestate.is_empty(),
+        "caller tracestate is not propagated downstream: {downstream_tracestate}"
+    );
 
     let cache = find(&spans, "cache.put");
     assert_eq!(cache.span_kind, SpanKind::Client);
@@ -490,11 +538,11 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
                 .map(|span| (span.name.to_string(), attributes_of(span)["db.query.text"].to_string()))
                 .collect::<Vec<_>>(),
             [
-                ("BEGIN", "BEGIN"),
+                ("BEGIN", "BEGIN IMMEDIATE"),
                 ("UPDATE orders", r#"update "orders" set "status" = ? where "id" = ?"#),
-                ("SAVEPOINT", "SAVEPOINT _sqlx_savepoint_1"),
+                ("SAVEPOINT", "SAVEPOINT laravel_savepoint_1"),
                 ("DELETE orders", r#"delete from "orders" where "id" = ?"#),
-                ("RELEASE", "RELEASE SAVEPOINT _sqlx_savepoint_1"),
+                ("RELEASE", "RELEASE SAVEPOINT laravel_savepoint_1"),
                 ("COMMIT", "COMMIT"),
             ]
             .map(|(name, text)| (name.to_owned(), text.to_owned()))
@@ -625,6 +673,7 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
         .iter()
         .filter(|span| {
             span.span_context.trace_id() != request.span_context.trace_id()
+                && span.span_context.trace_id() != isolated_span.span_context.trace_id()
                 && !matches!(
                     span.name.as_ref(),
                     "report"
@@ -690,11 +739,10 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
 }
 
 fn find<'a>(spans: &'a [SpanData], name: &str) -> &'a SpanData {
-    let names: Vec<_> = spans.iter().map(|span| &span.name).collect();
-    spans
-        .iter()
-        .find(|span| span.name == name)
-        .unwrap_or_else(|| panic!("no span is named `{name}`: {names:?}"))
+    spans.iter().find(|span| span.name == name).unwrap_or_else(|| {
+        let names: Vec<_> = spans.iter().map(|span| &span.name).collect();
+        panic!("no span is named `{name}`: {names:?}")
+    })
 }
 
 /// The span's attribute names, without the code location every span carries.

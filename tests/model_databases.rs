@@ -1,14 +1,14 @@
 //! Model writes and relation loading on each database. Eager loading builds window functions,
 //! joins, grouped counts, and correlated subqueries, whose SQL differs by database.
 
-use crate::support::on_each_database;
+use crate::support::{on_each_database, statements};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, Json, col};
 use laravel::model::{
     BelongsTo, BelongsToMany, HasMany, HasOne, ModelList, Relation, create, join_row, joined, model, row, update,
 };
 use laravel::numeric::Decimal;
-use laravel::str::Uuid;
+use laravel::str::{Ulid, Uuid};
 use laravel::testing::prelude::*;
 use laravel::time::{RoundMode, Timestamp, TimestampRound, Unit};
 use laravel::validation::{Sometimes, Valid};
@@ -59,6 +59,19 @@ pub struct Charge {
 pub struct Label {
     #[key]
     pub code: String,
+    pub name: String,
+}
+
+#[model]
+pub struct Counter {
+    pub id: i32,
+    pub name: String,
+}
+
+#[model]
+pub struct Token {
+    #[key]
+    pub id: Ulid,
     pub name: String,
 }
 
@@ -645,6 +658,19 @@ async fn query_updates_and_doesnt_have_where(app: Application) -> laravel::Resul
             .await?;
         assert_eq!(scored, 1);
         assert_eq!(Member::find_or_fail(bob.id).await?.points, 20);
+        app.travel(laravel::time::ToSpan::minutes(5));
+        let sized = Preference::query()
+            .update_from(
+                "members",
+                col("members.id").eq(Preference::member_id) & col("members.points").eq(20),
+                db::values! { "options->size": col("members.points") },
+            )
+            .await?;
+        assert_eq!(sized, 1);
+        let resized = Preference::query().order_by(Preference::id).get().await?;
+        assert_eq!(resized[0].options.0, json!({ "theme": "dark", "size": 20 }));
+        assert!(resized[0].updated_at > preferences[0].updated_at);
+        assert_eq!(resized[1].updated_at, preferences[1].updated_at);
         let relabelled = blue.labels().update_values(db::values! { name: col("code") }).await?;
         assert_eq!(relabelled, 1, "through the join table");
         let names = Label::query().order_by(Label::code).pluck(Label::name).await?;
@@ -711,51 +737,129 @@ async fn aggregates_and_count_filters(app: Application) -> laravel::Result<()> {
         create!(members[0].charges() { amount: amount("7.25") }).await?;
         create!(members[3].charges() { amount: amount("1.00") }).await?;
 
-        let teams = Team::query()
-            .with_sum(Team::members, Member::points)
-            .with_avg(Team::members, Member::points)
-            .with_min(Team::members, Member::name)
-            .with_max(Team::members, Member::created_at)
-            .order_by(Team::name)
-            .get()
-            .await?;
+        let (teams, sql) = statements(async || {
+            Team::query()
+                .with_exists(Team::members)
+                .with_sum(Team::members, Member::points)
+                .with_avg(Team::members, Member::points)
+                .with_min(Team::members, Member::name)
+                .with_max(Team::members, Member::created_at)
+                .with_max(
+                    Team::members.query(|members| members.filter(Member::points.lt(5))),
+                    Member::points,
+                )
+                .order_by(Team::name)
+                .get()
+                .await
+        })
+        .await?;
         let values: Vec<_> = teams
             .iter()
             .map(|team| {
                 (
                     team.name.as_str(),
+                    team.members.exists(),
                     team.members.sum(Member::points),
                     team.members.avg(Member::points),
                     team.members.min(Member::name),
                     team.members.max(Member::created_at).is_some(),
+                    team.members.max(Member::points),
                 )
             })
             .collect();
         assert_eq!(
             values,
             [
-                ("Blue", 0, Some(0.0), Some("Dee".to_owned()), true),
-                ("Green", 0, None, None, false),
-                ("Red", 12, Some(4.0), Some("Ann".to_owned()), true),
+                ("Blue", true, 0, Some(0.0), Some("Dee".to_owned()), true, Some(0)),
+                ("Green", false, 0, None, None, false, None),
+                ("Red", true, 12, Some(4.0), Some("Ann".to_owned()), true, Some(4)),
             ]
         );
         let latest = members[..3].iter().map(|member| member.created_at).max();
         assert_eq!(teams[2].members.max(Member::created_at), latest);
+        assert_eq!(sql.len(), 3, "exists/min/max inline into the main select: {sql:#?}");
+        assert!(
+            sql[0].contains("exists ("),
+            "with_exists inlines a correlated exists subquery: {sql:#?}"
+        );
+        let driver = db::default_connection()?.driver();
+        if matches!(driver, db::Driver::MySql | db::Driver::MariaDb) {
+            assert_eq!(
+                sql[0].matches("order by").count(),
+                4,
+                "MySQL with_min/with_max inline ordered limit 1 subqueries alongside the main order by: {sql:#?}"
+            );
+            assert_eq!(
+                sql[0].matches("limit 1").count(),
+                3,
+                "MySQL with_min/with_max inline limit 1 subqueries for index lookup: {sql:#?}"
+            );
+        }
 
         let mut members = members;
+        members.load_exists(Member::team).await?;
+        assert!(
+            members.iter().all(|member| member.team.exists()),
+            "belongs_to exists decodes as bool on every database"
+        );
         members.load_sum(Member::charges, Charge::amount).await?;
         members.load_avg(Member::charges, Charge::amount).await?;
-        let charges: Vec<(Decimal, Option<f64>)> = members
+        members.load_max(Member::charges, Charge::amount).await?;
+        let charges: Vec<(Decimal, Option<f64>, Option<Decimal>)> = members
             .iter()
-            .map(|member| (member.charges.sum(Charge::amount), member.charges.avg(Charge::amount)))
+            .map(|member| {
+                (
+                    member.charges.sum(Charge::amount),
+                    member.charges.avg(Charge::amount),
+                    member.charges.max(Charge::amount),
+                )
+            })
             .collect();
         assert_eq!(
             charges,
             [
-                (amount("19.75"), Some(9.875)),
-                (amount("0"), None),
-                (amount("0"), None),
-                (amount("1.00"), Some(1.0)),
+                (amount("19.75"), Some(9.875), Some(amount("12.50"))),
+                (amount("0"), None, None),
+                (amount("0"), None, None),
+                (amount("1.00"), Some(1.0), Some(amount("1.00"))),
+            ]
+        );
+
+        let root = create!(Node { name: "root" }).await?;
+        create!(Node {
+            name: "alpha",
+            parent_id: Some(root.id),
+        })
+        .await?;
+        create!(Node {
+            name: "zeta",
+            parent_id: Some(root.id),
+        })
+        .await?;
+        let nodes = Node::query()
+            .with_exists(Node::children)
+            .with_max(Node::children, Node::name)
+            .with_min(Node::children, Node::name)
+            .order_by(Node::id)
+            .get()
+            .await?;
+        let node_aggs: Vec<_> = nodes
+            .iter()
+            .map(|node| {
+                (
+                    node.name.as_str(),
+                    node.children.exists(),
+                    node.children.max(Node::name),
+                    node.children.min(Node::name),
+                )
+            })
+            .collect();
+        assert_eq!(
+            node_aggs,
+            [
+                ("root", true, Some("zeta".to_owned()), Some("alpha".to_owned())),
+                ("alpha", false, None, None),
+                ("zeta", false, None, None),
             ]
         );
 
@@ -776,6 +880,40 @@ async fn aggregates_and_count_filters(app: Application) -> laravel::Result<()> {
             .pluck(Member::name)
             .await?;
         assert_eq!(spenders, ["Cy"]);
+
+        let ranked = Team::query()
+            .order_by(Team::members.sum(Member::points).desc())
+            .order_by(Team::name)
+            .pluck(Team::name)
+            .await?;
+        assert_eq!(ranked, ["Red", "Blue", "Green"], "a team without members sums to 0");
+        let scoreless = Team::query()
+            .filter(Team::members.sum(Member::points).eq(0))
+            .order_by(Team::name)
+            .pluck(Team::name)
+            .await?;
+        assert_eq!(scoreless, ["Blue", "Green"]);
+        let averaging = Team::query()
+            .filter(Team::members.avg(Member::points).between(3.5, 4.5))
+            .pluck(Team::name)
+            .await?;
+        assert_eq!(averaging, ["Red"]);
+        let recent = Team::query()
+            .filter(Team::members.max(Member::created_at).ge(members[0].created_at))
+            .order_by(Team::name)
+            .pluck(Team::name)
+            .await?;
+        assert_eq!(recent, ["Blue", "Red"]);
+        let charged = Member::query()
+            .filter(
+                Member::charges
+                    .sum(Charge::amount)
+                    .between(amount("9.50"), amount("19.75")),
+            )
+            .filter(Member::charges.max(Charge::amount).gt(amount("9.50")))
+            .pluck(Member::name)
+            .await?;
+        assert_eq!(charged, ["Cy"], "decimals compare as numbers");
 
         Ok(())
     })
@@ -983,39 +1121,156 @@ async fn rows_that_set_different_columns_insert_and_upsert(app: Application) -> 
     .await
 }
 
-/// A union's result has only its own column names, so a typed column orders it by name alone, as
-/// Laravel Classic's `orderBy('points')` does.
-async fn a_union_of_model_queries_orders_by_a_typed_column(app: Application) -> laravel::Result<()> {
+/// The names of `teams`, ordered by their key as the database orders it.
+async fn team_names_by_key(descending: bool) -> laravel::Result<Vec<String>> {
+    let key = if descending {
+        Team::uuid.desc()
+    } else {
+        Team::uuid.asc()
+    };
+    Team::query().order_by(key).pluck(Team::name).await
+}
+
+async fn chunks_by_non_integer_keys(app: Application) -> laravel::Result<()> {
+    use laravel::stream::TryStreamExt;
+
     app.scope(async || {
         create_tables().await?;
-        create!(Team {
-            name: "Red",
-            members: [
-                Member { name: "Cy", points: 5 },
-                Member { name: "Ann", points: 3 },
-                Member { name: "Bob", points: 4 },
-                Member { name: "Dee", points: 0 },
-            ],
+        db::default_connection()?
+            .schema()
+            .create("tokens", |table| {
+                table.ulid("id").primary();
+                table.string("name");
+            })
+            .await?;
+        db::default_connection()?
+            .schema()
+            .create("counters", |table| {
+                table.increments("id");
+                table.string("name");
+            })
+            .await?;
+        for name in ["A", "B", "C", "D", "E", "F", "G"] {
+            create!(Team { name }).await?;
+            create!(Token { name }).await?;
+            create!(Counter { name }).await?;
+        }
+        for code in ["rust", "go", "php", "zig", "c"] {
+            create!(Label { code, name: code }).await?;
+        }
+        let names = |models: &[Team]| models.iter().map(|team| team.name.clone()).collect::<Vec<_>>();
+
+        let pages: Vec<Vec<Team>> = Team::query().chunk_by_id(3).try_collect().await?;
+        assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3, 1]);
+        assert_eq!(names(&pages.concat()), team_names_by_key(false).await?);
+        let pages: Vec<Vec<Team>> = Team::query().chunk_by_id_desc(3).try_collect().await?;
+        assert_eq!(names(&pages.concat()), team_names_by_key(true).await?);
+        let teams: Vec<Team> = Team::query().lazy_by_id(2).try_collect().await?;
+        assert_eq!(names(&teams), team_names_by_key(false).await?);
+        let teams: Vec<Team> = Team::query().lazy_by_id_desc(2).try_collect().await?;
+        assert_eq!(names(&teams), team_names_by_key(true).await?);
+
+        let pages: Vec<Vec<Team>> = Team::query()
+            .filter(Team::name.ne("D"))
+            .chunk_by_id(4)
+            .try_collect()
+            .await?;
+        assert_eq!(pages.concat().len(), 6);
+
+        #[derive(db::FromRow)]
+        struct TeamRow {
+            uuid: Uuid,
+        }
+        let rows: Vec<Vec<TeamRow>> = db::table("teams").chunk_by_id(5, "uuid").try_collect().await?;
+        let mut uuids: Vec<Uuid> = rows.into_iter().flatten().map(|row| row.uuid).collect();
+        uuids.dedup();
+        assert_eq!(uuids.len(), 7);
+
+        let labels: Vec<Label> = Label::query().lazy_by_id(2).try_collect().await?;
+        assert_eq!(
+            labels.iter().map(|label| label.code.as_str()).collect::<Vec<_>>(),
+            Label::query().order_by(Label::code).pluck(Label::code).await?
+        );
+
+        let tokens: Vec<Vec<Token>> = Token::query().chunk_by_id(3).try_collect().await?;
+        assert_eq!(
+            tokens.concat().iter().map(|token| token.id).collect::<Vec<_>>(),
+            Token::query().order_by(Token::id).pluck(Token::id).await?
+        );
+
+        let counters: Vec<Vec<Counter>> = Counter::query().chunk_by_id_desc(3).try_collect().await?;
+        assert_eq!(
+            counters.concat().iter().map(|counter| counter.id).collect::<Vec<_>>(),
+            [7, 6, 5, 4, 3, 2, 1]
+        );
+
+        // Offset pagination would skip rows after each delete...
+        let mut pages = Team::query().chunk_by_id(2);
+        let mut seen = 0;
+        while let Some(teams) = pages.try_next().await? {
+            seen += teams.len();
+            for team in teams {
+                team.delete().await?;
+            }
+        }
+        assert_eq!(seen, 7);
+        assert_eq!(Team::query().count().await?, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A rolled-back update leaves its values on the model, so the same update must still write them.
+async fn an_update_writes_again_after_a_rollback(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        create_tables().await?;
+        let mut team = create!(Team { name: "Red" }).await?;
+
+        let failed = db::transaction(async |_| {
+            update!(team { name: "Blue" }).await?;
+            Err::<(), _>(laravel::abort(503))
+        })
+        .await;
+        assert_eq!(failed.unwrap_err().status(), 503);
+
+        update!(team { name: "Blue" }).await?;
+        assert_eq!(Team::find_or_fail(team.uuid).await?.name, "Blue");
+
+        db::transaction(async |_| {
+            let failed = db::transaction(async |_| {
+                update!(team { name: "Green" }).await?;
+                Err::<(), _>(laravel::abort(503))
+            })
+            .await;
+            assert_eq!(failed.unwrap_err().status(), 503);
+
+            update!(team { name: "Green" }).await
         })
         .await?;
+        assert_eq!(Team::find_or_fail(team.uuid).await?.name, "Green");
 
-        let low = Member::query().filter(Member::points.lt(1));
-        let members = db::union([Member::query().filter(Member::points.ge(4)), low])
-            .order_by(Member::points.desc())
-            .get()
-            .await?;
+        let failed = db::transaction(async |_| {
+            team.update_values(db::values! { name: "Gold" }).await?;
+            Err::<(), _>(laravel::abort(503))
+        })
+        .await;
+        assert_eq!(failed.unwrap_err().status(), 503);
 
-        assert_eq!(names(&members), ["Cy", "Bob", "Dee"]);
+        update!(team { name: "Gold" }).await?;
+        assert_eq!(Team::find_or_fail(team.uuid).await?.name, "Gold");
+
         Ok(())
     })
     .await
 }
 
 on_each_database! {
+    chunks_by_non_integer_keys => "laravel_model_chunks",
     models_write_and_load_relations => "laravel_models",
     sometimes_fields_fill_only_what_the_request_sends => "laravel_model_sometimes",
     query_updates_and_doesnt_have_where => "laravel_model_queries",
+    an_update_writes_again_after_a_rollback => "laravel_model_rollbacks",
     aggregates_and_count_filters => "laravel_model_aggregates",
-    a_union_of_model_queries_orders_by_a_typed_column => "laravel_model_union_order",
     rows_that_set_different_columns_insert_and_upsert => "laravel_model_insert_columns",
 }

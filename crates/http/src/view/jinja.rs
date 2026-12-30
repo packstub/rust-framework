@@ -10,7 +10,7 @@ use minijinja::{AutoEscape, Environment, ErrorKind, Output, State, UndefinedBeha
 
 use super::{DataLayers, Engine, Format, Html, Template, TemplateError, ViewFinder};
 use crate::error::Result;
-use crate::html::escape;
+use crate::html::{escape, write_escaped};
 use crate::session::Session;
 
 pub(crate) type Configure = Arc<dyn Fn(&mut Environment<'static>) + Send + Sync>;
@@ -161,6 +161,9 @@ impl MiniJinja {
                 .map(|head| Value::from_safe_string(head.into_string()))
                 .map_err(|error| helper_error(&error))
         });
+        environment.add_function("__", translate);
+        environment.add_function("trans_choice", translate_choice);
+        environment.add_function("mail_locale", || crate::lang::locale().replace('_', "-"));
         environment.add_function("url", |path: &str| crate::url::to(path));
         environment.add_function("route", routes::route);
         environment.add_function("attributes", attributes::attributes);
@@ -201,6 +204,43 @@ impl MiniJinja {
     }
 }
 
+/// `__("Welcome back, :name!", name=user.name)`: the text in the current language, with its
+/// placeholders filled in from the keyword arguments.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "MiniJinja passes keyword arguments by value"
+)]
+fn translate(text: &str, values: Kwargs) -> Result<String, minijinja::Error> {
+    Ok(crate::lang::replace(
+        &crate::lang::translate(text),
+        &replacements(&values)?,
+    ))
+}
+
+/// `trans_choice(count, ":count comment", ":count comments")`: the form for `count` in the current
+/// language, with its placeholders filled in from the count and the keyword arguments.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "MiniJinja passes keyword arguments by value"
+)]
+fn translate_choice(count: Value, singular: &str, plural: &str, values: Kwargs) -> Result<String, minijinja::Error> {
+    if !count.is_number() {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            format!("`trans_choice` needs a number to count by, not {}", count.kind()),
+        ));
+    }
+
+    Ok(crate::lang::choose(count, singular, plural, &replacements(&values)?))
+}
+
+fn replacements(values: &Kwargs) -> Result<Vec<(&str, String)>, minijinja::Error> {
+    values
+        .args()
+        .map(|name| Ok((name, value_text(&values.get::<Value>(name)?))))
+        .collect()
+}
+
 impl Default for MiniJinja {
     fn default() -> Self {
         Self::new()
@@ -231,6 +271,7 @@ impl Engine for MiniJinja {
             Value::from_serialize(layers.view),
             error_context(&layers),
             Value::from(markup),
+            Value::from_iter(template.values.iter().cloned()),
         ]);
 
         let failed = |error: minijinja::Error| template_error(error, template, &prepared.environment);
@@ -271,103 +312,72 @@ struct TemplateOldInput(serde_json::Map<String, serde_json::Value>);
 
 impl Object for TemplateOldInput {}
 
-/// A form's validation errors, keyed by field path. Missing fields yield an empty list so
-/// templates can loop over `errors.email` or `form_errors.login.email` without guarding each step,
-/// while `{% if errors %}` and `|items` reflect only the fields that failed.
+/// Validation errors: one form's errors by field path, or every form's errors by form name. A
+/// missing field yields an empty list and a missing form an empty bag, so templates can loop over
+/// `errors.email` or `form_errors.login.email` without guarding each step, while
+/// `{% if errors %}` and `|items` reflect only what failed.
 #[derive(Debug)]
-struct ErrorBag(serde_json::Map<String, serde_json::Value>);
+enum Errors {
+    Fields(serde_json::Map<String, serde_json::Value>),
+    Forms(serde_json::Map<String, serde_json::Value>),
+}
 
-impl Object for ErrorBag {
+impl Errors {
+    const fn map(&self) -> &serde_json::Map<String, serde_json::Value> {
+        match self {
+            Self::Fields(map) | Self::Forms(map) => map,
+        }
+    }
+}
+
+impl Object for Errors {
     fn repr(self: &Arc<Self>) -> ObjectRepr {
         ObjectRepr::Map
     }
 
     fn is_true(self: &Arc<Self>) -> bool {
-        !self.0.is_empty()
+        !self.map().is_empty()
     }
 
     fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
-        Some(self.0.len())
+        Some(self.map().len())
     }
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
-        Enumerator::Values(self.0.keys().cloned().map(Value::from).collect())
+        Enumerator::Values(self.map().keys().cloned().map(Value::from).collect())
     }
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
-        let key = key.as_str()?;
-        Some(
-            self.0
-                .get(key)
-                .map(Value::from_serialize)
-                .unwrap_or_else(|| Value::from(Vec::<Value>::new())),
-        )
+        let value = self.map().get(key.as_str()?);
+
+        Some(match (&**self, value) {
+            (Self::Fields(_), Some(messages)) => Value::from_serialize(messages),
+            (Self::Fields(_), None) => Value::from(Vec::<Value>::new()),
+            (Self::Forms(_), Some(serde_json::Value::Object(bag))) => Value::from_object(Self::Fields(bag.clone())),
+            (Self::Forms(_), Some(other)) => Value::from_serialize(other),
+            (Self::Forms(_), None) => Value::from_object(Self::Fields(serde_json::Map::new())),
+        })
     }
 }
 
-/// Validation errors grouped by form name. Missing forms yield an empty [`ErrorBag`] so templates
-/// can read `form_errors.login` and `form_errors.login.email` on pages with no errors.
-#[derive(Debug)]
-struct FormErrors(serde_json::Map<String, serde_json::Value>);
-
-impl Object for FormErrors {
-    fn repr(self: &Arc<Self>) -> ObjectRepr {
-        ObjectRepr::Map
-    }
-
-    fn is_true(self: &Arc<Self>) -> bool {
-        !self.0.is_empty()
-    }
-
-    fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
-        Some(self.0.len())
-    }
-
-    fn enumerate(self: &Arc<Self>) -> Enumerator {
-        Enumerator::Values(self.0.keys().cloned().map(Value::from).collect())
-    }
-
-    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
-        let key = key.as_str()?;
-        let bag = match self.0.get(key) {
-            Some(serde_json::Value::Object(map)) => ErrorBag(map.clone()),
-            Some(other) => return Some(Value::from_serialize(other)),
-            None => ErrorBag(serde_json::Map::new()),
-        };
-        Some(Value::from_object(bag))
-    }
-}
-
+/// The `errors` and `form_errors` the template reads, unless the view's data gives either one a
+/// value that isn't a map.
 fn error_context(layers: &DataLayers<'_>) -> Value {
-    let find = |name: &str| {
-        layers
-            .view
-            .get(name)
-            .or_else(|| layers.request.get(name))
-            .or_else(|| layers.shared.get(name))
+    let find = |name: &str| match layers
+        .view
+        .get(name)
+        .or_else(|| layers.request.get(name))
+        .or_else(|| layers.shared.get(name))
+    {
+        Some(serde_json::Value::Object(map)) => Some(map.clone()),
+        Some(_) => None,
+        None => Some(serde_json::Map::new()),
     };
 
-    let mut entries = Vec::with_capacity(2);
-    match find("errors") {
-        Some(serde_json::Value::Object(map)) => {
-            entries.push(("errors", Value::from_object(ErrorBag(map.clone()))));
-        }
-        None => {
-            entries.push(("errors", Value::from_object(ErrorBag(serde_json::Map::new()))));
-        }
-        Some(_) => {}
-    }
-    match find("form_errors") {
-        Some(serde_json::Value::Object(map)) => {
-            entries.push(("form_errors", Value::from_object(FormErrors(map.clone()))));
-        }
-        None => {
-            entries.push(("form_errors", Value::from_object(FormErrors(serde_json::Map::new()))));
-        }
-        Some(_) => {}
-    }
+    let errors = find("errors").map(|map| ("errors", Value::from_object(Errors::Fields(map))));
+    let forms = find("form_errors").map(|map| ("form_errors", Value::from_object(Errors::Forms(map))));
 
-    Value::from_iter(entries)
+    Value::from_iter(errors.into_iter().chain(forms))
 }
 
 /// The old input attached directly to the view with `View::with_input`.
@@ -470,7 +480,7 @@ fn format(output: &mut Output<'_>, state: &State<'_, '_>, value: &Value) -> Resu
         return minijinja::escape_formatter(output, state, value);
     }
     match value.as_str() {
-        Some(text) => Ok(output.write_str(&escape(text))?),
+        Some(text) => Ok(write_escaped(text, output)?),
         None => minijinja::escape_formatter(output, state, value),
     }
 }
@@ -485,12 +495,15 @@ fn escape_filter(value: &Value) -> Result<Value, minijinja::Error> {
     if value.is_undefined() {
         return Err(minijinja::Error::from(ErrorKind::UndefinedError));
     }
-    let text = if value.is_none() {
+    Ok(Value::from_safe_string(escape(&value_text(value))))
+}
+
+fn value_text(value: &Value) -> String {
+    if value.is_none() {
         String::new()
     } else {
         value.to_string()
-    };
-    Ok(Value::from_safe_string(escape(&text)))
+    }
 }
 
 fn template_error(error: minijinja::Error, template: &Template<'_>, environment: &Environment<'_>) -> crate::Error {
@@ -556,6 +569,7 @@ fn hidden_helpers<'e>(
                 .iter()
                 .any(|layer| layer.contains_key(*name))
                 || layers.markup.iter().any(|(markup, _)| markup == name)
+                || template.values.iter().any(|(value, _)| value == name)
         })
         .collect();
     hidden.sort_unstable();

@@ -59,6 +59,46 @@ mod package {
     }
 }
 
+#[tokio::test]
+async fn custom_rules_can_deserialize_nested_fields() {
+    #[derive(Deserialize)]
+    struct Range {
+        min: u32,
+        max: u32,
+    }
+
+    struct Ordered;
+
+    impl ValidationRule for Ordered {
+        async fn validate(&self, field: &Field<'_>) -> Result<(), RuleError> {
+            let Some(value) = field.value else {
+                return Ok(());
+            };
+            let range = value.deserialize::<Range>().map_err(|message| field.reject(message))?;
+            if range.min > range.max {
+                return Err(field.reject("The minimum exceeds the maximum."));
+            }
+
+            Ok(())
+        }
+    }
+
+    let rules = Rules::new().field("range", [Rule::custom(Ordered)]);
+    for min in [json!(2), json!("2")] {
+        let input = json!({"range": {"min": min, "max": 10}});
+        rules.validate(input.as_object().unwrap()).await.unwrap();
+    }
+
+    for (min, message) in [
+        ("11", "The minimum exceeds the maximum."),
+        ("many", "The range field must be an integer."),
+    ] {
+        let input = json!({"range": {"min": min, "max": 10}});
+        let error = rules.validate(input.as_object().unwrap()).await.unwrap_err();
+        assert_eq!(json!(error.invalid()), json!({"range": [message]}));
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Validate)]
 struct Item {
     #[serde(alias = "title")]

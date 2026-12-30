@@ -61,7 +61,12 @@ async fn domains_take_precedence_and_supply_parameters_to_handlers_and_middlewar
         .assert_ok()
         .assert_json(json!({"account": "acme", "user": 42,
             "domain": "{account}.example.com", "uri": "/users/{user}"}));
-    for host in ["example.com", "other.test", "deep.acme.example.com"] {
+    for host in [
+        "example.com",
+        "other.test",
+        "deep.acme.example.com",
+        "acme.example.com.test",
+    ] {
         app.get("/users/42")
             .header("host", host)
             .await
@@ -989,7 +994,7 @@ async fn fallbacks_take_route_middleware_and_opt_out_of_their_groups() {
         .assert_see("root")
         .assert_header("x-root", "yes")
         .assert_header("x-group", "yes");
-    app.post("/admin/nowhere")
+    app.get("/admin/nowhere")
         .await
         .assert_see("admin")
         .assert_header_missing("x-group")
@@ -1394,4 +1399,184 @@ mod scoped_custom_key_ancestors {
 
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn each_method_matches_its_own_paths() {
+    let app = configure(|route| {
+        route.get("/onboarding/{step}", |Params(step): Params<String>| async move {
+            format!("step:{step}")
+        });
+        route.post("/onboarding/basics", || async { "saved basics" });
+        route.get("/posts/{post}", |Params(post): Params<String>| async move {
+            format!("show:{post}")
+        });
+        route.delete("/posts/{id}", |Params(id): Params<String>| async move {
+            format!("delete:{id}")
+        });
+    })
+    .create();
+
+    app.get("/onboarding/basics")
+        .await
+        .assert_ok()
+        .assert_see("step:basics");
+    app.post("/onboarding/basics")
+        .await
+        .assert_ok()
+        .assert_see("saved basics");
+    app.request(Method::HEAD, "/onboarding/basics").await.assert_ok();
+    app.request(Method::OPTIONS, "/onboarding/basics")
+        .await
+        .assert_ok()
+        .assert_header("allow", "GET, HEAD, POST");
+    app.delete("/onboarding/basics")
+        .await
+        .assert_status(405)
+        .assert_header("allow", "GET, HEAD, POST");
+
+    app.get("/posts/7").await.assert_ok().assert_see("show:7");
+    app.delete("/posts/7").await.assert_ok().assert_see("delete:7");
+}
+
+#[tokio::test]
+async fn head_reaches_the_route_that_get_reaches() {
+    let app = configure(|route| {
+        route.get("/blog/feed", || async { "feed" });
+        route.redirect("/blog/{slug}", "/posts/{slug}");
+        route.get("/hooks/status", || async { "status" });
+        route.any("/hooks/{provider}", || async { laravel::prelude::StatusCode::ACCEPTED });
+        // These `GET` paths clash with the `HEAD` catch-all and parameter beside them...
+        route.get("/files/{id}/download", || async { "download" });
+        route.on(&[Method::HEAD, Method::POST], "/files/{*rest}", || async {
+            laravel::prelude::StatusCode::ACCEPTED
+        });
+        route.get("/archive/{*path}", || async { "archive" });
+        route.on(&[Method::HEAD], "/archive/{year}", || async {
+            laravel::prelude::StatusCode::ACCEPTED
+        });
+        route.get("/reports/doc-{id}", || async { "doc" });
+        route.on(&[Method::HEAD], "/reports/doc-{*rest}", || async {
+            laravel::prelude::StatusCode::ACCEPTED
+        });
+        route.get("/docs/v2-{*rest}", || async { "v2" });
+        route.on(&[Method::HEAD], "/docs/{page}", || async {
+            laravel::prelude::StatusCode::ACCEPTED
+        });
+    })
+    .create();
+
+    app.get("/blog/feed").await.assert_ok().assert_see("feed");
+    app.request(Method::HEAD, "/blog/feed").await.assert_ok();
+    app.request(Method::HEAD, "/blog/hello").await.assert_status(302);
+
+    app.get("/hooks/status").await.assert_ok().assert_see("status");
+    app.request(Method::HEAD, "/hooks/status").await.assert_ok();
+    app.request(Method::HEAD, "/hooks/github").await.assert_status(202);
+
+    // ...so the app still starts, and `HEAD` takes whichever of the two is more specific.
+    app.request(Method::HEAD, "/files/7/download").await.assert_ok();
+    app.request(Method::HEAD, "/files/7/preview").await.assert_status(202);
+    app.request(Method::HEAD, "/archive/2026").await.assert_status(202);
+    app.request(Method::HEAD, "/archive/2026/12").await.assert_ok();
+    app.request(Method::HEAD, "/reports/doc-7").await.assert_ok();
+    app.request(Method::HEAD, "/reports/doc-7/preview")
+        .await
+        .assert_status(202);
+    app.request(Method::HEAD, "/docs/v2-intro").await.assert_ok();
+    app.request(Method::HEAD, "/docs/v1-intro").await.assert_status(202);
+}
+
+#[tokio::test]
+async fn head_follows_domain_registration_order_and_explicit_head_routes() {
+    let app = configure(|route| {
+        route.get("/users", || async { "users" });
+        route.on(&[Method::HEAD], "/users", || async {
+            laravel::prelude::StatusCode::ACCEPTED
+        });
+
+        route.domain("api.example.com").group(|route| {
+            route.get("/blog/feed", || async { "feed" });
+        });
+        route.domain("{account}.example.com").group(|route| {
+            route.redirect("/blog/{slug}", "/posts/{slug}");
+        });
+    })
+    .create();
+
+    app.get("/users").await.assert_ok().assert_see("users");
+    app.request(Method::HEAD, "/users").await.assert_status(202);
+
+    app.get("/blog/feed")
+        .header("host", "api.example.com")
+        .await
+        .assert_ok()
+        .assert_see("feed");
+    app.request(Method::HEAD, "/blog/feed")
+        .header("host", "api.example.com")
+        .await
+        .assert_ok();
+    app.request(Method::HEAD, "/blog/hello")
+        .header("host", "api.example.com")
+        .await
+        .assert_status(302);
+}
+
+#[tokio::test]
+async fn each_method_matches_its_own_paths_across_domains_and_api_routes() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
+        .with_routing(|routing, _| {
+            routing
+                .api(|route| {
+                    route.get("/items/{item}", |Params(item): Params<String>| async move {
+                        Json(json!({ "item": item }))
+                    });
+                    route.post("/items/special", || async { Json(json!({ "special": true })) });
+                })
+                .routes(|route| {
+                    route.domain("admin.example.com").group(|route| {
+                        route.post("/people/invite", || async { "invited" });
+                    });
+                    route.domain("{account}.example.com").group(|route| {
+                        route.get(
+                            "/people/{person}",
+                            |Params((account, person)): Params<(String, String)>| async move {
+                                format!("{account}:{person}")
+                            },
+                        );
+                    });
+                });
+        })
+        .create();
+
+    app.get("/api/items/special")
+        .await
+        .assert_ok()
+        .assert_json(json!({ "item": "special" }));
+    app.post("/api/items/special")
+        .await
+        .assert_ok()
+        .assert_json(json!({ "special": true }));
+    app.delete("/api/items/special")
+        .await
+        .assert_status(405)
+        .assert_header("allow", "GET, HEAD, POST")
+        .assert_json(json!({ "message": "Method Not Allowed" }));
+
+    app.get("/people/invite")
+        .header("host", "admin.example.com")
+        .await
+        .assert_ok()
+        .assert_see("admin:invite");
+    app.post("/people/invite")
+        .header("host", "admin.example.com")
+        .await
+        .assert_ok()
+        .assert_see("invited");
+    app.delete("/people/invite")
+        .header("host", "admin.example.com")
+        .await
+        .assert_status(405)
+        .assert_header("allow", "GET, HEAD, POST");
 }

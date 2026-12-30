@@ -166,12 +166,16 @@ impl<'a> Field<'a> {
         })
     }
 
-    fn unit(&self) -> Option<Unit> {
+    fn format(&self) -> Option<&Format> {
         match &self.source {
-            Some(Source::Variables {
-                format: Format::Duration(unit),
-                ..
-            }) => Some(*unit),
+            Some(Source::Variables { format, .. }) => Some(format),
+            _ => None,
+        }
+    }
+
+    fn unit(&self) -> Option<Unit> {
+        match self.format() {
+            Some(Format::Duration(unit)) => Some(*unit),
             _ => None,
         }
     }
@@ -183,18 +187,23 @@ impl<'a> Field<'a> {
             return quote_spanned!(ty.span()=> #ident: ::std::default::Default::default());
         };
 
-        let value = match (self.unit(), default) {
-            (Some(unit), _) => {
+        let is_str_lit = matches!(
+            default,
+            Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(_),
+                ..
+            })
+        );
+        let value = match self.format() {
+            Some(Format::Duration(unit)) => {
                 let duration = unit.duration(default);
                 quote!(::std::convert::Into::into(#duration))
             }
-            (
-                None,
-                Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(_), ..
-                }),
-            ) => quote!(::std::convert::Into::into(#default)),
-            (None, _) => quote!(#default),
+            Some(Format::List(separator)) if is_str_lit => {
+                quote!(::laravel::config::__split(#default, #separator))
+            }
+            _ if is_str_lit => quote!(::std::convert::Into::into(#default)),
+            _ => quote!(#default),
         };
         let value = if option_inner(ty).is_some() {
             quote!(::std::option::Option::Some(#value))

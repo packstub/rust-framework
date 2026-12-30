@@ -1,3 +1,4 @@
+use laravel_inflector::plural;
 use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
@@ -98,6 +99,7 @@ const GENERATED: &[&str] = &[
     "is",
     "is_not",
     "load",
+    "load_where",
     "load_missing",
     "load_count",
     "load_exists",
@@ -173,19 +175,17 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             embeds.push(embed);
             continue;
         }
-        match Relation::of(field, &item.ident, serde)? {
-            Some(relation) => {
-                not_a_column(mark)?;
-                relations.push(relation);
-            }
-            None => {
-                if let Some(mark) = mark {
-                    marks.push((columns.len(), mark));
-                }
-                order.push(Part::Column(columns.len()));
-                columns.push(Column::of(field)?);
-            }
+        if let Some(relation) = Relation::of(field, &item.ident, serde)? {
+            not_a_column(mark)?;
+            relations.push(relation);
+            continue;
         }
+
+        if let Some(mark) = mark {
+            marks.push((columns.len(), mark));
+        }
+        order.push(Part::Column(columns.len()));
+        columns.push(Column::of(field)?);
     }
     fields.named.push(Field::parse_named.parse2(quote! {
         #[doc(hidden)]
@@ -231,7 +231,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                     }
                 })
                 .collect();
-            // A mark's error leaves the model declared, so the code that uses it reports nothing more.
+            // A mark's error leaves the model declared, so the code that uses it reports nothing more...
             Some(
                 crate::search::expand(name, vis, &table, searchable, &marked, key)
                     .unwrap_or_else(syn::Error::into_compile_error),
@@ -358,7 +358,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         });
     }
     let required = required(&columns, &embeds, &relations, key);
-    // A `creating` hook may set the columns that a create leaves out, so `create!` checks none.
+    // A `creating` hook may set the columns that a create leaves out, so `create!` checks none...
     let create_required = if options.hooks {
         quote!(::core::option::Option::None)
     } else {
@@ -400,7 +400,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         .collect();
     let (replicated, replicated_names): (Vec<&Ident>, Vec<TokenStream>) = columns
         .iter()
-        .filter(|column| column.ident != key.ident && column.ident != "created_at" && column.ident != "updated_at")
+        .filter(|column| column.ident != key.ident && !column.is_timestamp())
         .map(|column| {
             let name = &column.name;
             (&column.ident, quote!(#name))
@@ -411,10 +411,6 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         }))
         .unzip();
     let unloaded: Vec<TokenStream> = relations.iter().map(|relation| relation.unloaded(name)).collect();
-    let loaded_flags: Vec<Ident> = relation_idents
-        .iter()
-        .map(|ident| format_ident!("__loaded_{}", ident.unraw()))
-        .collect();
     let result = quote!(::laravel::Result);
     let future = quote!(impl ::core::future::Future);
     let send = quote!(::core::marker::Send);
@@ -505,23 +501,9 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                 #field => (&#route_field::Field(Self::#ident)).param(#field, self),
             }
         });
-    let constants = columns.iter().map(|Column { ident, ty, name, .. }| {
-        let lint = ident.unraw().to_string().chars().any(char::is_lowercase).then(
-            || quote!(#[expect(non_upper_case_globals, reason = "a column's constant is named after its field")]),
-        );
-        let doc = format!("The `{}` column.", name.value());
-        quote_spanned! {ty.span()=>
-            #[doc = #doc]
-            #lint
-            #vis const #ident: ::laravel::model::Column<Self, #ty> =
-                ::laravel::model::Column::__new(
-                    #table,
-                    #name,
-                    |__laravel_model| &__laravel_model.#ident,
-                    |__laravel_model| &mut __laravel_model.#ident,
-                );
-        }
-    });
+    let constants = columns
+        .iter()
+        .map(|column| column.constant(vis, &table, format!("The `{}` column.", column.name.value())));
 
     let embedded = embeds.iter().map(|embed| {
         let Embed { ident, ty, .. } = embed;
@@ -601,6 +583,14 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                 &self.__connection
             }
 
+            fn __connection_mut(&mut self) -> &mut ::laravel::model::__Connection {
+                &mut self.__connection
+            }
+
+            fn __refresh(&mut self) -> #future<Output = #result<()>> + #send {
+                Self::refresh(self)
+            }
+
             fn __without_relations(&self) -> Self {
                 Self::without_relations(self)
             }
@@ -627,7 +617,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         #(#into_keys)*
 
         impl ::laravel::db::FromRow for #name {
-            fn from_row(__laravel_row: &::laravel::db::AnyRow) -> #result<Self> {
+            fn from_row(__laravel_row: &::laravel::db::Row) -> #result<Self> {
                 ::core::result::Result::Ok(Self { #(#decoded),* })
             }
 
@@ -731,7 +721,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// transaction. `found_or_created()` reports whether this call inserted the row.
             #[track_caller]
             #vis fn first_or_create(
-                condition: impl ::laravel::db::IntoCondition,
+                condition: impl ::core::convert::Into<::laravel::db::Condition>,
                 values: impl ::laravel::model::IntoCreate<Self>,
             ) -> ::laravel::model::FindOrCreate<Self> {
                 ::laravel::model::__first_or_create(condition, values)
@@ -747,7 +737,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// `found_or_created()` reports whether this call inserted the row.
             #[track_caller]
             #vis fn update_or_create(
-                condition: impl ::laravel::db::IntoCondition,
+                condition: impl ::core::convert::Into<::laravel::db::Condition>,
                 values: impl ::laravel::model::IntoCreate<Self>,
             ) -> ::laravel::model::FindOrCreate<Self> {
                 ::laravel::model::__update_or_create(condition, values)
@@ -836,16 +826,18 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// If the row is gone, this fails with `ModelNotFound` and leaves the model as it was.
             #[track_caller]
             #vis fn refresh(&mut self) -> #future<Output = #result<()>> + #send + '_ {
-                let __laravel_fresh = ::laravel::model::__refresh(self);
-                #(let #loaded_flags = self.#relation_idents.is_loaded();)*
-                async move {
-                    let mut __laravel_fresh = __laravel_fresh.await?;
+                let __laravel_fresh = ::laravel::model::__refresh(self, &|__laravel_query| {
                     #(
-                        if #loaded_flags {
-                            __laravel_fresh.load(Self::#relation_idents).await?;
-                        }
+                        let __laravel_query = if self.#relation_idents.is_loaded() {
+                            __laravel_query.with(Self::#relation_idents)
+                        } else {
+                            __laravel_query
+                        };
                     )*
-                    *self = __laravel_fresh;
+                    __laravel_query
+                });
+                async move {
+                    *self = __laravel_fresh.await?;
                     ::core::result::Result::Ok(())
                 }
             }
@@ -906,6 +898,24 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                 relations: impl ::laravel::model::IntoEager<Self>,
             ) -> #loading {
                 ::laravel::model::__load(::core::slice::from_mut(self), relations)
+            }
+
+            /// Loads only related rows that meet `condition` into this model.
+            ///
+            /// # Errors
+            ///
+            /// Returns the same errors as `load`, including when no row matches a required relation.
+            ///
+            /// # Panics
+            ///
+            /// Panics when `relation` isn't a relation method that `#[model]` generated.
+            #[track_caller]
+            #vis fn load_where(
+                &mut self,
+                relation: impl ::laravel::model::Relation<Self>,
+                condition: impl ::laravel::db::IntoCondition,
+            ) -> #loading {
+                ::laravel::model::ModelList::load_where(::core::slice::from_mut(self), relation, condition)
             }
 
             /// Load `relations` into this model when it doesn't hold them yet, as
@@ -991,6 +1001,14 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
 
         #(#route_scopes)*
 
+        ::laravel::__inventory::submit! {
+            ::laravel::model::__RouteBinding {
+                parameter: #parameter,
+                model: ::core::stringify!(#name),
+                matches_extractor: ::laravel::model::__matches_extractor::<#name>,
+            }
+        }
+
         impl<S: #send + ::core::marker::Sync> ::laravel::axum::extract::FromRequestParts<S> for #name {
             type Rejection = ::laravel::Error;
 
@@ -1044,15 +1062,37 @@ impl Column {
         })
     }
 
-    /// Whether a create must give the column a value: it isn't an `Option`, a `#[default]`
-    /// column, the key, or a timestamp.
-    fn required(&self, key: &Self) -> bool {
-        !self.optional
-            && !self.default
-            && self.ident != key.ident
-            && self.ident != "created_at"
-            && self.ident != "updated_at"
+    pub(crate) fn constant(&self, vis: &syn::Visibility, table: &LitStr, doc: String) -> TokenStream {
+        let Self { ident, ty, name, .. } = self;
+        let lint = column_lint(ident);
+        quote_spanned! {ty.span()=>
+            #[doc = #doc]
+            #lint
+            #vis const #ident: ::laravel::model::Column<Self, #ty> = ::laravel::model::Column::__new(
+                #table,
+                #name,
+                |__laravel_row| &__laravel_row.#ident,
+                |__laravel_row| &mut __laravel_row.#ident,
+            );
+        }
     }
+
+    pub(crate) fn is_timestamp(&self) -> bool {
+        self.ident == "created_at" || self.ident == "updated_at"
+    }
+
+    fn required(&self, key: &Self) -> bool {
+        !self.optional && !self.default && self.ident != key.ident && !self.is_timestamp()
+    }
+}
+
+pub(crate) fn column_lint(ident: &Ident) -> Option<TokenStream> {
+    ident
+        .unraw()
+        .to_string()
+        .chars()
+        .any(char::is_lowercase)
+        .then(|| quote!(#[expect(non_upper_case_globals, reason = "a column's constant is named after its field")]))
 }
 
 /// For `create!`'s compile-time check, each required column with the fields that set it: its own,
@@ -1584,17 +1624,6 @@ pub(crate) fn snake_case(name: &str) -> String {
     snake
 }
 
-/// The plural of a snake_case name's last word, as `laravel::str` forms it: `blog_post` as `blog_posts`.
-fn plural(snake: &str) -> String {
-    let (stem, word) = snake.rsplit_once('_').map_or(("", snake), |(stem, word)| (stem, word));
-    let word = pluralizer::pluralize(word, 2, false);
-    if stem.is_empty() {
-        word
-    } else {
-        format!("{stem}_{word}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1610,6 +1639,9 @@ mod tests {
             ("Wish", "wishes"),
             ("Key", "keys"),
             ("Person", "people"),
+            ("Medium", "media"),
+            ("Feedback", "feedback"),
+            ("CameraLens", "camera_lenses"),
         ] {
             assert_eq!(plural(&snake_case(name)), table, "{name}");
         }

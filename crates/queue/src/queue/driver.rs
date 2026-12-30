@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
+use tokio::sync::watch;
 
 use crate::config::DriverSettings;
 use crate::config::queue::{ConnectionConfig, CustomConnection};
@@ -273,36 +274,106 @@ pub enum Failed {
     Lost,
 }
 
+/// Wait until `stop` becomes `true`. Returns immediately if `stop` is already `true` (even when a
+/// previous `changed()` already observed it), and pends forever if its sender drops without
+/// signaling stop.
+pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
+    if stop.wait_for(|stopped| *stopped).await.is_err() {
+        std::future::pending().await
+    }
+}
+
+#[cfg(any(feature = "database", feature = "redis", feature = "sqs"))]
+pub(crate) fn is_stopped(stop: Option<&watch::Receiver<bool>>) -> bool {
+    stop.is_some_and(|stop| *stop.borrow())
+}
+
+#[cfg(any(feature = "database", feature = "redis", feature = "sqs"))]
+pub(crate) trait ReserveUntil: Driver {
+    fn reserve_until(
+        &self,
+        queues: &[String],
+        stop: &mut watch::Receiver<bool>,
+    ) -> impl Future<Output = Result<Option<Self::Job>>> + Send;
+}
+
+#[cfg(any(feature = "database", feature = "redis", feature = "sqs"))]
+pub(crate) struct BuiltIn<D>(pub(crate) D);
+
+struct Custom<D>(D);
+
 pub trait ErasedDriver: Send + Sync {
     fn push<'a>(&'a self, queue: &'a str, payload: String, delay: Duration) -> BoxFuture<'a, Result<()>>;
-    fn reserve<'a>(&'a self, queues: &'a [String]) -> BoxFuture<'a, Result<Option<Arc<dyn ErasedJob>>>>;
+    fn reserve<'a>(
+        &'a self,
+        queues: &'a [String],
+        stop: &'a mut watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Result<Option<Arc<dyn ErasedJob>>>>;
     fn clear<'a>(&'a self, queue: &'a str) -> BoxFuture<'a, Result<u64>>;
     fn bulk<'a>(&'a self, queue: &'a str, payloads: Vec<String>) -> BoxFuture<'a, Result<()>>;
     fn sizes<'a>(&'a self, queue: &'a str) -> BoxFuture<'a, Result<Option<QueueSizes>>>;
 }
 
-impl<D: Driver> ErasedDriver for D {
+impl<D: Driver> ErasedDriver for Custom<D> {
     fn push<'a>(&'a self, queue: &'a str, payload: String, delay: Duration) -> BoxFuture<'a, Result<()>> {
-        Box::pin(Driver::push(self, queue, payload, delay))
+        Box::pin(Driver::push(&self.0, queue, payload, delay))
     }
 
-    fn reserve<'a>(&'a self, queues: &'a [String]) -> BoxFuture<'a, Result<Option<Arc<dyn ErasedJob>>>> {
+    fn reserve<'a>(
+        &'a self,
+        queues: &'a [String],
+        stop: &'a mut watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Result<Option<Arc<dyn ErasedJob>>>> {
         Box::pin(async move {
-            let job = Driver::reserve(self, queues).await?;
+            let job = tokio::select! {
+                biased;
+                reserved = Driver::reserve(&self.0, queues) => reserved?,
+                () = stopped(stop) => return Ok(None),
+            };
             Ok(job.map(|job| Arc::new(job) as Arc<dyn ErasedJob>))
         })
     }
 
     fn clear<'a>(&'a self, queue: &'a str) -> BoxFuture<'a, Result<u64>> {
-        Box::pin(Driver::clear(self, queue))
+        Box::pin(Driver::clear(&self.0, queue))
     }
 
     fn bulk<'a>(&'a self, queue: &'a str, payloads: Vec<String>) -> BoxFuture<'a, Result<()>> {
-        Box::pin(Driver::bulk(self, queue, payloads))
+        Box::pin(Driver::bulk(&self.0, queue, payloads))
     }
 
     fn sizes<'a>(&'a self, queue: &'a str) -> BoxFuture<'a, Result<Option<QueueSizes>>> {
-        Box::pin(Driver::sizes(self, queue))
+        Box::pin(Driver::sizes(&self.0, queue))
+    }
+}
+
+#[cfg(any(feature = "database", feature = "redis", feature = "sqs"))]
+impl<D: ReserveUntil> ErasedDriver for BuiltIn<D> {
+    fn push<'a>(&'a self, queue: &'a str, payload: String, delay: Duration) -> BoxFuture<'a, Result<()>> {
+        Box::pin(Driver::push(&self.0, queue, payload, delay))
+    }
+
+    fn reserve<'a>(
+        &'a self,
+        queues: &'a [String],
+        stop: &'a mut watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Result<Option<Arc<dyn ErasedJob>>>> {
+        Box::pin(async move {
+            let job = ReserveUntil::reserve_until(&self.0, queues, stop).await?;
+            Ok(job.map(|job| Arc::new(job) as Arc<dyn ErasedJob>))
+        })
+    }
+
+    fn clear<'a>(&'a self, queue: &'a str) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(Driver::clear(&self.0, queue))
+    }
+
+    fn bulk<'a>(&'a self, queue: &'a str, payloads: Vec<String>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(Driver::bulk(&self.0, queue, payloads))
+    }
+
+    fn sizes<'a>(&'a self, queue: &'a str) -> BoxFuture<'a, Result<Option<QueueSizes>>> {
+        Box::pin(Driver::sizes(&self.0, queue))
     }
 }
 
@@ -351,8 +422,8 @@ pub(crate) type Factory =
 
 pub struct Factories(pub(super) HashMap<String, Factory>);
 
-impl std::fmt::Debug for Factories {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Factories {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Factories").finish_non_exhaustive()
     }
 }
@@ -434,14 +505,25 @@ impl Drivers {
             name.to_ascii_lowercase(),
             Arc::new(move |app, definition| {
                 let factory = Arc::clone(&factory);
-                Box::pin(async move { Ok(Arc::new(factory(app, definition).await?) as Arc<dyn ErasedDriver>) })
+                Box::pin(async move { Ok(Arc::new(Custom(factory(app, definition).await?)) as Arc<dyn ErasedDriver>) })
             }),
         );
         self
     }
+}
 
-    #[doc(hidden)]
-    pub fn register(self, app: &Bindings) -> Result<Factories, String> {
+/// Framework-only helpers on [`Drivers`].
+pub trait DriversInternals {
+    /// Validates configured custom queue drivers and returns their factories.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a configured custom queue driver isn't registered.
+    fn register(self, app: &Bindings) -> Result<Factories, String>;
+}
+
+impl DriversInternals for Drivers {
+    fn register(self, app: &Bindings) -> Result<Factories, String> {
         for (name, connection) in &app.config().queue.connections {
             if let ConnectionConfig::Custom(connection) = connection
                 && !self.factories.contains_key(&connection.driver.to_ascii_lowercase())
@@ -499,5 +581,88 @@ impl ConnectionDefinition {
         };
 
         DriverSettings::downcast(settings, format_args!("queue connection `{}`", self.name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ImmediateJob;
+
+    impl ReservedJob for ImmediateJob {
+        fn queue(&self) -> &str {
+            "default"
+        }
+
+        fn payload(&self) -> &str {
+            "{}"
+        }
+
+        fn attempts(&self) -> u32 {
+            1
+        }
+
+        async fn renew(&self) -> Result<Reservation> {
+            Ok(Reservation::Held)
+        }
+
+        async fn delete(&self) -> Result<Reservation> {
+            Ok(Reservation::Held)
+        }
+
+        async fn release(&self, _delay: Duration) -> Result<Reservation> {
+            Ok(Reservation::Held)
+        }
+    }
+
+    struct ReadyDriver;
+
+    impl Driver for ReadyDriver {
+        type Job = ImmediateJob;
+
+        async fn push(&self, _queue: &str, _payload: String, _delay: Duration) -> Result<()> {
+            Ok(())
+        }
+
+        async fn reserve(&self, _queues: &[String]) -> Result<Option<ImmediateJob>> {
+            Ok(Some(ImmediateJob))
+        }
+
+        async fn clear(&self, _queue: &str) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    struct PendingDriver;
+
+    impl Driver for PendingDriver {
+        type Job = ImmediateJob;
+
+        async fn push(&self, _queue: &str, _payload: String, _delay: Duration) -> Result<()> {
+            Ok(())
+        }
+
+        async fn reserve(&self, _queues: &[String]) -> Result<Option<ImmediateJob>> {
+            std::future::pending().await
+        }
+
+        async fn clear(&self, _queue: &str) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_driver_returns_a_ready_job_even_when_stop_is_set_and_cancels_when_pending() {
+        let (_tx, mut stop) = watch::channel(true);
+        let queues = ["default".to_owned()];
+
+        let ready = Custom(ReadyDriver);
+        let job = ready.reserve(&queues, &mut stop).await.unwrap();
+        assert!(job.is_some(), "a ready reserve result must not be dropped for stop");
+
+        let pending = Custom(PendingDriver);
+        let job = pending.reserve(&queues, &mut stop).await.unwrap();
+        assert!(job.is_none(), "a pending custom reserve stops immediately");
     }
 }

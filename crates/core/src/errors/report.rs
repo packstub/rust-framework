@@ -10,6 +10,7 @@ use axum_core::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde_json::Value;
 
+use super::cloud::CloudReporter;
 use super::panic;
 use crate::error::Error;
 
@@ -98,15 +99,38 @@ pub struct Reporter {
     statuses: Vec<(Find, StatusCode)>,
     ignored: Vec<Matches>,
     reporters: Vec<Report>,
+    capture_backtraces: bool,
+    cloud: Option<CloudReporter>,
 }
 
 impl Reporter {
-    pub const fn new(statuses: Vec<(Find, StatusCode)>, ignored: Vec<Matches>, reporters: Vec<Report>) -> Self {
+    pub const fn new(
+        statuses: Vec<(Find, StatusCode)>,
+        ignored: Vec<Matches>,
+        reporters: Vec<Report>,
+        capture_backtraces: bool,
+        cloud: Option<CloudReporter>,
+    ) -> Self {
         Self {
             statuses,
             ignored,
             reporters,
+            capture_backtraces,
+            cloud,
         }
+    }
+
+    /// Whether new server errors and panics capture an unresolved backtrace outside debug mode:
+    /// when the application asks for them, or while Laravel Cloud's error monitoring is on.
+    #[must_use]
+    pub const fn capture_backtraces(&self) -> bool {
+        self.capture_backtraces || self.cloud.is_some()
+    }
+
+    /// Whether `error`'s type was registered with `dont_report`.
+    #[must_use]
+    pub(crate) fn is_ignored(&self, error: &Error) -> bool {
+        self.ignored.iter().any(|ignored| ignored(error))
     }
 
     /// The status the error responds with, and the error whose type gave it, when its type did.
@@ -125,8 +149,38 @@ impl Reporter {
             })
     }
 
+    /// The client-facing message for `error`, using `debug` to decide whether server failures
+    /// expose their message.
+    #[must_use]
+    pub fn public_message(&self, error: &Error, debug: bool) -> String {
+        let (status, cause) = self.status_of(error);
+        Self::public_message_for(error, status, cause, debug)
+    }
+
+    /// The client-facing message for `error`, given the `(status, cause)` already resolved by
+    /// [`status_of`](Self::status_of).
+    #[must_use]
+    pub fn public_message_for(
+        error: &Error,
+        status: StatusCode,
+        cause: Option<&(dyn StdError + 'static)>,
+        debug: bool,
+    ) -> String {
+        use crate::error::ErrorInternals as _;
+
+        // An error raised for the user shows its message, and any other failure doesn't...
+        // Context is for developers, so a client error shows the message of the error that set its status...
+        match (status.is_server_error(), cause) {
+            (true, _) if !debug && error.is_abort() => error.without_context().to_string(),
+            (true, _) if !debug => "Server Error".to_owned(),
+            (true, _) => error.to_string(),
+            (false, Some(cause)) => cause.to_string(),
+            (false, None) => error.without_context().to_string(),
+        }
+    }
+
     pub fn report_with(&self, error: &Error, status: StatusCode, console_rendered: bool) -> bool {
-        if !status.is_server_error() || self.ignored.iter().any(|ignored| ignored(error)) {
+        if !status.is_server_error() || self.is_ignored(error) {
             return false;
         }
 
@@ -134,6 +188,14 @@ impl Reporter {
             // A reporter's panic would escape every error boundary, so log it instead...
             if let Err(panicked) = panic::catch_unwind_sync(|| report(error)) {
                 log(&panic::into_error(&*panicked), false);
+            }
+        }
+        // Laravel Cloud's reporter runs last, so `stop` can only skip the log line...
+        if let Some(cloud) = &self.cloud {
+            match panic::catch_unwind_sync(|| cloud.report(error)) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(panicked) => log(&panic::into_error(&*panicked), false),
             }
         }
         log(error, console_rendered);
@@ -156,6 +218,8 @@ impl std::fmt::Debug for Reporter {
             .field("statuses", &self.statuses.len())
             .field("ignored", &self.ignored.len())
             .field("reporters", &self.reporters.len())
+            .field("capture_backtraces", &self.capture_backtraces)
+            .field("cloud", &self.cloud.is_some())
             .finish()
     }
 }

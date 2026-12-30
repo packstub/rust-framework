@@ -18,7 +18,7 @@
 
 Since HTTP is stateless, sessions provide a way to store information about a user across multiple requests. For example, sessions keep track of who is logged in, store the color theme a user selected, or carry a status message across a redirect.
 
-Laravel's `StartSession` middleware loads the session at the beginning of each request and saves it when the response is sent. Because the `web` [middleware group](middleware.md#middleware-groups) includes `StartSession`, every route in `src/routes/web.rs` automatically has access to the session. Routes in `src/routes/api.rs` are stateless and don't start a session.
+Laravel's `StartSession` middleware loads the session at the beginning of each request and saves it when the response is sent. Because the `web` [middleware group](middleware.md#middleware-groups) includes `StartSession`, every route in `src/routes/web.rs` automatically has access to the session. Routes in `src/routes/api.rs` are stateless by default.
 
 <a name="configuration"></a>
 ### Configuration
@@ -56,24 +56,24 @@ The `cookie` driver works well as long as your sessions stay small. Browsers ign
 <a name="the-database-session-table"></a>
 ### The database session table
 
-The `database` driver stores sessions in a `sessions` table. New applications include this table in their initial migration alongside the `users` table. If your application doesn't have it yet, add a [migration](migrations.md) that holds only the `session::table!` macro, which creates the table:
+The `database` driver stores sessions in a `sessions` table. New applications include a migration that creates this table. If your application doesn't have it yet, add a [migration](migrations.md) that holds only the `session::table!` macro, which creates the table:
 
 ```rust
 // database/migrations/2026_01_01_000000_create_sessions_table.rs
 laravel::session::table!();
 ```
 
-If you'd like to change the table, such as storing UUIDs in `user_id` because your users use UUIDs as primary keys, replace the macro with the migration it stands for and edit it. For UUIDs, define `user_id` with `table.uuid("user_id")`:
+If you'd like to change the table (for example, storing UUIDs in `user_id` because your users use UUIDs as primary keys), replace the macro with the migration it stands for and edit it. For UUIDs, define `user_id` with `table.uuid("user_id")`:
 
 ```rust
 // database/migrations/2026_01_01_000000_create_sessions_table.rs
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("sessions", |table| {
             table.string("id").primary();
-            table.big_integer("user_id").nullable().index();
+            table.foreign_id("user_id").nullable().index();
             table.string("ip_address").length(45).nullable();
             table.text("user_agent").nullable();
             table.long_text("payload");
@@ -137,7 +137,7 @@ pub async fn show(session: Session) -> String {
 }
 ```
 
-Route middleware may take a `Session` argument as well. Taking `Session` on a route that doesn't run `StartSession`, such as an `api` route, fails the request with a server error. If your handler already takes a `Request` argument, or runs on a route that might not have a session, call `request.session()` instead, which returns a `laravel::Result<&Session>`.
+Route middleware may take a `Session` argument as well. Taking `Session` on a route that doesn't run `StartSession`, like an `api` route, fails the request with a server error. If your handler already takes a `Request` argument, or runs on a route that might not have a session, call `request.session()` instead, which returns a `laravel::Result<&Session>`.
 
 > [!NOTE]
 > Laravel saves the session after your handler returns and before it sends the response body. If you return a [streamed response](responses.md#streamed-responses), make any session changes in the handler before returning the stream.
@@ -259,12 +259,12 @@ When a user logs out, call `invalidate` to clear all session data and generate a
 session.invalidate()?;
 ```
 
-Both `regenerate` and `invalidate` also generate a new CSRF token. With a server-side driver such as `database` or `redis`, the old session ID stops working immediately. Because the `cookie` driver stores no state on the server, a copy of an old session cookie remains valid until it expires, so use a server-side driver when logging out must revoke the session everywhere.
+Both `regenerate` and `invalidate` also generate a new CSRF token. With a server-side driver like `database` or `redis`, the old session ID stops working immediately. Because the `cookie` driver stores no state on the server, a copy of an old session cookie remains valid until it expires, so use a server-side driver when logging out must revoke the session everywhere.
 
 <a name="session-stores-of-your-own"></a>
 ## Session stores of your own
 
-If you need to store sessions in a backend that Laravel's built-in drivers don't cover, such as Memcached, implement the `SessionStore` trait:
+If you need to store sessions in a backend that Laravel's built-in drivers don't cover, like Memcached, implement the `SessionStore` trait:
 
 ```rust
 use std::time::Duration;
@@ -304,7 +304,7 @@ Laravel serializes and encrypts the session for you, so your store saves each pa
 
 - `read` returns the payload stored under the ID, or `None` when no session exists or when the session has been idle longer than `lifetime`.
 - `write` stores the payload. When `write` is `Write::Existing`, update the record only if the session still exists so a session destroyed by a logout while the request ran stays destroyed. `identity` holds the user's ID, IP address, and user agent for stores that record them.
-- `destroy` deletes a session, such as after its ID is regenerated or invalidated.
+- `destroy` deletes a session (for example, after its ID is regenerated or invalidated).
 
 Two additional methods are optional. Implement `collect_garbage` to delete expired sessions when your backend doesn't expire keys automatically, and implement `destroy_others` to delete a user's other sessions when they change their password if your store can look up sessions by user ID.
 
@@ -319,7 +319,7 @@ Application::configure()
     })
 ```
 
-The factory receives the [container](container.md), so it may resolve services such as a client registered as a singleton. A package may register a custom driver by calling `app.sessions().extend(...)` inside its [service provider's](packages.md#service-providers) `register` method.
+The factory receives the [container](container.md), so it may resolve services like a client registered as a singleton. A package may register a custom driver by calling `app.sessions().extend(...)` inside its [service provider's](packages.md#service-providers) `register` method.
 
 <a name="testing"></a>
 ## Testing

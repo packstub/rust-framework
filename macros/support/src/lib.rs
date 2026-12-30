@@ -59,7 +59,7 @@ impl Parse for NoArguments {
 /// which says where the attribute goes.
 pub fn item<T: Parse>(input: TokenStream, placement: &str) -> syn::Result<T> {
     syn::parse2(input.clone()).map_err(|error| {
-        // An item that isn't an `Item` either uses syntax syn doesn't support, which its error names...
+        // Keep `syn`'s syntax error when the input isn't a valid Rust item at all...
         let span = match syn::parse2::<Item>(input) {
             Ok(Item::Struct(item)) => item.ident.span(),
             Ok(Item::Enum(item)) => item.ident.span(),

@@ -9,6 +9,7 @@ use tracing::Instrument;
 use super::attempt::{Effects, Requested};
 use super::batch::{self, BatchChanges, BatchId, Ended};
 use super::chain::{Chain, EncodedJob};
+use super::delivery::Retries;
 use super::fake::Dispatched;
 use super::job::__Registration;
 use super::queueable::{MissingModels, Undecodable};
@@ -18,6 +19,23 @@ use crate::errors::panic;
 use crate::{Error, Result};
 
 const VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Unique {
+    pub id: String,
+    pub ttl: Duration,
+    pub owner: Option<String>,
+}
+
+impl Unique {
+    pub(super) fn key(&self, job: &str) -> String {
+        format!("laravel:unique:{}:{job}:{}", job.len(), self.id)
+    }
+
+    pub(super) fn lock(&self, job: &str) -> Result<crate::cache::Lock> {
+        crate::cache::lock(&self.key(job), self.ttl)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Payload {
@@ -34,12 +52,20 @@ pub struct Payload {
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub(crate) hidden_context: Map<String, Value>,
     pub(crate) dispatched_at: i64,
+    /// The language that `lang::set_locale` chose where the job was dispatched, if it chose one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) locale: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) deduplication_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debounce_id: Option<String>,
+    /// The retries this dispatch chose, which replace those of the job's options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retries: Option<Retries>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unique: Option<Box<Unique>>,
     #[serde(default, skip_serializing_if = "Chain::is_empty")]
     pub(crate) chain: Chain,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,10 +84,8 @@ pub struct Ran {
     pub outcome: Outcome,
     pub chain: Chain,
     pub batch: BatchChanges,
-    pub(crate) context: Option<ContextValues>,
+    pub(crate) context: Option<Arc<Values>>,
 }
-
-pub(crate) type ContextValues = (Map<String, Value>, Map<String, Value>);
 
 impl Ran {
     fn ended(outcome: Outcome) -> Self {
@@ -94,17 +118,31 @@ impl Payload {
             display_name: None,
             data: job.data,
             context: values.logged.clone(),
-            hidden_context: values.hidden().clone(),
+            hidden_context: values.hidden.clone(),
             dispatched_at: unix_now(),
+            locale: values.locale.clone(),
             group: None,
             deduplication_id: None,
             debounce_id: job.debounce_id,
+            retries: None,
+            unique: job.unique,
             chain: Chain::default(),
             batch: None,
             #[cfg(feature = "opentelemetry")]
             trace: crate::foundation::telemetry::job_trace(&tracing::Span::current()),
             dispatched: job.dispatched,
         }
+    }
+
+    pub(super) async fn release_unique(&self) -> Result<()> {
+        if let Some(unique) = &self.unique
+            && let Some(owner) = &unique.owner
+        {
+            crate::cache::restore_lock(&unique.key(&self.job), owner)?
+                .release()
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn encode(&self) -> Result<String> {
@@ -171,23 +209,22 @@ impl Payload {
                 (Some(Requested::Delete), Ok(())) => Outcome::Deleted,
                 (None, Ok(())) => Outcome::Succeeded,
             };
-            let values = Context::expect("a queued job").values();
             Ran {
                 outcome,
                 chain,
                 batch,
-                context: Some((values.logged.clone(), values.hidden().clone())),
+                context: Some(Context::expect("a queued job").values()),
             }
         })
         .await
     }
 
     pub(crate) async fn finish(
-        &self,
+        &mut self,
         outcome: &Outcome,
         chain: Chain,
         mut changes: BatchChanges,
-        context: Option<&ContextValues>,
+        context: Option<&Arc<Values>>,
     ) -> Result<()> {
         let ended = match outcome {
             Outcome::Succeeded | Outcome::Deleted => Some(Ended::Succeeded),
@@ -212,9 +249,13 @@ impl Payload {
             })
             .await?;
         }
-        if ended != Some(Ended::Succeeded) {
+        if ended != Some(Ended::Succeeded) || chain.jobs.is_empty() {
             return Ok(());
         }
+
+        // The next link may need the same lock. If the cache is down, retry rather than lose the chain...
+        self.release_unique().await?;
+        self.unique = None;
 
         self.in_context_with(context, async {
             let context = Context::expect("a chained job");
@@ -223,7 +264,7 @@ impl Payload {
         .await
     }
 
-    pub(crate) async fn run_once(&self, connection: &str, queue: &str) -> Result<()> {
+    pub(crate) async fn run_once(&mut self, connection: &str, queue: &str) -> Result<bool> {
         let place = Place {
             connection,
             queue,
@@ -232,21 +273,25 @@ impl Payload {
         let span = self.span(place);
 
         async {
-            let Ran {
-                outcome,
-                chain,
-                batch,
-                context,
-            } = self.attempt(place).await;
-            let finished = self.finish(&outcome, chain, batch, context.as_ref()).await;
+            let ran = if let Some(unique) = self.unique.take() {
+                let lock = unique.lock(&self.job)?;
+                let Some(ran) = lock.get(|| async { Ok(self.attempt(place).await) }).await? else {
+                    return Ok(false);
+                };
+                ran
+            } else {
+                self.attempt(place).await
+            };
+            let context = ran.context.as_ref();
+            let finished = self.finish(&ran.outcome, ran.chain, ran.batch, context).await;
 
-            match outcome {
+            match ran.outcome {
                 Outcome::Failed { error, .. } => {
                     crate::foundation::telemetry::fail(&tracing::Span::current(), &error);
                     if let Err(error) = finished {
-                        self.report(error, context.as_ref()).await;
+                        self.report(error, context).await;
                     }
-                    self.run_failed_hook(place, &error, context.as_ref()).await;
+                    self.run_failed_hook(place, &error, context).await;
                     Err(error)
                 }
                 Outcome::Settled(error) => {
@@ -255,9 +300,15 @@ impl Payload {
                 }
                 _ => finished,
             }
+            .map(|()| true)
         }
         .instrument(span)
         .await
+    }
+
+    /// The job's name as the worker lists it: its display name, or else its registered name.
+    pub(crate) fn name(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.job)
     }
 
     pub fn span(&self, place: Place<'_>) -> tracing::Span {
@@ -272,6 +323,8 @@ impl Payload {
             attempt = place.number,
             otel.name = %self.job,
             otel.kind = "consumer",
+            sentry.name = %self.job,
+            sentry.op = "queue.process",
             otel.status_code = tracing::field::Empty,
             messaging.system = manager.as_ref().and_then(|manager| manager.messaging_system(place.connection)),
             messaging.operation.name = "process",
@@ -281,7 +334,7 @@ impl Payload {
         )
     }
 
-    pub(crate) async fn run_failed_hook(&self, place: Place<'_>, error: &Error, values: Option<&ContextValues>) {
+    pub(crate) async fn run_failed_hook(&self, place: Place<'_>, error: &Error, values: Option<&Arc<Values>>) {
         self.in_context_with(values, async {
             let context = Context::expect("a failed job's chain");
             if let Some(id) = self.batch {
@@ -320,7 +373,7 @@ impl Payload {
         .await;
     }
 
-    pub(crate) async fn report(&self, error: Error, values: Option<&ContextValues>) {
+    pub(crate) async fn report(&self, error: Error, values: Option<&Arc<Values>>) {
         self.in_context_with(values, async { Context::expect("a failed job").report(error) })
             .await;
     }
@@ -331,15 +384,21 @@ impl Payload {
 
     /// Run `future` in a fresh context with `values`, the values a run of the job ended with, or
     /// without them, the values the job was dispatched with.
-    pub(crate) async fn in_context_with<F: Future>(&self, values: Option<&ContextValues>, future: F) -> F::Output {
+    pub(crate) async fn in_context_with<F: Future>(&self, values: Option<&Arc<Values>>, future: F) -> F::Output {
         let context = Context::expect("a queued job").fresh();
-        let (logged, hidden) = values.map_or_else(
-            || (self.context.clone(), self.hidden_context.clone()),
-            |(logged, hidden)| (logged.clone(), hidden.clone()),
+        let values = values.map_or_else(
+            || {
+                Arc::new(Values {
+                    logged: self.context.clone(),
+                    hidden: self.hidden_context.clone(),
+                    locale: self.locale.clone(),
+                })
+            },
+            Arc::clone,
         );
-        context.restore_values(logged, hidden);
+        context.restore_values(values);
 
-        context.scope(future).await
+        context.run_work(future).await
     }
 }
 

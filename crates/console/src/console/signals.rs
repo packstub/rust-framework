@@ -1,4 +1,3 @@
-use super::ConsoleInternals as _;
 use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -7,7 +6,7 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::mpsc;
 
-use super::Console;
+use super::{Console, ConsoleInternals as _};
 
 /// An operating-system signal a command can trap.
 ///
@@ -140,10 +139,14 @@ impl<const N: usize> From<&[Signal; N]> for Signals {
 
 type Callback = Box<dyn FnMut(Signal) + Send>;
 
-struct Registration {
+struct Trap {
     signals: Vec<Signal>,
-    listeners: Vec<Listener>,
     callback: Callback,
+}
+
+struct Registration {
+    trap: Trap,
+    listeners: Vec<Listener>,
 }
 
 /// Send a console's registrations to its command's signal scope.
@@ -190,16 +193,14 @@ impl Callbacks {
 
         self.0
             .send(Registration {
-                signals,
+                trap: Trap {
+                    signals,
+                    callback: Box::new(callback),
+                },
                 listeners,
-                callback: Box::new(callback),
             })
-            .map_err(|_| finished())
+            .map_err(|_| io::Error::other("can't register a trap after the command has finished"))
     }
-}
-
-fn finished() -> io::Error {
-    io::Error::other("can't register a trap after the command has finished")
 }
 
 type Received = io::Result<(Signal, Listener)>;
@@ -213,7 +214,7 @@ impl ScriptedSignals {
     }
 
     pub fn unmet(&self) -> Option<String> {
-        let remaining = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let remaining = self.queued();
 
         (!remaining.is_empty()).then(|| format!("the command didn't trap these scripted signals: {remaining:?}"))
     }
@@ -234,7 +235,7 @@ impl ScriptedSignals {
 
 pub(crate) struct SignalScope {
     receiver: mpsc::UnboundedReceiver<Registration>,
-    callbacks: Vec<Registration>,
+    callbacks: Vec<Trap>,
     listening: HashSet<Signal>,
     listeners: FuturesUnordered<BoxFuture<'static, Received>>,
     scripted: ScriptedSignals,
@@ -303,25 +304,23 @@ impl SignalScope {
         }
     }
 
-    fn add(&mut self, mut registration: Registration) {
-        for listener in registration.listeners.drain(..) {
+    fn add(&mut self, registration: Registration) {
+        for listener in registration.listeners {
             if self.listening.insert(listener.signal) {
                 self.listeners.push(Box::pin(listener.receive()));
             }
         }
-        self.callbacks.push(registration);
+        self.callbacks.push(registration.trap);
     }
 
     fn traps(&self, signal: Signal) -> bool {
-        self.callbacks
-            .iter()
-            .any(|registration| registration.signals.contains(&signal))
+        self.callbacks.iter().any(|trap| trap.signals.contains(&signal))
     }
 
     fn call(&mut self, signal: Signal) {
-        for registration in &mut self.callbacks {
-            if registration.signals.contains(&signal) {
-                (registration.callback)(signal);
+        for trap in &mut self.callbacks {
+            if trap.signals.contains(&signal) {
+                (trap.callback)(signal);
             }
         }
     }
@@ -345,7 +344,6 @@ impl std::fmt::Debug for Listener {
 }
 
 impl Listener {
-    #[doc(hidden)]
     pub fn new(signal: Signal) -> io::Result<Self> {
         #[cfg(unix)]
         {
@@ -371,7 +369,6 @@ impl Listener {
         ))
     }
 
-    #[doc(hidden)]
     pub async fn receive(mut self) -> Received {
         #[cfg(any(unix, windows))]
         if self.receiver.recv().await.is_none() {

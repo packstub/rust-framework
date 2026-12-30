@@ -4,8 +4,9 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use super::{Email, MailManager, Mailable};
+use super::{Address, Email, MailManager, Mailable};
 use crate::context::{Context, Internals};
+use crate::queue::Retries;
 use crate::testing::fake_stack::{FakeGuard, FakeStack};
 use crate::time::ExactDuration;
 
@@ -59,9 +60,14 @@ impl MailFake {
     ///
     /// Each [`SentEmail`] holds its mailable.
     pub fn sent<M: Mailable>(&self) -> Vec<SentEmail<M>> {
-        self.records::<M>()
-            .filter_map(|(mailable, email, delivery)| match delivery {
-                Delivery::Sent => Some(SentEmail { mailable, email }),
+        self.recording
+            .records()
+            .iter()
+            .filter_map(|record| match record.delivery {
+                Delivery::Sent => Some(SentEmail {
+                    mailable: record.mailable.downcast()?,
+                    email: record.email.clone(),
+                }),
                 Delivery::Queued { .. } => None,
             })
             .collect()
@@ -71,18 +77,22 @@ impl MailFake {
     ///
     /// Each [`QueuedEmail`] holds its mailable and the queue it went to.
     pub fn queued<M: Mailable>(&self) -> Vec<QueuedEmail<M>> {
-        self.records::<M>()
-            .filter_map(|(mailable, email, delivery)| match delivery {
+        self.recording
+            .records()
+            .iter()
+            .filter_map(|record| match &record.delivery {
                 Delivery::Queued {
                     connection,
                     queue,
                     delay,
+                    retries,
                 } => Some(QueuedEmail {
-                    mailable,
-                    email,
-                    connection,
-                    queue,
-                    delay,
+                    mailable: record.mailable.downcast()?,
+                    email: record.email.clone(),
+                    connection: connection.clone(),
+                    queue: queue.clone(),
+                    delay: *delay,
+                    retries: retries.clone(),
                 }),
                 Delivery::Sent => None,
             })
@@ -97,6 +107,21 @@ impl MailFake {
     #[track_caller]
     pub fn assert_sent<M: Mailable>(&self) -> &Self {
         self.assert_sent_where::<M>(|_| true)
+    }
+
+    /// Assert that a sent mailable of this type lists the address in `To`, ignoring case and display name.
+    ///
+    /// ```no_run
+    /// # use laravel::mail::{self, Message};
+    /// # let mail = mail::fake();
+    /// mail.assert_sent_to::<Message>("taylor@laravel.com");
+    /// ```
+    ///
+    /// # Panics
+    /// Panics when no sent email of this type lists the recipient in `To`.
+    #[track_caller]
+    pub fn assert_sent_to<M: Mailable>(&self, recipient: impl Into<Address>) -> &Self {
+        self.assert_to::<M>("sent", &self.sent::<M>(), recipient)
     }
 
     /// Assert that a sent mailable of this type matches the predicate.
@@ -137,6 +162,21 @@ impl MailFake {
     #[track_caller]
     pub fn assert_queued<M: Mailable>(&self) -> &Self {
         self.assert_queued_where::<M>(|_| true)
+    }
+
+    /// Assert that a queued mailable of this type lists the address in `To`, ignoring case and display name.
+    ///
+    /// ```no_run
+    /// # use laravel::mail::{self, Message};
+    /// # let mail = mail::fake();
+    /// mail.assert_queued_to::<Message>("taylor@laravel.com");
+    /// ```
+    ///
+    /// # Panics
+    /// Panics when no queued email of this type lists the recipient in `To`.
+    #[track_caller]
+    pub fn assert_queued_to<M: Mailable>(&self, recipient: impl Into<Address>) -> &Self {
+        self.assert_to::<M>("queued", &self.queued::<M>(), recipient)
     }
 
     /// Assert that a queued mailable of this type matches the predicate.
@@ -190,18 +230,21 @@ impl MailFake {
         self
     }
 
-    fn records<M: Mailable>(&self) -> std::vec::IntoIter<(Arc<M>, Email, Delivery)> {
-        let matching: Vec<(Arc<M>, Email, Delivery)> = self
-            .recording
-            .records()
-            .iter()
-            .filter_map(|record| {
-                let mailable = Arc::clone(&record.mailable.value).downcast::<M>().ok()?;
-                Some((mailable, record.email.clone(), record.delivery.clone()))
-            })
-            .collect();
-
-        matching.into_iter()
+    #[track_caller]
+    fn assert_to<M: Mailable>(
+        &self,
+        delivery: &str,
+        emails: &[impl Deref<Target = Email>],
+        recipient: impl Into<Address>,
+    ) -> &Self {
+        let recipient = recipient.into();
+        assert!(
+            emails.iter().any(|email| email.has_to(recipient.email())),
+            "no `{}` was {delivery} to {recipient}; recorded email: {:?}",
+            type_name::<M>(),
+            self.recorded(),
+        );
+        self
     }
 
     #[track_caller]
@@ -282,8 +325,8 @@ impl<M> Deref for SentEmail<M> {
 
 /// A queued email that [`MailFake`] recorded, with the mailable that built it.
 ///
-/// `QueuedEmail` also holds the queue connection, queue, and delay that the delivery job would
-/// have used, and dereferences to the [`Email`].
+/// `QueuedEmail` also holds the queue connection, queue, delay, tries, and backoff that the
+/// delivery job would have used, and dereferences to the [`Email`].
 #[derive(Debug)]
 pub struct QueuedEmail<M> {
     mailable: Arc<M>,
@@ -291,6 +334,7 @@ pub struct QueuedEmail<M> {
     connection: String,
     queue: String,
     delay: Duration,
+    retries: Retries,
 }
 
 impl<M> QueuedEmail<M> {
@@ -325,6 +369,22 @@ impl<M> QueuedEmail<M> {
     pub fn delay(&self) -> ExactDuration {
         self.delay.into()
     }
+
+    /// How many times the delivery job may try to send the email.
+    ///
+    /// This is the number given to `tries`, or else `MAIL_TRIES`.
+    #[must_use]
+    pub fn tries(&self) -> u32 {
+        self.retries.tries
+    }
+
+    /// How long the delivery job waits before each retry, in order.
+    ///
+    /// These are the delays given to `backoff`, or else `MAIL_BACKOFF`.
+    #[must_use]
+    pub fn backoff(&self) -> &[ExactDuration] {
+        &self.retries.backoff
+    }
 }
 
 impl<M> Clone for QueuedEmail<M> {
@@ -335,6 +395,7 @@ impl<M> Clone for QueuedEmail<M> {
             connection: self.connection.clone(),
             queue: self.queue.clone(),
             delay: self.delay,
+            retries: self.retries.clone(),
         }
     }
 }
@@ -347,14 +408,15 @@ impl<M> Deref for QueuedEmail<M> {
     }
 }
 
-/// How the fake recorded an email: sent, or queued with its delivery job's placement.
-#[derive(Debug, Clone)]
+/// How the fake recorded an email: sent, or queued with its delivery job's placement and retries.
+#[derive(Debug)]
 pub(crate) enum Delivery {
     Sent,
     Queued {
         connection: String,
         queue: String,
         delay: Duration,
+        retries: Retries,
     },
 }
 
@@ -385,12 +447,14 @@ impl Built {
             name: type_name::<M>(),
         }
     }
-}
 
-impl Built {
     /// The mailable's type name.
     pub(crate) const fn name(&self) -> &'static str {
         self.name
+    }
+
+    fn downcast<M: Mailable>(&self) -> Option<Arc<M>> {
+        Arc::clone(&self.value).downcast().ok()
     }
 
     /// The mailable, when it's an `M`.

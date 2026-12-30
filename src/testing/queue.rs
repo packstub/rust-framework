@@ -7,8 +7,8 @@ use tracing::Instrument;
 
 use crate::context::{Context, Internals};
 use crate::queue::{
-    Batch, BatchId, Callback, Catch, EncodedCallback, EncodedJob, Finally, Job, JobList, JobTypes, Link, Outcome,
-    Payload, Place, Point, Ran, Then,
+    Batch, BatchId, BatchIdInternals as _, BatchInternals as _, Callback, Catch, EncodedCallback, EncodedJob, Finally,
+    Job, JobList, JobListInternals as _, JobTypes, Link, Outcome, Payload, Place, Point, Ran, Then,
 };
 use crate::{Application, Error};
 
@@ -468,7 +468,7 @@ impl<C: Callback> TestCallback<C> {
 
         application
             .scope(async move || {
-                let now = jiff::Timestamp::try_from(crate::clock::system_now()).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+                let now = crate::clock::system_timestamp();
                 let batch = Batch::new(
                     BatchId::generate(),
                     batch.name,

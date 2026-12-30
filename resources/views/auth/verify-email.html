@@ -3,14 +3,14 @@
 {% import "laravel::mail.components" as mail %}
 
 {% block content %}
-    <h1>Verify your email address</h1>
-    <p>Use the button below to verify the email address for your {{ app_name }} account.</p>
+    <h1>{{ __("Verify your email address") }}</h1>
+    <p>{{ __("Use the button below to verify the email address for your :app account.", app=app_name) }}</p>
 
-    {{ mail.button("Verify email address", url) }}
+    {{ mail.button(__("Verify email address"), url) }}
 
-    <p>This link expires in {{ minutes }} minutes. If you didn't create an account, you can ignore this email.</p>
+    <p>{{ __("This link expires in :minutes minutes. If you didn't create an account, you can ignore this email.", minutes=minutes) }}</p>
 {% endblock %}
 
 {% block subcopy %}
-    {% call mail.subcopy() %}If the button doesn't work, paste this URL into your browser: <a href="{{ url }}">{{ url }}</a>{% endcall %}
+    {% call mail.subcopy() %}{{ __("If the button doesn't work, paste this URL into your browser:") }} <a href="{{ url }}">{{ url }}</a>{% endcall %}
 {% endblock %}

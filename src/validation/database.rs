@@ -4,11 +4,12 @@ use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::messages::Message;
-use super::{DatabaseRule, Field, InputValue, Rule};
+use super::messages::{Message, MessageInternals as _};
+use super::{DatabaseRule, Field, FieldInternals as _, InputValue, Rule, RuleInternals as _};
+use crate::db::AssertSqlSafe;
 use crate::db::identifier::{is_identifier_path, quote};
-use crate::db::sqlx::AssertSqlSafe;
 use crate::db::{self, Condition, Driver, Expr, IntoCondition, IntoExpr, col};
+use crate::error::ErrorInternals as _;
 use crate::http::Request;
 use crate::model::Model;
 use crate::routing::RouteModel;
@@ -182,9 +183,9 @@ impl Unique {
     pub fn __ignore_route_of<P: Model + RouteModel, C>(
         self,
         _column: crate::model::Column<P, C>,
-        parameter: impl Into<String>,
+        parameter: Option<&str>,
     ) -> Self {
-        self.ignore_route::<P>(parameter)
+        self.ignore_route::<P>(parameter.unwrap_or(P::PARAMETER))
     }
 
     /// Finds the skipped row by this column, such as `uuid` or `slug`, instead of `id` or the user
@@ -224,10 +225,6 @@ impl Unique {
     pub fn __filter_route(mut self, condition: RouteCondition) -> Self {
         self.lookup.route_filters.push(condition);
         self
-    }
-
-    async fn check(&self, field: &Field<'_>) -> crate::Result<Option<Message>> {
-        self.taken(field).await.map_err(|error| error.at(self.lookup.declared))
     }
 
     async fn taken(&self, field: &Field<'_>) -> crate::Result<Option<Message>> {
@@ -297,10 +294,6 @@ impl Exists {
         self
     }
 
-    async fn check(&self, field: &Field<'_>) -> crate::Result<Option<Message>> {
-        self.missing(field).await.map_err(|error| error.at(self.0.declared))
-    }
-
     async fn missing(&self, field: &Field<'_>) -> crate::Result<Option<Message>> {
         let value = match self.0.value(field) {
             Some(Ok(value)) => value,
@@ -328,7 +321,7 @@ impl Lookup {
             connection,
             filters: Vec::new(),
             route_filters: Vec::new(),
-            bind: |value| crate::validation::typed::deserialize_value::<T>(value).map(Into::into),
+            bind: |value| value.deserialize::<T>().map(Into::into),
             declared: Location::caller(),
             message: None,
         }
@@ -338,9 +331,7 @@ impl Lookup {
         if let Some(raw) = field.value {
             return Some((self.bind)(raw));
         }
-        laravel_http::validation::__private::decoded_input_value(field)
-            .as_ref()
-            .map(self.bind)
+        field.decoded_input_value().as_ref().map(self.bind)
     }
 
     /// The conditions of the filters that read route parameters, for this request.
@@ -403,7 +394,7 @@ impl Lookup {
     }
 }
 
-/// A column cast to text, so an ID from the request matches integer, UUID, and text keys...
+/// A column cast to text, so an ID from the request matches integer, UUID, and text keys.
 fn text(driver: Driver, column: &str) -> Expr {
     let text = match driver {
         Driver::MySql | Driver::MariaDb => "char",
@@ -485,8 +476,9 @@ pub trait DatabaseRules {
     ///
     /// In a derive attribute, `unique(User::email, ignore = user)` calls
     /// [`ignore_user`](Unique::ignore_user), and `unique(Team::name, ignore = route("team"))`
-    /// calls [`ignore_route`](Unique::ignore_route) for the column's model. `ignore = user("uuid")`
-    /// also calls [`ignore_column`](Unique::ignore_column).
+    /// calls [`ignore_route`](Unique::ignore_route) for the column's model. `ignore = route` uses
+    /// the model's name in snake case, such as `{team}` for `Team`.
+    /// `ignore = user("uuid")` also calls [`ignore_column`](Unique::ignore_column).
     ///
     /// The constructor returns the [`Unique`] builder, which can skip a row and filter the rows
     /// the rule checks. To list the rule with other rules, pass the rules as a tuple.
@@ -643,20 +635,20 @@ where
 
 impl DatabaseRule for Unique {
     fn check<'a>(&'a self, field: &'a Field<'a>) -> BoxFuture<'a, crate::Result<Option<Message>>> {
-        Box::pin(self.check(field))
+        Box::pin(async move { self.taken(field).await.map_err(|error| error.at(self.lookup.declared)) })
     }
 }
 
 impl DatabaseRule for Exists {
     fn check<'a>(&'a self, field: &'a Field<'a>) -> BoxFuture<'a, crate::Result<Option<Message>>> {
-        Box::pin(self.check(field))
+        Box::pin(async move { self.missing(field).await.map_err(|error| error.at(self.0.declared)) })
     }
 }
 
 impl From<Unique> for Rule {
     fn from(mut rule: Unique) -> Self {
         let message = rule.lookup.message.take();
-        let rule = Self::__database(rule);
+        let rule = Self::database(rule);
         match message {
             Some(message) => rule.message(message),
             None => rule,
@@ -667,7 +659,7 @@ impl From<Unique> for Rule {
 impl From<Exists> for Rule {
     fn from(mut rule: Exists) -> Self {
         let message = rule.0.message.take();
-        let rule = Self::__database(rule);
+        let rule = Self::database(rule);
         match message {
             Some(message) => rule.message(message),
             None => rule,

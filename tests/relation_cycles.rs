@@ -2,7 +2,9 @@
 //! and without a join row), must compile well within rustc's default recursion limit. When
 //! normalizing a relation's item type proves `Send` or `Sync` of the related model, each
 //! `belongs_to_many` in the cycle nests another walk of it, and compile time grows exponentially
-//! (#545). This crate halves the limit, so that regression fails here first.
+//! (#545). When proving a relation field `Send` or `Sync` walks the related model's own fields,
+//! every model reachable through relations is walked, so a long enough chain of plain `belongs_to`
+//! / `has_many` overflows too. This crate halves the limit, so these regressions fail here first.
 
 #![recursion_limit = "64"]
 
@@ -118,6 +120,8 @@ pub struct M6 {
     pub m5: BelongsTo<M5>,
     #[has_many(foreign_key = "m6_id")]
     pub m7s: HasMany<M7>,
+    #[has_many(foreign_key = "m6_id")]
+    pub m8s: HasMany<M8>,
 }
 
 #[model]
@@ -129,6 +133,64 @@ pub struct M7 {
     pub m6_id: i64,
     #[belongs_to]
     pub m6: BelongsTo<M6>,
+    #[has_many(foreign_key = "m7_id")]
+    pub m8s: HasMany<M8>,
+    #[has_many(foreign_key = "m7_id")]
+    pub m9s: HasMany<M9>,
+}
+
+#[model]
+pub struct M8 {
+    pub id: i64,
+    pub m6_id: i64,
+    #[belongs_to]
+    pub m6: BelongsTo<M6>,
+    pub m7_id: i64,
+    #[belongs_to]
+    pub m7: BelongsTo<M7>,
+    #[has_many(foreign_key = "m8_id")]
+    pub m9s: HasMany<M9>,
+    #[has_many(foreign_key = "m8_id")]
+    pub m10s: HasMany<M10>,
+}
+
+#[model]
+pub struct M9 {
+    pub id: i64,
+    pub m7_id: i64,
+    #[belongs_to]
+    pub m7: BelongsTo<M7>,
+    pub m8_id: i64,
+    #[belongs_to]
+    pub m8: BelongsTo<M8>,
+    #[has_many(foreign_key = "m9_id")]
+    pub m10s: HasMany<M10>,
+    #[has_many(foreign_key = "m9_id")]
+    pub m11s: HasMany<M11>,
+}
+
+#[model]
+pub struct M10 {
+    pub id: i64,
+    pub m8_id: i64,
+    #[belongs_to]
+    pub m8: BelongsTo<M8>,
+    pub m9_id: i64,
+    #[belongs_to]
+    pub m9: BelongsTo<M9>,
+    #[has_many(foreign_key = "m10_id")]
+    pub m11s: HasMany<M11>,
+}
+
+#[model]
+pub struct M11 {
+    pub id: i64,
+    pub m9_id: i64,
+    #[belongs_to]
+    pub m9: BelongsTo<M9>,
+    pub m10_id: i64,
+    #[belongs_to]
+    pub m10: BelongsTo<M10>,
 }
 
 #[test]
@@ -136,5 +198,5 @@ fn models_in_a_relation_cycle_are_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
 
     assert_send_sync::<M0>();
-    assert_send_sync::<M7>();
+    assert_send_sync::<M11>();
 }

@@ -1782,7 +1782,7 @@ async fn boot_hooks_may_resolve_from_the_context() {
 }
 
 #[tokio::test]
-#[should_panic(expected = "the application failed to boot")]
+#[should_panic(expected = "booting `core::container::FailsToBoot` failed")]
 async fn test_requests_panic_when_booting_fails() {
     app(|providers| {
         providers.add(FailsToBoot);
@@ -2037,4 +2037,157 @@ fn a_build_its_runtime_cancelled_is_tried_again_by_the_next_resolution() {
         );
     }));
     assert_eq!(builds.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn package_builders_collect_registrations_from_providers_and_with_services() {
+    #[derive(Default)]
+    struct HealthChecks(Vec<&'static str>);
+
+    trait RegistersHealthChecks {
+        fn health_checks(&mut self) -> &mut HealthChecks;
+    }
+
+    impl RegistersHealthChecks for Registrar {
+        fn health_checks(&mut self) -> &mut HealthChecks {
+            self.builder()
+        }
+    }
+
+    struct HealthServiceProvider;
+    impl ServiceProvider for HealthServiceProvider {
+        fn register(&self, app: &mut Registrar) {
+            app.health_checks();
+            app.routing().routes(|route| {
+                route.get(
+                    "/health",
+                    |checks: Inject<HealthChecks>| async move { checks.0.join(",") },
+                );
+            });
+        }
+    }
+
+    struct QueueServiceProvider;
+    impl ServiceProvider for QueueServiceProvider {
+        fn register(&self, app: &mut Registrar) {
+            app.health_checks().0.push("queue");
+        }
+    }
+
+    // Touching the builder in the owning provider binds an empty default when nothing adds to it...
+    let empty = Application::configure()
+        .replace_env(Env::default())
+        .with_config(testing)
+        .with_providers(|providers| {
+            providers.add(HealthServiceProvider);
+        })
+        .create();
+    assert_eq!(empty.get("/health").await.assert_ok().text(), "");
+
+    // Providers and `with_services` append to the same builder, which handlers inject...
+    let populated = Application::configure()
+        .replace_env(Env::default())
+        .with_config(testing)
+        .with_providers(|providers| {
+            providers.add(HealthServiceProvider);
+            providers.add(QueueServiceProvider);
+        })
+        .with_services(|app| {
+            app.health_checks().0.push("disk");
+        })
+        .create();
+    assert_eq!(populated.get("/health").await.assert_ok().text(), "queue,disk");
+}
+
+#[tokio::test]
+async fn explicit_service_bindings_in_with_services_replace_package_builders() {
+    #[derive(Default)]
+    struct Checks(Vec<&'static str>);
+
+    struct Package;
+    impl ServiceProvider for Package {
+        fn register(&self, app: &mut Registrar) {
+            app.builder::<Checks>().0.push("package");
+        }
+    }
+
+    let replaced_with_instance = Application::configure()
+        .replace_env(Env::default())
+        .with_providers(|providers| {
+            providers.add(Package);
+        })
+        .with_services(|app| {
+            app.instance(Checks(vec!["instance"]));
+        })
+        .create();
+    assert_eq!(replaced_with_instance.resolve::<Checks>().await.0, ["instance"]);
+
+    let replaced_with_singleton = Application::configure()
+        .replace_env(Env::default())
+        .with_providers(|providers| {
+            providers.add(Package);
+        })
+        .with_services(|app| {
+            app.singleton(|_| async { Ok(Checks(vec!["singleton"])) });
+        })
+        .create();
+    assert_eq!(replaced_with_singleton.resolve::<Checks>().await.0, ["singleton"]);
+}
+
+#[tokio::test]
+async fn duplicate_and_cyclic_service_providers_are_deduplicated_during_expansion() {
+    use laravel::foundation::Providers;
+
+    struct Shared(Arc<AtomicUsize>);
+    impl ServiceProvider for Shared {
+        fn register(&self, app: &mut Registrar) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            app.routing().routes(|route| {
+                route.get("/shared", || async { "ok" });
+            });
+        }
+    }
+
+    struct First(Arc<AtomicUsize>);
+    impl ServiceProvider for First {
+        fn providers(&self, providers: &mut Providers) {
+            providers.add(Shared(Arc::clone(&self.0)));
+        }
+    }
+
+    struct Second(Arc<AtomicUsize>);
+    impl ServiceProvider for Second {
+        fn providers(&self, providers: &mut Providers) {
+            providers.add(Shared(Arc::clone(&self.0)));
+        }
+    }
+
+    struct CycleA;
+    struct CycleB;
+    impl ServiceProvider for CycleA {
+        fn providers(&self, providers: &mut Providers) {
+            providers.add(CycleB);
+        }
+    }
+    impl ServiceProvider for CycleB {
+        fn providers(&self, providers: &mut Providers) {
+            providers.add(CycleA);
+        }
+    }
+
+    let registrations = Arc::new(AtomicUsize::new(0));
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(testing)
+        .with_providers(|providers| {
+            providers.add(First(Arc::clone(&registrations)));
+            providers.add(Second(Arc::clone(&registrations)));
+            providers.add(Shared(Arc::clone(&registrations)));
+            providers.add(CycleA);
+        })
+        .create();
+
+    assert_eq!(registrations.load(Ordering::SeqCst), 1);
+    assert_eq!(app.providers().names().len(), 5);
+    assert_eq!(app.get("/shared").await.assert_ok().text(), "ok");
 }

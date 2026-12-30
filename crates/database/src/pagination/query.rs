@@ -2,7 +2,7 @@
 //! [`db::table`](crate::db::table).
 
 use super::{CursorPaginator, Paginate, Paginator, SimplePaginator};
-use crate::db::{Builder, FromRow, read};
+use crate::db::{Builder, FromRow, Row, read};
 
 impl Builder {
     /// Count the matching rows, then fetch the requested page of `per_page` rows and map each row
@@ -98,11 +98,11 @@ impl Builder {
     pub fn cursor_paginate<T: FromRow + Send + 'static>(&self, per_page: u64) -> Paginate<CursorPaginator<T>> {
         let query = self.clone().called_at(self.call_site());
         let connection = self.connection_name();
-        super::cursor_paginate(
-            query,
-            per_page,
-            |page| Box::pin(page.into_query().select()),
-            move |rows| Box::pin(async move { rows.iter().map(|row| read(row, connection.as_ref())).collect() }),
-        )
+        super::cursor_paginate(query, per_page, move |page| {
+            let map = move |rows: Vec<Row>| {
+                std::future::ready(rows.iter().map(|row| read(row, connection.as_ref())).collect())
+            };
+            Ok((page, map))
+        })
     }
 }

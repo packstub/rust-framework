@@ -135,38 +135,34 @@ async fn payload(email: &Email) -> Result<Value> {
         "from": email.from().to_string(),
         "to": addresses(email.to()),
     });
-    let fields = body.as_object_mut().expect("the payload is an object");
 
     for (field, list) in [("cc", email.cc()), ("bcc", email.bcc()), ("reply_to", email.reply_to())] {
         if !list.is_empty() {
-            fields.insert(field.into(), addresses(list).into());
+            body[field] = addresses(list).into();
         }
     }
+
     if !email.subject().is_empty() {
-        fields.insert("subject".into(), email.subject().into());
+        body["subject"] = email.subject().into();
     }
     if let Some(html) = email.html() {
-        fields.insert("html".into(), html.into());
+        body["html"] = html.into();
     }
     if let Some(text) = email.text() {
-        fields.insert("text".into(), text.into());
+        body["text"] = text.into();
     }
+
     if !email.headers().is_empty() {
-        let headers: Map<String, Value> = email
-            .headers()
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone().into()))
-            .collect();
-        fields.insert("headers".into(), headers.into());
+        body["headers"] = email.headers().iter().cloned().collect();
     }
     if !email.tags().is_empty() {
-        let tags: Vec<Value> = email
+        body["tags"] = email
             .tags()
             .iter()
             .map(|(name, value)| json!({ "name": name, "value": value }))
             .collect();
-        fields.insert("tags".into(), tags.into());
     }
+
     if !email.attachments().is_empty() {
         let mut attachments = Vec::with_capacity(email.attachments().len());
         for attachment in email.attachments() {
@@ -174,17 +170,16 @@ async fn payload(email: &Email) -> Result<Value> {
                 "filename": attachment.file_name(),
                 "content_type": attachment.mime_type(),
             });
-            let entry_fields = entry.as_object_mut().expect("the attachment is an object");
             match attachment.url() {
-                Some(url) => entry_fields.insert("path".into(), url.into()),
-                None => entry_fields.insert("content".into(), STANDARD.encode(attachment.bytes().await?).into()),
-            };
+                Some(url) => entry["path"] = url.into(),
+                None => entry["content"] = STANDARD.encode(attachment.bytes().await?).into(),
+            }
             if let Some(content_id) = attachment.content_id() {
-                entry_fields.insert("content_id".into(), content_id.into());
+                entry["content_id"] = content_id.into();
             }
             attachments.push(entry);
         }
-        fields.insert("attachments".into(), attachments.into());
+        body["attachments"] = attachments.into();
     }
 
     if let Some(template) = email.option::<Template>()? {
@@ -193,17 +188,17 @@ async fn payload(email: &Email) -> Result<Value> {
                 "a Resend template supplies the email's body, so the message can't set `html` or `text`",
             ));
         }
-        fields.insert("template".into(), serde_json::to_value(template)?);
+        body["template"] = serde_json::to_value(template)?;
     }
     if let Some(topic) = email.option::<Topic>()? {
-        fields.insert("topic_id".into(), topic.id.into());
+        body["topic_id"] = topic.id.into();
     }
 
     Ok(body)
 }
 
 /// Resend's error, with the response as its source so a queued email can tell a rejection from
-/// an outage...
+/// an outage.
 fn rejection(response: client::Response) -> Error {
     let message = response
         .json::<Value>()

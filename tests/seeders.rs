@@ -313,7 +313,7 @@ fn seed_once_seeds_each_test_database_once_and_tests_roll_back_only_their_own_ro
     })?;
 
     assert_eq!(BASE_RUNS.load(Ordering::SeqCst), 1);
-    // This crate's tests compile with `cfg(test)`, as an application's unit tests do.
+    // This crate's tests compile with `cfg(test)`, as an application's unit tests do...
     assert_eq!(
         sqlite_files(&root),
         ["database_unit_1.sqlite", "database_unit_base_1.sqlite"]
@@ -339,7 +339,7 @@ fn seed_runs_in_each_tests_transaction() -> laravel::Result<()> {
 fn seeding_a_test_keeps_a_large_seeder_off_the_stack() -> laravel::Result<()> {
     let root = TempDir::new("seed-large");
 
-    // A test thread's stack is 2 MiB, unless `RUST_MIN_STACK` raises it.
+    // A test thread's stack is 2 MiB, unless `RUST_MIN_STACK` raises it...
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(move || {
@@ -471,7 +471,7 @@ fn postgres_seed_once(seed: impl Fn(ApplicationBuilder) -> ApplicationBuilder) -
             .resolve::<DatabaseManager>()
             .await
             .default_connection()?
-            .query(laravel::db::sqlx::AssertSqlSafe(sql))
+            .query(laravel::db::AssertSqlSafe(sql))
             .statement()
             .await?;
         Ok(())

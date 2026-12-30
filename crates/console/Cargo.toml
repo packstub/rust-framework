@@ -19,6 +19,7 @@ doc = false
 [features]
 
 [dependencies]
+laravel_cache.workspace = true
 laravel_core.workspace = true
 clap.workspace = true
 cliclack.workspace = true
@@ -31,6 +32,7 @@ indexmap.workspace = true
 inventory.workspace = true
 log.workspace = true
 laravel-rust-macros.workspace = true
+shlex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

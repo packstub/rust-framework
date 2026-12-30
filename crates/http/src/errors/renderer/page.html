@@ -4,8 +4,8 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <title>{title}</title>
-    <style>{upstream_style}</style>
-    <style>{style}</style>
+    <style{nonce}>{upstream_style}</style>
+    <style{nonce}>{style}</style>
 </head>
 <body>
 <div class="laravel-error debug font-sans antialiased bg-neutral-50 dark:bg-neutral-900 dark:text-white scheme-light-dark">
@@ -55,6 +55,6 @@
         <div class="separator border-t border-dashed border-neutral-300 dark:border-white/[9%]"></div>
     </main>
 </div>
-<script>{script}</script>
+<script{nonce}>{script}</script>
 </body>
 </html>

@@ -237,13 +237,14 @@ async fn registered_drivers_keep_and_hand_out_jobs_for_the_worker() {
     assert_eq!(sizes, None, "a driver that doesn't count its jobs says so");
 }
 
-struct PollingDriver;
+struct PollingDriver(Arc<tokio::sync::Notify>);
 
 impl Driver for PollingDriver {
     type Job = MemoryJob;
 
     async fn push(&self, _queue: &str, _payload: String, _delay: Duration) -> laravel::Result<()> {
-        Ok(())
+        self.0.notify_one();
+        std::future::pending().await
     }
 
     async fn reserve(&self, _queues: &[String]) -> laravel::Result<Option<MemoryJob>> {
@@ -255,9 +256,8 @@ impl Driver for PollingDriver {
     }
 }
 
-#[tokio::test]
-async fn stopping_the_worker_cancels_a_reserve_that_is_waiting_for_a_job() {
-    let app = Application::configure()
+fn polling_application() -> Application {
+    Application::configure()
         .replace_env(Env::default())
         .with_config(|config, _| {
             config.queue.default = "polling".into();
@@ -267,10 +267,63 @@ async fn stopping_the_worker_cancels_a_reserve_that_is_waiting_for_a_job() {
                 .add_connection("polling", ConnectionConfig::custom("polling"));
         })
         .with_services(|app| {
-            app.queue()
-                .extend("polling", |_app, _definition| async { Ok(PollingDriver) });
+            app.instance(tokio::sync::Notify::new());
+            app.instance(Records::default());
+            app.queue().extend("polling", |app, _definition| async move {
+                Ok(PollingDriver(app.resolve().await?))
+            });
         })
-        .create();
+        .create()
+}
+
+#[derive(Queueable)]
+struct Rebuild {
+    wait: bool,
+}
+
+#[job(unique)]
+impl Rebuild {
+    async fn handle(self, started: Inject<tokio::sync::Notify>, records: Inject<Records>) {
+        if self.wait {
+            started.notify_one();
+            std::future::pending::<()>().await;
+        }
+        records.push("rebuilt");
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_unique_dispatch_during_push_or_inline_execution_releases_its_lock() {
+    for connection in ["polling", "sync"] {
+        let app = polling_application();
+        let started = app.resolve::<tokio::sync::Notify>().await;
+        let rebuild = || app.scope(async || Rebuild { wait: false }.dispatch().on_connection("sync").await);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let dispatch = app.scope(async || Rebuild { wait: true }.dispatch().on_connection(connection).await);
+            tokio::select! {
+                result = dispatch => panic!("the dispatch should still be waiting: {result:?}"),
+                () = async {
+                    started.notified().await;
+                    rebuild().await.unwrap();
+                    assert!(records(&app).await.is_empty(), "the active dispatch holds its lock");
+                } => {}
+            }
+
+            while records(&app).await.is_empty() {
+                rebuild().await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the cancelled dispatch should release its lock");
+        assert_eq!(records(&app).await, ["rebuilt"]);
+    }
+}
+
+#[tokio::test]
+async fn stopping_the_worker_cancels_a_reserve_that_is_waiting_for_a_job() {
+    let app = polling_application();
 
     let result = tokio::time::timeout(
         Duration::from_secs(10),
@@ -333,7 +386,7 @@ mod sqs {
             .behavior_version(BehaviorVersion::latest())
             .http_client(
                 aws_smithy_http_client::Builder::new()
-                    .tls_provider(Provider::Rustls(CryptoMode::Ring))
+                    .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
                     .build_https(),
             )
             .region(Region::new("us-east-1"))
@@ -679,7 +732,7 @@ mod sqs {
             "the job due in an hour waits for another 15 minutes"
         );
 
-        app.command("queue:clear").await.assert_successful();
+        app.command("queue:clear --force").await.assert_successful();
         assert_eq!(
             count(&client, &url, QueueAttributeName::ApproximateNumberOfMessagesDelayed).await,
             0
@@ -771,6 +824,50 @@ mod sqs {
             count(&client, &url, QueueAttributeName::ApproximateNumberOfMessagesNotVisible).await,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn overflow_payloads_survive_the_delay_and_sqs_retention_period() {
+        use axum::http::HeaderMap;
+        use serde_json::{Value, json};
+
+        let message = Arc::new(Mutex::new(None));
+        let server = axum::Router::new().fallback(move |headers: HeaderMap, body: String| {
+            let message = Arc::clone(&message);
+            async move {
+                let mut message = message.lock().unwrap();
+                match headers["x-amz-target"].to_str().unwrap() {
+                    "AmazonSQS.SendMessage" => {
+                        let request: Value = serde_json::from_str(&body).unwrap();
+                        *message = Some(request["MessageBody"].clone());
+                        axum::Json(json!({"MessageId": "1"}))
+                    }
+                    "AmazonSQS.ReceiveMessage" if let Some(body) = message.take() => {
+                        axum::Json(json!({"Messages": [{"Body": body, "ReceiptHandle": "1"}]}))
+                    }
+                    _ => axum::Json(json!({})),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+        let directory = crate::support::TempDir::new("queue-sqs-delayed-overflow");
+        let sqs = SqsQueue::new()
+            .region("us-east-1")
+            .credentials("test", "test")
+            .prefix(&endpoint)
+            .endpoint(endpoint)
+            .overflow(SqsOverflow::new().always());
+        let app = application(&directory, sqs.into()).await;
+        app.scope(async || Flaky { id: 7, failures: 0 }.dispatch().delay(15.days()).await)
+            .await
+            .unwrap();
+
+        app.travel(28.days());
+        work(&app, "").await.assert_successful();
+        assert_eq!(records(&app).await, ["flaky 7 ran as attempt 1"]);
     }
 
     #[tokio::test]

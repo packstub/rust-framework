@@ -1,5 +1,5 @@
 use crate::wasm::Instant;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -324,7 +324,7 @@ impl Store for MemoryStore {
 
     async fn overdue(&self, now: Timestamp) -> Result<Vec<RunRecord>> {
         let state = self.state();
-        let resumed: Vec<RunId> = state
+        let resumed: HashSet<RunId> = state
             .owners
             .iter()
             .filter(|(token, (run, number))| number.is_some_and(|number| state.has_arrived(*run, token, number)))
@@ -348,17 +348,17 @@ impl Store for MemoryStore {
 
     async fn prune(&self, before: Timestamp) -> Result<u64> {
         let mut state = self.state();
-        let finished: Vec<RunId> = state
+        let finished: HashSet<RunId> = state
             .runs
             .values()
             .filter(|kept| kept.run.status.has_ended())
             .filter(|kept| kept.run.finished_at.is_some_and(|finished_at| finished_at < before))
             .map(|kept| kept.run.id)
             .collect();
-        for id in &finished {
-            state.runs.remove(id);
-            state.release_tokens(*id);
-            state.values.retain(|(run, _), _| run != id);
+        if !finished.is_empty() {
+            state.runs.retain(|id, _| !finished.contains(id));
+            state.owners.retain(|_, (owner, _)| !finished.contains(owner));
+            state.values.retain(|(run, _), _| !finished.contains(run));
         }
 
         Ok(finished.len() as u64)

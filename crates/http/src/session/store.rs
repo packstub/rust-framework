@@ -385,7 +385,7 @@ impl SessionStore for MemoryStore {
     }
 }
 
-pub trait ErasedStore: Send + Sync {
+pub(super) trait ErasedStore: Send + Sync {
     fn read<'a>(&'a self, id: &'a str, lifetime: Duration) -> BoxFuture<'a, Result<Option<String>>>;
     fn write<'a>(
         &'a self,
@@ -466,7 +466,7 @@ mod tests {
         assert!(store.read("kept", HOUR).await.unwrap().is_some());
 
         store.collect_garbage(Duration::ZERO).await.unwrap();
-        assert!(store.sessions().is_empty());
+        assert_eq!(store.read("kept", HOUR).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -490,9 +490,10 @@ mod tests {
 
         store.destroy_others(&7.into(), "current").await.unwrap();
 
-        let mut kept: Vec<_> = store.sessions().keys().cloned().collect();
-        kept.sort();
-        assert_eq!(kept, ["current", "guest", "someone"]);
+        assert_eq!(store.read("other", HOUR).await.unwrap(), None);
+        for id in ["current", "someone", "guest"] {
+            assert!(store.read(id, HOUR).await.unwrap().is_some(), "missing session `{id}`");
+        }
     }
 
     #[tokio::test]

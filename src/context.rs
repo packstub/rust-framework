@@ -12,6 +12,7 @@
 //! - [`once`](crate::once()) and [`once_for`] memoize a value for as long as the context lasts.
 //! - [`add`] and its siblings attach values to the context. Every log line written in the
 //!   context carries the values you [`add`].
+//! - [`on_finish`] and [`on_finish_for`] register async callbacks to run when the context finishes.
 //!
 //! A task spawned with `tokio::spawn` has no context, so helpers in it panic.
 //! Spawn it with [`task::spawn`](crate::task::spawn), or wrap its future in
@@ -22,5 +23,6 @@
 pub(crate) use laravel_core::context::*;
 #[doc(inline)]
 pub use laravel_core::context::{
-    Context, add, add_hidden, all, forget, forget_hidden, get, get_hidden, has, once, once_for,
+    Context, add, add_hidden, all, forget, forget_hidden, get, get_hidden, has, on_finish, on_finish_for, once,
+    once_for,
 };

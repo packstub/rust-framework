@@ -30,8 +30,6 @@ pub(super) struct Subscription {
     pub(super) auth: Option<String>,
     /// The presence member, as the JSON the signature covers.
     pub(super) channel_data: Option<String>,
-    /// `channel_data`, decoded.
-    pub(super) data: Map<String, Value>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -80,17 +78,11 @@ impl Message {
                 let channel = string(data, "channel")?.ok_or(PusherError::InvalidMessage)?;
                 let auth = string(data, "auth")?;
                 let channel_data = string(data, "channel_data")?;
-                let member = match channel_data.as_deref().map(serde_json::from_str) {
-                    None => Map::new(),
-                    Some(Ok(Value::Object(member))) => member,
-                    Some(_) => return Err(PusherError::InvalidMessage),
-                };
 
                 Ok(Self::Subscribe(Subscription {
                     channel,
                     auth,
                     channel_data,
-                    data: member,
                 }))
             }
             "unsubscribe" => Ok(Self::Unsubscribe {
@@ -153,7 +145,6 @@ mod tests {
                 channel: "presence-team.1".into(),
                 auth: Some("key:abc".into()),
                 channel_data: Some("{\"user_id\":1}".into()),
-                data: Map::from_iter([("user_id".to_owned(), json!(1))]),
             }))
         );
     }
@@ -178,7 +169,7 @@ mod tests {
             json!({ "data": {} }),
             json!({ "event": "pusher:subscribe" }),
             json!({ "event": "pusher:subscribe", "data": { "channel": 5 } }),
-            json!({ "event": "pusher:subscribe", "data": { "channel": "presence-a", "channel_data": "nope" } }),
+            json!({ "event": "pusher:subscribe", "data": { "channel": "presence-a", "channel_data": 5 } }),
             json!({ "event": "pusher:unknown" }),
             json!({ "event": "client-typing" }),
             json!({ "event": "client-typing", "channel": "private-a", "data": 5 }),

@@ -1,14 +1,12 @@
 //! Tests of `mail::pending` that need an application.
-use crate::mail::pending::Deliver;
-
-use crate::mail::Email;
-use crate::queue::delivery;
 
 use crate::config::Env;
 use crate::config::mail::Resend;
 use crate::crypt::{Cipher, Encrypter};
 use crate::http::client;
 use crate::mail::Message;
+use crate::mail::pending::{self, Deliver};
+use crate::queue::delivery;
 
 fn app() -> crate::Application {
     crate::Application::configure()
@@ -37,7 +35,7 @@ async fn queued_email_is_encrypted_in_the_job_payload() {
             assert_eq!((pushed.len(), pushed[0].queue()), (1, "mail"));
             let job = pushed[0].job();
             assert!(!serde_json::to_string(job).unwrap().contains("913642"));
-            let email = Email::decrypt(&job.email).unwrap();
+            let email = pending::decrypt(&job.email).unwrap();
             assert_eq!(
                 (job.mailer.as_str(), email.subject()),
                 ("resend", "Your sign-in code is 913642")

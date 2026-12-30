@@ -1,6 +1,4 @@
-use std::sync::{Arc, Mutex};
-
-use crate::support::on_each_database;
+use crate::support::{on_each_database, statements};
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
 use laravel::model::{
@@ -134,7 +132,7 @@ pub struct Image {
 /// A form's type and key fields, which name one model of `Commentable`.
 #[derive(serde::Deserialize, laravel::validation::Validate)]
 pub struct Target {
-    #[validate(one_of("post", "clip"))]
+    #[validate(one_of(["post", "clip"]))]
     pub commentable_type: String,
     pub commentable_id: i64,
 }
@@ -307,26 +305,6 @@ async fn orphan() -> laravel::Result<()> {
     Ok(())
 }
 
-/// The SQL of every query that runs while `run` does.
-async fn statements<T>(run: impl AsyncFnOnce() -> laravel::Result<T>) -> laravel::Result<(T, Vec<String>)> {
-    let statements = Arc::new(Mutex::new(Vec::new()));
-    let listening = Arc::new(Mutex::new(true));
-    db::listen({
-        let statements = Arc::clone(&statements);
-        let listening = Arc::clone(&listening);
-        move |query| {
-            if *listening.lock().unwrap() {
-                statements.lock().unwrap().push(query.sql.clone());
-            }
-        }
-    });
-    let result = run().await?;
-    *listening.lock().unwrap() = false;
-    let statements = statements.lock().unwrap().clone();
-
-    Ok((result, statements))
-}
-
 /// Each comment's body with what its `commentable` holds.
 fn targets(comments: &[Comment]) -> Vec<(&str, String)> {
     comments
@@ -381,6 +359,38 @@ async fn a_morph_to_loads_each_type_with_one_query_and_each_types_own_relations(
             .collect();
         assert_eq!(posts, [Some("One"), None], "a NULL morph loads as `None`");
 
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn load_missing_groups_preloaded_morph_targets_by_connection() -> laravel::Result<()> {
+    let mut connection = ConnectionConfig::new("sqlite::memory:");
+    connection.max_connections = 1;
+    let app = app(connection.clone());
+    app.scope(async || {
+        seed().await?;
+        db::manager().add_connection("directory", connection);
+        db::using_connection("directory", async {
+            seed().await?;
+            db::table("users").update(db::values! { name: "Directory" }).await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+        let comment = Comment::find_or_fail(1).await?;
+        let mut comments = [comment.clone(), comment];
+        comments[0].load(Comment::commentable).await?;
+        comments[1]
+            .load(Comment::commentable.query::<Post>(|q| q.connection("directory")))
+            .await?;
+        comments
+            .load_missing(Comment::commentable.morph_with(Post::user))
+            .await?;
+        let loaded = targets(&comments);
+        assert_eq!(loaded[0].1, "post One by Taylor");
+        assert_eq!(loaded[1].1, "post One by Directory");
         Ok(())
     })
     .await
@@ -473,7 +483,7 @@ async fn doesnt_have_where_through_one_type_keeps_parents_that_miss_the_conditio
         assert_eq!(
             bodies(&elsewhere),
             ["c", "orphan"],
-            "as `whereDoesntHaveMorph` does, it keeps post comments only, so video 1's isn't one"
+            "keeps post comments only, so video 1's isn't one"
         );
 
         let unpinned = Post::query()
@@ -528,7 +538,7 @@ async fn query_updates_set_morph_columns_and_reach_rows_through_join_rows(app: A
     .await
 }
 
-async fn has_where_through_one_type_filters_as_where_has_morph_does(app: Application) -> laravel::Result<()> {
+async fn has_where_through_one_type_filters_by_the_morph_type_and_condition(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         seed().await?;
         orphan().await?;
@@ -563,7 +573,7 @@ async fn has_where_through_one_type_filters_as_where_has_morph_does(app: Applica
         assert_eq!(
             bodies(&orphaned_posts),
             ["orphan"],
-            "as `whereDoesntHaveMorph` does, it keeps only post comments, so video 1's isn't one"
+            "keeps only post comments, so video 1's isn't one"
         );
 
         let video = Video::find_or_fail(1).await?;
@@ -1176,7 +1186,7 @@ on_each_database! {
     a_morph_to_loads_each_type_with_one_query_and_each_types_own_relations => "laravel_morphs_load",
     repeated_and_missing_loads_of_a_morph_to_keep_each_types_relations => "laravel_morphs_reload",
     morph_many_and_morph_one_read_only_the_rows_of_the_parents_type => "laravel_morphs_many",
-    has_where_through_one_type_filters_as_where_has_morph_does => "laravel_morphs_has",
+    has_where_through_one_type_filters_by_the_morph_type_and_condition => "laravel_morphs_has",
     doesnt_have_where_through_one_type_keeps_parents_that_miss_the_condition => "laravel_morphs_doesnt_have",
     query_updates_set_morph_columns_and_reach_rows_through_join_rows => "laravel_morphs_query_updates",
     writes_store_the_morph_name_and_key => "laravel_morphs_writes",

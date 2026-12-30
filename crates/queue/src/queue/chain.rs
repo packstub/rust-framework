@@ -12,11 +12,12 @@ use super::batch::{BatchId, BatchSpec};
 use super::callback::{ChainCatch, EncodedCallback, Point};
 use super::dispatch::{own_queue, send};
 use super::fake::Dispatched;
-use super::payload::Payload;
+use super::payload::{Payload, Unique};
 use super::queueable::ModelRows;
 use super::{Job, JobId, QueueManager};
 use crate::context::{Context, Internals, Values};
 use crate::time::Moment;
+use crate::time::MomentInternals as _;
 use crate::{Error, Result};
 
 /// A job encoded for its payload, with its ID, name, and data.
@@ -31,6 +32,8 @@ pub struct EncodedJob {
     pub(crate) data: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) debounce_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unique: Option<Box<Unique>>,
     #[serde(skip)]
     pub(crate) dispatched: Dispatched,
 }
@@ -55,7 +58,15 @@ impl EncodedJob {
     ///
     /// Fails when encoding the job fails.
     pub fn from_ref<J: Job>(job: &J) -> Result<Self> {
-        let debounce_id = J::options().debounce_for.map(|_| job.debounce_id());
+        let options = J::options();
+        let debounce_id = options.debounce_for.map(|_| job.debounce_id());
+        let unique = options.unique_for.map(|ttl| {
+            Box::new(Unique {
+                id: job.unique_id(),
+                ttl: ttl.into(),
+                owner: None,
+            })
+        });
         let mut rows = ModelRows::new();
         let data = super::queueable::store("job", J::NAME, job, &mut rows)?;
 
@@ -64,6 +75,7 @@ impl EncodedJob {
             job: J::NAME.to_owned(),
             data,
             debounce_id,
+            unique,
             dispatched: Dispatched::new(rows),
         })
     }
@@ -117,44 +129,40 @@ impl Link {
 ///     .await?;
 /// # Ok(()) }
 /// ```
-pub trait IntoJobs<Kind = ()>: sealed::Sealed<Kind> {
-    /// Encode the jobs, in order.
-    #[doc(hidden)]
-    fn into_links(self) -> Result<Vec<Link>>;
-}
+pub trait IntoJobs<Kind = ()>: sealed::Sealed<Kind> {}
 
-impl<J: Job> sealed::Sealed for J {}
-
-impl<J: Job> IntoJobs for J {
+impl<J: Job> sealed::Sealed for J {
     fn into_links(self) -> Result<Vec<Link>> {
         Ok(vec![Link::new(self)?])
     }
 }
+
+impl<J: Job> IntoJobs for J {}
 
 /// Distinguishes iterable inputs from single jobs during type inference.
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum Iterable {}
 
-impl<I: IntoIterator<Item: Job>> sealed::Sealed<Iterable> for I {}
-
-impl<I: IntoIterator<Item: Job>> IntoJobs<Iterable> for I {
+impl<I: IntoIterator<Item: Job>> sealed::Sealed<Iterable> for I {
     fn into_links(self) -> Result<Vec<Link>> {
         self.into_iter().map(Link::new).collect()
     }
 }
 
+impl<I: IntoIterator<Item: Job>> IntoJobs<Iterable> for I {}
+
 macro_rules! tuple_jobs {
     ($($name:ident),+) => {
-        impl<$($name: Job),+> sealed::Sealed for ($($name,)+) {}
-
-        impl<$($name: Job),+> IntoJobs for ($($name,)+) {
+        impl<$($name: Job),+> sealed::Sealed for ($($name,)+) {
             #[expect(non_snake_case, reason = "the bindings reuse the type parameters' names")]
             fn into_links(self) -> Result<Vec<Link>> {
                 let ($($name,)+) = self;
                 Ok(vec![$(Link::new($name)?),+])
             }
         }
+
+        impl<$($name: Job),+> IntoJobs for ($($name,)+) {}
     };
 }
 
@@ -172,7 +180,11 @@ tuple_jobs!(A, B, C, D, E, F, G, H, I, K, L);
 tuple_jobs!(A, B, C, D, E, F, G, H, I, K, L, M);
 
 pub(super) mod sealed {
-    pub trait Sealed<Kind = ()> {}
+    use super::{Link, Result};
+
+    pub trait Sealed<Kind = ()> {
+        fn into_links(self) -> Result<Vec<Link>>;
+    }
 }
 
 /// The rest of a job's chain, kept in the job's payload.
@@ -204,13 +216,13 @@ impl Chain {
         values: &Values,
         delay: Option<Duration>,
         member_of: Option<BatchId>,
-    ) -> Result<JobId> {
+    ) -> Result<Option<JobId>> {
         let manager = QueueManager::of(context.services());
         let (payload, connection, queue) = self.into_payload(&manager, job, values, member_of)?;
         let id = payload.id;
 
-        send(manager, payload, connection, queue, delay).await?;
-        Ok(id)
+        let pushed = send(manager, payload, connection, queue, delay).await?;
+        Ok(pushed.then_some(id))
     }
 
     fn into_payload(
@@ -223,6 +235,10 @@ impl Chain {
         let (connection, queue) = self.route(manager, &job.job)?;
         let mut payload = Payload::new(job, values);
         payload.batch = member_of;
+        // A batch counts every member, so dropping a duplicate would leave it waiting forever...
+        if member_of.is_some() {
+            payload.unique = None;
+        }
         payload.chain = self;
 
         Ok((payload, connection, queue))
@@ -304,8 +320,9 @@ pub enum ChainDispatched {
 
 /// A chain of jobs on its way to the queue.
 ///
-/// Await the chain to dispatch its first step. Awaiting returns a [`ChainDispatched`] for that
-/// step. The errors and panics of awaiting are listed on [`queue::chain`](super::chain).
+/// Await the chain to dispatch its first step. Awaiting returns `Some(ChainDispatched)` for that
+/// step, or `None` when the first job is unique and another dispatch already holds its lock. The
+/// errors and panics of awaiting are listed on [`queue::chain`](super::chain).
 ///
 /// The queue dispatches each job once the job before it succeeds or deletes itself. A job that
 /// releases itself runs again before the chain continues. A job that fails for good stops the
@@ -417,7 +434,7 @@ impl PendingChain {
         Ok(chain)
     }
 
-    async fn send(self) -> Result<ChainDispatched> {
+    async fn send(self) -> Result<Option<ChainDispatched>> {
         let mut rest = self.chain?;
         let context = Context::expect_for("laravel::queue::chain()", self.caller);
         let delay = self.delay.map(|delay| delay.remaining());
@@ -430,7 +447,7 @@ impl PendingChain {
             Link::Job(first) => rest
                 .dispatch(first, &context, &context.values(), delay, None)
                 .await
-                .map(ChainDispatched::Job),
+                .map(|id| id.map(ChainDispatched::Job)),
             Link::Batch { batch } => {
                 if delay.is_some() {
                     return Err(crate::error::fail("a chain starting with a batch can't have a delay"));
@@ -439,15 +456,15 @@ impl PendingChain {
                 batch
                     .dispatch_after_commit(context, Some((rest, None)))
                     .await
-                    .map(ChainDispatched::Batch)
+                    .map(|id| Some(ChainDispatched::Batch(id)))
             }
         }
     }
 }
 
 impl IntoFuture for PendingChain {
-    type Output = Result<ChainDispatched>;
-    type IntoFuture = BoxFuture<'static, Result<ChainDispatched>>;
+    type Output = Result<Option<ChainDispatched>>;
+    type IntoFuture = BoxFuture<'static, Result<Option<ChainDispatched>>>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.send())

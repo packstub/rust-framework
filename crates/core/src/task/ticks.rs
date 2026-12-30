@@ -10,6 +10,7 @@ use tracing::Instrument;
 use crate::Result;
 use crate::container::{self, BoxedCall, Callback, CallbackResult, Requirement};
 use crate::context::{App, Context, Internals};
+use crate::errors::cloud::{self, Execution};
 use crate::errors::panic;
 use crate::foundation::Host;
 use crate::time::ExactDuration;
@@ -99,23 +100,6 @@ impl Ticks {
             dependencies: H::dependencies(),
             call: container::boxed(callback),
         })
-    }
-
-    #[doc(hidden)]
-    pub fn validate(&self) -> Result<(), String> {
-        for (index, tick) in self.ticks.iter().enumerate() {
-            tick.validate()
-                .map_err(|error| format!("tick `{}`: {error}", tick.label()))?;
-
-            if let Some(name) = &tick.name
-                && self.ticks[..index]
-                    .iter()
-                    .any(|other| other.name.as_ref() == Some(name))
-            {
-                return Err(format!("two ticks are named `{name}`: give each a name of its own"));
-            }
-        }
-        Ok(())
     }
 
     fn named(&self, name: &str) -> Option<&Tick> {
@@ -223,7 +207,7 @@ impl Tick {
     async fn run(&self, app: &Arc<App>) -> Result<()> {
         let span = self.span();
         let outcome = Context::new(Arc::clone(app), None)
-            .scope(panic::catch((self.call)()))
+            .run_work(panic::catch((self.call)()))
             .instrument(span.clone())
             .await;
         if let Err(error) = &outcome {
@@ -233,13 +217,17 @@ impl Tick {
         outcome
     }
 
-    async fn run_and_report(&self, app: &Arc<App>, host: &Host) {
+    async fn run_and_report(&self, app: &Arc<App>, host: &Host, execution: Option<&Arc<Execution>>) {
         let context = Context::new(Arc::clone(app), None);
+        // The tick's own context doesn't know the command that hosts it...
+        if let Some(execution) = execution {
+            let _ = context.local::<cloud::Running>().0.set(Arc::clone(execution));
+        }
         let span = self.span();
 
         context
             .clone()
-            .scope(async {
+            .run_work(async {
                 let run = panic::catch(async {
                     if self.condition.as_ref().is_none_or(|condition| condition(host)) {
                         (self.call)().await
@@ -263,6 +251,8 @@ impl Tick {
             "tick",
             tick = label,
             otel.name = label,
+            sentry.name = label,
+            sentry.op = "tick",
             otel.status_code = tracing::field::Empty,
         )
     }
@@ -293,6 +283,22 @@ fn registered(app: &App) -> Arc<Ticks> {
         .expect("the application registers its ticks")
 }
 
+pub fn validate(ticks: &Ticks) -> Result<(), String> {
+    for (index, tick) in ticks.ticks.iter().enumerate() {
+        tick.validate()
+            .map_err(|error| format!("tick `{}`: {error}", tick.label()))?;
+
+        if let Some(name) = &tick.name
+            && ticks.ticks[..index]
+                .iter()
+                .any(|other| other.name.as_ref() == Some(name))
+        {
+            return Err(format!("two ticks are named `{name}`: give each a name of its own"));
+        }
+    }
+    Ok(())
+}
+
 pub fn check_dependencies(app: &App) -> Result<(), String> {
     for tick in &registered(app).ticks {
         app.services
@@ -312,7 +318,8 @@ impl Ticking {
         let running = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let (Some(running), Some(host)) = (running, app.host.get()) {
             let last = running.ticks.ticks.iter().filter(|tick| tick.run_on_shutdown);
-            futures_util::future::join_all(last.map(|tick| tick.run_and_report(app, host))).await;
+            futures_util::future::join_all(last.map(|tick| tick.run_and_report(app, host, running.execution.as_ref())))
+                .await;
         }
     }
 }
@@ -320,6 +327,7 @@ impl Ticking {
 #[derive(Debug)]
 struct Running {
     ticks: Arc<Ticks>,
+    execution: Option<Arc<Execution>>,
     loops: Vec<JoinHandle<()>>,
 }
 
@@ -334,11 +342,16 @@ pub fn start(context: &Context, host: Host) {
         return;
     }
     let ticks = registered(app);
+    let execution = Execution::current();
     let loops = (0..ticks.ticks.len())
-        .map(|index| tokio::spawn(repeat(Arc::clone(&ticks), index, Arc::clone(app))))
+        .map(|index| tokio::spawn(repeat(Arc::clone(&ticks), index, Arc::clone(app), execution.clone())))
         .collect();
 
-    *app.part::<Ticking>().0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running { ticks, loops });
+    *app.part::<Ticking>().0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running {
+        ticks,
+        execution,
+        loops,
+    });
 }
 
 impl Drop for Running {
@@ -349,7 +362,7 @@ impl Drop for Running {
     }
 }
 
-async fn repeat(ticks: Arc<Ticks>, index: usize, app: Arc<App>) {
+async fn repeat(ticks: Arc<Ticks>, index: usize, app: Arc<App>, execution: Option<Arc<Execution>>) {
     let tick = &ticks.ticks[index];
     let host = app.host.get().expect("the host is set before ticks start").clone();
     let stopping = app.shutdown.begun();
@@ -369,7 +382,7 @@ async fn repeat(ticks: Arc<Ticks>, index: usize, app: Arc<App>) {
         tokio::select! {
             biased;
             () = app.shutdown.cutting_off() => return,
-            () = tick.run_and_report(&app, &host) => {}
+            () = tick.run_and_report(&app, &host, execution.as_ref()) => {}
         }
 
         wait = tick.wait();

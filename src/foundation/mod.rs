@@ -16,24 +16,22 @@ mod commands;
 mod connections;
 mod console;
 mod inspiring;
-pub(crate) use crate::console::signals::shutdown_signal;
 mod kernel;
 pub(crate) mod logging;
 #[cfg(feature = "opentelemetry")]
 pub(crate) mod opentelemetry;
 mod provider;
 mod providers;
-pub(crate) use laravel_core::foundation::{cloud, shutdown, telemetry};
 
-use crate::cache::CacheManagerInternals as _;
-use crate::console::ConsoleInternals as _;
-use crate::schedule::ScheduleInternals as _;
 use std::future::Future;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, Weak};
 
 use futures_util::FutureExt;
+
+pub(crate) use crate::console::signals::shutdown_signal;
+pub(crate) use laravel_core::foundation::{cloud, shutdown, telemetry};
 
 pub(crate) use self::boot::Boot;
 pub use self::inspiring::Inspiring;
@@ -42,10 +40,10 @@ pub(crate) use self::kernel::RecordRoot;
 pub use self::logging::{LogGuard, LogLayers, LoggingError};
 pub use self::provider::{Providers, ServiceProvider};
 pub(crate) use self::shutdown::Shutdown;
-use crate::cache::CacheManager;
+use crate::cache::{CacheManager, CacheManagerInternals as _};
 use crate::clock::Clock;
-use crate::config::{Config, Env, EnvInternals as _, InvalidEnv};
-use crate::console::{Commands, CommandsInternals as _};
+use crate::config::{Config, ConfigInternals as _, Env, EnvInternals as _, InvalidEnv};
+use crate::console::{Commands, CommandsInternals as _, ConsoleInternals as _};
 use crate::container::{CallbackResult, Container, Inject, Registrar, Services};
 use crate::context::{App, Context, Internals};
 use crate::crypt::{Cipher, Encrypter, KeyError};
@@ -57,11 +55,18 @@ use crate::http::MiddlewareConfig;
 use crate::queue::QueueManagerInternals as _;
 use crate::routing::assets::Assets;
 use crate::routing::{RouteTable, Routing, table};
-use crate::schedule::Schedule;
+use crate::schedule::{Schedule, ScheduleInternals as _};
 use crate::task::Ticks;
 use crate::view::{ViewConfig, ViewConfigInternals as _};
+use laravel_cache::cache::DriversInternals as _;
 #[doc(inline)]
 pub use laravel_core::foundation::Host;
+use laravel_feature::feature::DriversInternals as _;
+use laravel_http::auth::AuthConfigInternals as _;
+use laravel_http::session::DriversInternals as _;
+use laravel_notifications::mail::DriversInternals as _;
+use laravel_queue::queue::DriversInternals as _;
+use laravel_workflow::workflow::DriversInternals as _;
 
 /// Returns the kind of process that runs the application.
 ///
@@ -175,7 +180,7 @@ impl Application {
     pub async fn scope<T>(&self, callback: impl AsyncFnOnce() -> T) -> T {
         self.boot_or_panic().await;
 
-        Context::new(Arc::clone(&self.shared), None).scope(callback()).await
+        Context::new(Arc::clone(&self.shared), None).run_work(callback()).await
     }
 
     /// Resolve one of the application's services, using its binding's lifetime.
@@ -262,11 +267,13 @@ impl Application {
 
     async fn boot_or_panic(&self) {
         if let Err(error) = self.boot().await {
-            panic!("the application failed to boot: {error:#}");
+            panic!("{error:#}");
         }
     }
 
-    /// The service providers the application registered, in order, without the framework's internal providers.
+    /// The service providers the application registered, in order, excluding the framework's internal providers.
+    ///
+    /// Each provider is followed by any providers it registers through [`ServiceProvider::providers`].
     #[must_use]
     pub const fn providers(&self) -> &Providers {
         &self.providers
@@ -312,6 +319,11 @@ impl Application {
         self.shared.shutdown.cut_off();
     }
 
+    #[cfg(test)]
+    pub(crate) async fn background_finished(&self) {
+        self.shared.shutdown.background_finished().await;
+    }
+
     /// The application's encrypter, built from `APP_KEY`, `APP_CIPHER`, and `APP_PREVIOUS_KEYS`.
     ///
     /// # Errors
@@ -324,7 +336,8 @@ impl Application {
 
     /// Convert the application into its Axum router, to serve the application yourself.
     ///
-    /// Call [`boot`](Self::boot) before serving the router.
+    /// Call [`boot`](Self::boot) before serving the router. A router you serve yourself has neither
+    /// the connection limit nor the idle timeout.
     pub fn into_router(self) -> axum::Router {
         self.router
     }
@@ -639,6 +652,39 @@ impl ApplicationBuilder {
         self.registration(|app, config| configure(app.middleware(), config))
     }
 
+    /// Configure the Reverb server that `reverb:start` runs, such as the middleware in front of it.
+    ///
+    /// The middleware runs on every request to Reverb, before the WebSocket upgrade and the HTTP
+    /// API. It takes the same `#[middleware]` functions as
+    /// [`with_middleware`](Self::with_middleware), so one function can guard both. The callback
+    /// runs after every service provider's registrations and receives the final configuration.
+    ///
+    /// For example, behind a proxy that adds a secret header, this refuses requests that skip the
+    /// proxy, and every request while `PROXY_SECRET` is unset or empty:
+    ///
+    /// ```
+    /// use laravel::Application;
+    /// use laravel::http::{Next, Request, Response, middleware};
+    ///
+    /// #[middleware]
+    /// async fn ensure_proxied(request: Request, next: Next) -> laravel::Result<Response> {
+    ///     let secret = std::env::var("PROXY_SECRET").ok().filter(|secret| !secret.is_empty());
+    ///     laravel::abort_unless(secret.is_some() && request.header("x-proxy-secret") == secret.as_deref(), 403)?;
+    ///
+    ///     Ok(next.run(request).await)
+    /// }
+    ///
+    /// Application::configure()
+    ///     .with_reverb(|reverb, _| {
+    ///         reverb.middleware(ensure_proxied);
+    ///     })
+    ///     # ;
+    /// ```
+    #[cfg(feature = "reverb")]
+    pub fn with_reverb(self, configure: impl FnOnce(&mut crate::reverb::ReverbConfig, &Config) + 'static) -> Self {
+        self.registration(|app, config| configure(&mut app.reverb, config))
+    }
+
     /// Send log events to any `tracing` layer, such as Sentry's, alongside the configured channels.
     ///
     /// The callback runs after every service provider has added its own layers, and it receives the
@@ -744,7 +790,9 @@ impl ApplicationBuilder {
     /// The `migrate` commands run these migrations and every package's migrations, in name order.
     ///
     /// ```ignore
-    /// laravel::Application::configure().with_migrations(laravel::db::migrations!("database/migrations"));
+    /// laravel::db::migrations!(fn migrations = "database/migrations");
+    ///
+    /// laravel::Application::configure().with_migrations(migrations());
     /// ```
     #[cfg(feature = "database")]
     pub fn with_migrations(self, migrations: crate::db::Migrations) -> Self {
@@ -761,8 +809,10 @@ impl ApplicationBuilder {
     /// dump from `database/schema` on disk.
     ///
     /// ```ignore
+    /// laravel::db::migrations!(fn migrations = "database/migrations");
+    ///
     /// laravel::Application::configure()
-    ///     .with_migrations(laravel::db::migrations!("database/migrations"))
+    ///     .with_migrations(migrations())
     ///     .with_schema(laravel::db::schema!("database/schema"));
     /// ```
     #[cfg(feature = "database")]
@@ -916,10 +966,11 @@ impl ApplicationBuilder {
         self
     }
 
-    /// Build the application, then run the console command given on the command line.
+    /// Load `.env` into the process environment, build the application, then run the console
+    /// command given on the command line.
     ///
     /// With no command, the application serves requests, as [`Application::run`] does. Call this
-    /// from a binary's `main`:
+    /// from a synchronous `main` before starting any threads:
     ///
     /// ```no_run
     /// use std::process::ExitCode;
@@ -932,9 +983,14 @@ impl ApplicationBuilder {
     /// When the application can't be built, `run` prints the [`StartupError`], and the process
     /// exits with status `1`.
     #[must_use = "return the exit code from `main`, or the process exits with status 0 when startup fails"]
-    pub fn run(self) -> ExitCode {
+    pub fn run(mut self) -> ExitCode {
+        let env = self.env.get_or_insert_with(Env::from_process);
+        if let Err(code) = Application::export_dotenv(&env.take_dotenv()) {
+            return code;
+        }
+
         match self.try_create() {
-            Ok(application) => application.run(),
+            Ok(application) => application.run_command_line(),
             Err(error) => {
                 crate::console::Console::terminal().error(error.to_string());
                 ExitCode::FAILURE
@@ -995,6 +1051,7 @@ impl ApplicationBuilder {
             providers: application_providers,
             framework_providers: mut providers,
         } = self;
+        let application_providers = application_providers.expand();
         providers.extend(application_providers.clone());
 
         let mut env = env.unwrap_or_else(Env::from_process);
@@ -1021,8 +1078,14 @@ fn read_config(
     }
 
     config.validate_env(&env)?;
-    if let Some(destination) = config.logging.duplicate_destination() {
-        return Err(StartupError::DuplicateLogChannel(destination.name()));
+    let channels = &config.logging.channels;
+    for (index, channel) in channels.iter().enumerate() {
+        if channels[..index]
+            .iter()
+            .any(|earlier| earlier.destination == channel.destination)
+        {
+            return Err(StartupError::DuplicateLogChannel(channel.destination.name()));
+        }
     }
 
     Ok((Arc::new(config), env.take_dotenv().into()))
@@ -1046,6 +1109,7 @@ fn register(
     for register in registrations {
         register(&mut registrar, config);
     }
+    registrar.bind_builders();
     if !registrar.services.conflicts.is_empty() {
         return Err(StartupError::Services(std::mem::take(
             &mut registrar.services.conflicts,
@@ -1059,6 +1123,8 @@ fn register(
     let auth = Arc::new(auth);
     registrar.instance_as::<dyn crate::http::identity::Identify>(Arc::clone(&auth) as _);
     registrar.instance_as(auth);
+    #[cfg(feature = "database")]
+    registrar.instance_as::<dyn crate::auth::TokenStore>(Arc::new(crate::auth::tokens::DatabaseTokens));
 
     #[cfg(feature = "database")]
     crate::session::database::validate(&config.session).map_err(|error| StartupError::Session(error.to_string()))?;
@@ -1081,6 +1147,15 @@ fn register(
             .map_err(|error| StartupError::Search(error.to_string()))?;
         registrar.part(engines);
     }
+    #[cfg(feature = "ai")]
+    {
+        let settings = config.get::<crate::config::ai::Ai>().cloned().unwrap_or_default();
+        let registry = laravel_ai::ai::registry(std::mem::take(&mut registrar.ai), &settings)
+            .map_err(|error| StartupError::Ai(error.to_string()))?;
+        registrar.part(registry);
+        #[cfg(feature = "database")]
+        registrar.part(laravel_ai::ai::db_text_embedder());
+    }
     let queue_drivers = std::mem::take(&mut registrar.queue)
         .register(&registrar.services)
         .map_err(StartupError::Queue)?;
@@ -1100,7 +1175,7 @@ fn register(
     registrar.commands.validate().map_err(StartupError::Commands)?;
     let schedule = std::mem::take(&mut registrar.schedule);
     registrar.instance(schedule);
-    registrar.ticks.validate().map_err(StartupError::Ticks)?;
+    crate::task::ticks::validate(&registrar.ticks).map_err(StartupError::Ticks)?;
     let ticks = std::mem::take(&mut registrar.ticks);
     registrar.instance(ticks);
     #[cfg(feature = "database")]
@@ -1123,6 +1198,13 @@ fn register(
 /// the environment.
 #[cfg(feature = "database")]
 fn register_database(registrar: &mut Registrar, config: &Config) -> Result<(), StartupError> {
+    use crate::http::MiddlewareConfigInternals as _;
+    use crate::http::middleware::PreventStaleDatabaseReads;
+
+    registrar
+        .middleware
+        .share_with_stateful_api::<PreventStaleDatabaseReads>();
+
     let migrations = std::mem::take(&mut registrar.migrations);
     migrations.validate().map_err(StartupError::Migrations)?;
     registrar.instance(migrations);
@@ -1168,14 +1250,20 @@ fn assemble(
         middleware,
         mut routing,
         views,
+        translations,
         logging: log_layers,
         errors,
         head,
         commands,
+        #[cfg(feature = "reverb")]
+        reverb,
         mut parts,
         ..
     } = registrar;
     let views = views.build(&config);
+    let translations =
+        crate::lang::Translations::load(&config.app.base_path.join("lang"), &translations, config.app.debug)
+            .map_err(StartupError::Translations)?;
 
     let encrypter = Encrypter::from_config(&config.app);
     let handler = Arc::new(ErrorHandler::new(errors, &config));
@@ -1213,24 +1301,28 @@ fn assemble(
         parts.insert(table);
         parts.insert(Boot::new(Weak::clone(shared), providers, booted));
         parts.insert(views);
+        parts.insert(translations);
         parts.insert_shared(assets);
         parts.insert(head);
         parts.insert(crate::task::ticks::Ticking::default());
+        parts.insert(crate::task::SleepFakes::default());
         parts.insert(AuthProblems(auth_problems));
+        #[cfg(feature = "reverb")]
+        parts.insert(crate::reverb::front(reverb, Arc::clone(handler.reporter())));
+
+        let reporter = Arc::clone(handler.reporter());
+        parts.insert_shared(handler);
 
         App {
             services: Services::new(Weak::clone(shared), Arc::clone(&config), bindings),
-            reporter: Arc::clone(handler.reporter()),
+            reporter,
             encrypter,
             config,
             shutdown: Shutdown::default(),
             clock: Clock::default(),
             lottery_draws: crate::lottery::Draws::default(),
             host: std::sync::OnceLock::new(),
-            parts: {
-                parts.insert_shared(handler);
-                parts
-            },
+            parts,
         }
     });
     if let Some(factories) = cache {
@@ -1262,14 +1354,23 @@ fn assemble(
         .expect("the application registers its schedule")
         .check(&shared)
         .map_err(StartupError::Schedule)?;
-    let (router, global_chain) = match crate::http::MiddlewareGroupInternals::fast_chain(&middleware.global) {
+    let global = middleware.global;
+    #[cfg(feature = "inertia")]
+    let global = if shared.config.app.env.is_local() && shared.config.inertia.devtools {
+        global.with(laravel_http::inertia::DevToolsRecorder::default())
+    } else {
+        global
+    };
+    let (router, global_chain) = match crate::http::MiddlewareGroupInternals::fast_chain(&global) {
         Some(chain) => (axum::Router::new().fallback_service(router), Some(chain)),
-        None => (middleware.global.apply_to_router(router), None),
+        None => (global.apply_to_router(router), None),
     };
     let kernel = Kernel {
         app: Arc::clone(&shared),
         proxies: middleware.proxies.on_laravel_cloud(shared.config.app.laravel_cloud),
         health: health_path,
+        #[cfg(feature = "opentelemetry")]
+        continue_incoming_traces: log_layers.continues_incoming_traces(),
     };
     let router = kernel::wrap(router, kernel, boundary, global_chain);
 
@@ -1326,6 +1427,9 @@ pub enum StartupError {
     /// The configured search engine names a driver that isn't registered.
     #[error("the application's search engine is invalid: {0}")]
     Search(String),
+    /// The configured AI provider settings are invalid.
+    #[error("the application's AI configuration is invalid: {0}")]
+    Ai(String),
     /// The default queue connection isn't defined, a connection is invalid, or two jobs share a name.
     #[error("the application's queue is invalid: {0}")]
     Queue(String),
@@ -1359,6 +1463,9 @@ pub enum StartupError {
     /// Bcrypt's rounds are out of the range it accepts.
     #[error("the application's password hashing is invalid: {0}")]
     Hashing(String),
+    /// A translation file in `lang` can't be read or holds an invalid translation.
+    #[error("the application's translations are invalid: {0}")]
+    Translations(String),
     /// Environment variables are set to values that are invalid for their settings.
     #[error(transparent)]
     Env(#[from] InvalidEnv),

@@ -6,23 +6,11 @@ use crate::container::Callback;
 
 /// What a [`Task::when`](super::Task::when) or [`Task::skip`](super::Task::skip) predicate may
 /// return: `bool` or `laravel::Result<bool>`.
-pub trait FilterResult: sealed::Filter {
-    /// Convert the predicate's return value into a `Result<bool>`.
-    #[doc(hidden)]
-    fn into_result(self) -> Result<bool>;
-}
+pub trait FilterResult: sealed::Filter {}
 
-impl FilterResult for bool {
-    fn into_result(self) -> Result<bool> {
-        Ok(self)
-    }
-}
+impl FilterResult for bool {}
 
-impl FilterResult for Result<bool> {
-    fn into_result(self) -> Result<bool> {
-        self
-    }
-}
+impl FilterResult for Result<bool> {}
 
 pub(super) fn boxed_filter<H, Args>(filter: H) -> Filter
 where
@@ -32,12 +20,26 @@ where
     let filter = Arc::new(filter);
     Box::new(move || {
         let filter = Arc::clone(&filter);
-        Box::pin(async move { filter.call().await?.into_result() })
+        Box::pin(async move { sealed::Filter::into_result(filter.call().await?) })
     })
 }
 
 mod sealed {
-    pub trait Filter {}
-    impl Filter for bool {}
-    impl Filter for crate::Result<bool> {}
+    use crate::Result;
+
+    pub trait Filter {
+        fn into_result(self) -> Result<bool>;
+    }
+
+    impl Filter for bool {
+        fn into_result(self) -> Result<bool> {
+            Ok(self)
+        }
+    }
+
+    impl Filter for Result<bool> {
+        fn into_result(self) -> Result<bool> {
+            self
+        }
+    }
 }

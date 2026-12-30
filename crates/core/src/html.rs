@@ -1,3 +1,5 @@
+use std::fmt;
+
 /// Escape text for HTML content and quoted attributes.
 pub fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
@@ -8,6 +10,15 @@ pub fn escape(text: &str) -> String {
 
 /// Escape text onto the end of some markup.
 pub fn escape_into(text: &str, markup: &mut String) {
+    let _ = write_escaped(text, markup);
+}
+
+/// Escape text straight into a writer, such as a template's output, without building a string first.
+///
+/// # Errors
+///
+/// Fails when the writer fails.
+pub fn write_escaped<W: fmt::Write + ?Sized>(text: &str, out: &mut W) -> fmt::Result {
     let mut start = 0;
     for (index, byte) in text.bytes().enumerate() {
         let entity = match byte {
@@ -19,12 +30,12 @@ pub fn escape_into(text: &str, markup: &mut String) {
             _ => continue,
         };
 
-        markup.push_str(&text[start..index]);
-        markup.push_str(entity);
+        out.write_str(&text[start..index])?;
+        out.write_str(entity)?;
         start = index + 1;
     }
 
-    markup.push_str(&text[start..]);
+    out.write_str(&text[start..])
 }
 
 /// An element's start tag. The name and the attributes' names are in lowercase, and the attributes' values are decoded.
@@ -182,5 +193,14 @@ mod tests {
             escape(r#"<a href="x">Tom & Jerry's</a>"#),
             "&lt;a href=&quot;x&quot;&gt;Tom &amp; Jerry&#039;s&lt;/a&gt;"
         );
+    }
+
+    #[test]
+    fn writes_escaped_text_onto_a_writer() {
+        let mut markup = String::from("<p>");
+        write_escaped("Crème & <brûlée>", &mut markup).unwrap();
+        write_escaped("", &mut markup).unwrap();
+
+        assert_eq!(markup, "<p>Crème &amp; &lt;brûlée&gt;");
     }
 }

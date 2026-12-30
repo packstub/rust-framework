@@ -9,7 +9,8 @@ use super::blueprint::{IndexRef, IntoColumns, IntoIndexName, ReferentialAction};
 use super::{On, Schema};
 use crate::Result;
 use crate::db::identifier::{TableName, quote};
-use crate::db::{AnyRow, Driver};
+use crate::db::{Driver, Row};
+use crate::error::ErrorInternals as _;
 
 /// A table that [`Schema::tables`] returns.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,7 +186,7 @@ impl<'a> Schema<'a> {
     /// order.
     ///
     /// ```no_run
-    /// # async fn example(db: &laravel::db::AnyConnection) -> laravel::Result<()> {
+    /// # async fn example(db: &laravel::db::Connection) -> laravel::Result<()> {
     /// let named = db.schema().has_index("users", "users_email_unique").await?;
     /// let on_columns = db.schema().has_index("users", ["team_id", "created_at"]).await?;
     /// # Ok(()) }
@@ -223,7 +224,7 @@ impl<'a> Schema<'a> {
     /// Return whether a table has every one of these columns, ignoring case.
     ///
     /// ```no_run
-    /// # async fn example(db: &laravel::db::AnyConnection) -> laravel::Result<()> {
+    /// # async fn example(db: &laravel::db::Connection) -> laravel::Result<()> {
     /// if !db.schema().has_columns("users", ["first_name", "last_name"]).await? {
     ///     // ...
     /// }
@@ -281,7 +282,7 @@ impl<'a> Schema<'a> {
     /// Return a table's foreign keys. SQLite doesn't report their names.
     ///
     /// ```no_run
-    /// # async fn example(db: &laravel::db::AnyConnection) -> laravel::Result<()> {
+    /// # async fn example(db: &laravel::db::Connection) -> laravel::Result<()> {
     /// use laravel::db::schema::ReferentialAction;
     ///
     /// let cascades = db
@@ -337,7 +338,7 @@ impl<'a> Schema<'a> {
                     )
                     .bind(table.schema.clone())
                     .bind(table.name.clone()),
-                // SQLite numbers a table's foreign keys from the last one declared.
+                // SQLite numbers a table's foreign keys from the last one declared...
                 Driver::Sqlite => on
                     .query(
                         "select null as name, group_concat(\"from\", ',') as columns, ?2 as foreign_schema, \
@@ -413,7 +414,7 @@ impl<'a> Schema<'a> {
     /// database.
     ///
     /// ```no_run
-    /// # async fn example(db: &laravel::db::AnyConnection) -> laravel::Result<()> {
+    /// # async fn example(db: &laravel::db::Connection) -> laravel::Result<()> {
     /// let names: Vec<String> = db
     ///     .schema()
     ///     .tables()
@@ -466,7 +467,7 @@ impl<'a> Schema<'a> {
     /// Return a table's columns, in order.
     ///
     /// ```no_run
-    /// # async fn example(db: &laravel::db::AnyConnection) -> laravel::Result<()> {
+    /// # async fn example(db: &laravel::db::Connection) -> laravel::Result<()> {
     /// for column in db.schema().columns("users").await? {
     ///     let null = if column.nullable { "null" } else { "not null" };
     ///
@@ -628,9 +629,9 @@ async fn rowid_key(on: &mut On<'_>, table: &TableName, location: &'static Locati
         .await
 }
 
-fn column(driver: Driver, row: &AnyRow) -> Result<Column> {
+fn column(driver: Driver, row: &Row) -> Result<Column> {
     let mut default: Option<String> = row.try_get("default_value")?;
-    // MariaDB reports a column without a default as defaulting to NULL.
+    // MariaDB reports a column without a default as defaulting to NULL...
     if driver == Driver::MariaDb && default.as_deref() == Some("NULL") {
         default = None;
     }
@@ -686,7 +687,7 @@ async fn views(on: &mut On<'_>, schema: Option<&str>, location: &'static Locatio
         .map_err(|error: crate::Error| error.at(location))
 }
 
-fn foreign_key(row: &AnyRow) -> Result<ForeignKey> {
+fn foreign_key(row: &Row) -> Result<ForeignKey> {
     let list = |column: &str| -> Result<Vec<String>> {
         Ok(row.try_get::<String>(column)?.split(',').map(str::to_owned).collect())
     };

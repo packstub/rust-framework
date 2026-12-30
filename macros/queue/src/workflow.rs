@@ -2,7 +2,7 @@ use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
-use syn::{FnArg, ItemImpl, Meta, ReturnType, Token};
+use syn::{ItemImpl, Meta, ReturnType, Token};
 
 use crate::queue::{self, Provided};
 use crate::syntax;
@@ -53,17 +53,12 @@ pub(crate) fn expand(options: Options, implementation: ItemImpl) -> syn::Result<
         syn::Error::new_spanned(&implementation.self_ty, "a workflow requires an async `handle` method")
     })?;
     let signature = &handler.sig;
-    let types = signature.inputs.iter().skip(1).map(|argument| match argument {
-        FnArg::Typed(argument) => &*argument.ty,
-        FnArg::Receiver(_) => unreachable!("only the first argument can be a receiver"),
-    });
     let queue::Arguments {
         resolve,
         values,
         resolved,
-    } = queue::arguments(
-        &signature.ident,
-        types,
+    } = queue::method_arguments(
+        signature,
         &[Provided::Run],
         &owner,
         "`handle` takes an `&Run`, `Inject<T>` services and `Section<T>` config sections: a workflow's input belongs in its fields",
@@ -76,23 +71,23 @@ pub(crate) fn expand(options: Options, implementation: ItemImpl) -> syn::Result<
     let output = quote_spanned! {output_span=> <#returned as ::laravel::workflow::__WorkflowResult>::Output };
     let result = quote_spanned! {output_span=> ::laravel::workflow::__WorkflowResult::into_result(__laravel_output) };
 
-    let failed = syntax::consuming_method(&implementation, "failed")?
-        .map(|failed| {
-            let call = queue::call(
-                quote!(<#ty>::failed),
-                quote!(self),
-                &failed.sig,
-                &[Provided::Error],
-                owner.clone(),
-                "`failed` takes an `&laravel::Error`, `Inject<T>` services and `Section<T>` config sections",
-            )?;
-            Ok::<_, syn::Error>(quote! {
-                async fn failed(self, __laravel_error: &::laravel::Error) -> ::laravel::Result<()> {
-                    #call
-                }
-            })
-        })
-        .transpose()?;
+    let failed = if let Some(method) = syntax::consuming_method(&implementation, "failed")? {
+        let call = queue::call(
+            quote!(<#ty>::failed),
+            quote!(self),
+            &method.sig,
+            &[Provided::Error],
+            owner,
+            "`failed` takes an `&laravel::Error`, `Inject<T>` services and `Section<T>` config sections",
+        )?;
+        quote! {
+            async fn failed(self, __laravel_error: &::laravel::Error) -> ::laravel::Result<()> {
+                #call
+            }
+        }
+    } else {
+        TokenStream::new()
+    };
 
     let name = syntax::registered_name(options.name.as_ref(), ident);
     let queue = options.queue.map(|queue| {

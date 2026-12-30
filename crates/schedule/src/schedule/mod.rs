@@ -343,6 +343,17 @@ pub struct TaskResult {
     pub output: Option<TaskOutput>,
 }
 
+impl TaskResult {
+    /// Whether the task ran without an error and exited with code `0`.
+    ///
+    /// In a hook, the result describes only the task. In a finished event, a hook that failed also
+    /// makes the result unsuccessful.
+    #[must_use]
+    pub fn succeeded(&self) -> bool {
+        self.error.is_none() && self.exit_code == Some(0)
+    }
+}
+
 /// The output file of a scheduled task that uses [`Task::send_output_to`] or
 /// [`Task::append_output_to`].
 ///
@@ -415,16 +426,5 @@ impl TaskOutput {
 impl AsRef<Path> for TaskOutput {
     fn as_ref(&self) -> &Path {
         &self.path
-    }
-}
-
-impl TaskResult {
-    /// Whether the task ran without an error and exited with code `0`.
-    ///
-    /// In a hook, the result describes only the task. In a finished event, a hook that failed also
-    /// makes the result unsuccessful.
-    #[must_use]
-    pub fn succeeded(&self) -> bool {
-        self.error.is_none() && self.exit_code == Some(0)
     }
 }

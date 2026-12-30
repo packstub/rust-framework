@@ -7,6 +7,8 @@ use std::any::{Any, TypeId};
 use std::panic::Location;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use futures_util::future::BoxFuture;
+
 use super::factory::Scope;
 use super::lifecycle::{Created, Draft, fire};
 use super::loaded::Slot;
@@ -15,11 +17,10 @@ use super::query::{__query, on};
 use super::relation::{Relation, RelationQuery};
 use super::update::UpdateBuilder;
 use super::write::{Assignments, Columns, FillValue};
-use super::{Column, ColumnsOf, Field, Fill, ForeignKey, KeySource, Model, ModelKey, Timestamps};
-use super::{Creates, Entries};
+use super::{Column, ColumnsOf, Creates, Entries, Field, Fill, ForeignKey, KeySource, Model, ModelKey, Timestamps};
 use crate::Result;
-use crate::db::{AnyConnection, AnyRow, Builder, Expr, IntoExpr, On, RowReader, Values};
-use futures_util::future::BoxFuture;
+use crate::db::{Builder, Connection, Expr, IntoExpr, On, Row, RowReader, Values};
+use crate::error::ErrorInternals as _;
 
 /// The values of a row to insert, and the work to run around the insert.
 ///
@@ -188,7 +189,7 @@ impl<M: Model> CreateBuilder<M> {
                 self.values.push(K::ID, key, true);
             }
         }
-        // A later value for a column replaces this model, so hold it only when the row refers to it.
+        // A later value for a column replaces this model, so hold it only when the row refers to it...
         self.holds.push(Box::new(move |model| match lock(&held).take() {
             Some(value)
                 if K::TYPE.get(model).key() == Some(&Morph::morph(&value))
@@ -231,8 +232,7 @@ impl<M: Model> CreateBuilder<M> {
         let collected = self.collected(relation);
         let inverse = relation.__relation().inverse();
         self.after(move |parent| {
-            // Each child holds its parent, without the parent's own relations, which hold the
-            // child, before the child's callbacks run...
+            // Each child holds its parent without the parent's relations before callbacks run...
             let parent_model = inverse.map(|_| parent.__without_relations());
             let children: Vec<CreateBuilder<N>> = children
                 .into_iter()
@@ -306,7 +306,7 @@ impl<M: Model> CreateBuilder<M> {
     }
 
     /// Returns the connection the create inserts on.
-    pub(super) fn connection(&self) -> Result<AnyConnection> {
+    pub(super) fn connection(&self) -> Result<Connection> {
         self.on.connection()
     }
 
@@ -451,8 +451,7 @@ async fn draft<M: Model>(
     location: &'static Location<'static>,
 ) -> Result<Draft<M>> {
     let creates = creates.columns(location)?;
-    // The relation's values replace these, so they don't resolve, such as a parent that a
-    // factory would create...
+    // The relation's values replace these, so they don't resolve (e.g., a factory's parent)...
     values.forget(&|column| creates.has(column));
     let mut draft = Draft::default();
     draft.merge(attributes);
@@ -492,7 +491,7 @@ impl<M: Model> IntoFuture for CreateBuilder<M> {
 
 /// Runs `work` in a transaction on `connection`. The function names no model, so it compiles once
 /// for every model.
-async fn in_transaction(connection: AnyConnection, work: BoxFuture<'_, Result<()>>) -> Result<()> {
+async fn in_transaction(connection: Connection, work: BoxFuture<'_, Result<()>>) -> Result<()> {
     connection.transaction(async move |_| work.await).await
 }
 
@@ -850,7 +849,7 @@ async fn insert_row(
     key: Expr,
     model: &'static str,
     location: &'static Location<'static>,
-) -> Result<(AnyRow, RowReader)> {
+) -> Result<(Row, RowReader)> {
     if rows.on.connection()?.driver().returns_inserted_rows() {
         return rows.insert_returning(&values).await;
     }

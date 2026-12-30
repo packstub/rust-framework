@@ -12,7 +12,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tracing::Instrument;
 
 use super::ErasedStore;
@@ -20,9 +20,10 @@ use super::events::{RunCancelled, RunCompleted, RunFailed};
 use super::registration::__Registration;
 use super::run::{Ending, Run};
 use super::store::{Claim, Lease, Outcome, RunRecord};
-use super::{Manager, RunId};
-use crate::context::{Context, Internals};
+use super::{Manager, RunId, Status};
+use crate::context::{Context, Internals, Values};
 use crate::errors::panic;
+use crate::event::emit;
 use crate::queue::{Attempt, Job, JobOptions, QueueManager, QueueManagerInternals as _};
 use crate::{Error, Result};
 
@@ -66,6 +67,14 @@ pub enum Advanced {
 ///
 /// Returns an error if loading, claiming, executing, or persisting the workflow run fails.
 pub async fn advance(id: RunId, replacements: HashMap<String, String>) -> Result<Advanced> {
+    advance_run(id, None, replacements).await
+}
+
+async fn advance_run(
+    id: RunId,
+    scheduled_for: Option<Timestamp>,
+    replacements: HashMap<String, String>,
+) -> Result<Advanced> {
     let context = Context::expect("a workflow advance");
     let store = Manager::of(context.services()).store()?;
     let (record, entries, lease) = match store.claim(id, LEASE).await? {
@@ -76,8 +85,8 @@ pub async fn advance(id: RunId, replacements: HashMap<String, String>) -> Result
 
     // Every advance runs with the context values the run was started with...
     let advancing = context.fresh();
-    let (logged, hidden) = decode_context(&record.context);
-    advancing.restore_values(logged, hidden);
+    let values: Values = serde_json::from_str(&record.context).unwrap_or_default();
+    advancing.restore_values(Arc::new(values));
 
     let span = tracing::info_span!(
         target: crate::foundation::telemetry::WORKFLOW_TARGET,
@@ -85,10 +94,19 @@ pub async fn advance(id: RunId, replacements: HashMap<String, String>) -> Result
         workflow.run = %id,
         workflow.name = %record.workflow,
         otel.name = %format_args!("workflow {}", record.workflow),
+        sentry.name = %format_args!("workflow {}", record.workflow),
+        sentry.op = "workflow",
         otel.status_code = tracing::field::Empty,
     );
     let advanced = advancing
-        .scope(advance_claimed(store, record, entries, lease, replacements))
+        .run_work(advance_claimed(
+            store,
+            record,
+            entries,
+            lease,
+            scheduled_for,
+            replacements,
+        ))
         .instrument(span.clone())
         .await;
     if let Err(error) | Ok(Advanced::Failed(error)) = &advanced {
@@ -103,6 +121,7 @@ async fn advance_claimed(
     record: RunRecord,
     entries: Vec<super::store::Entry>,
     lease: Lease,
+    scheduled_for: Option<Timestamp>,
     replacements: HashMap<String, String>,
 ) -> Result<Advanced> {
     let id = record.id;
@@ -133,21 +152,24 @@ async fn advance_claimed(
         Err(error) => return fail(&*store, &record, &lease, Some(registration), error).await,
     };
 
-    let Some(driven) = renewing(&*store, id, &lease, drive(&run, handle)).await else {
+    let Some(driven) = renewing(&*store, &run, &lease, drive(&run, handle)).await else {
         return Ok(Advanced::Lost);
     };
-    let mut ending = run.state().ending.take();
+    let mut driven = match run.state().ending.take() {
+        Some(ending) => Driven::Ended(ending),
+        None => driven,
+    };
     let now = now();
     let attributes = run.attributes();
-    if attributes != record.attributes && !matches!(ending, Some(Ending::Store(_) | Ending::Lost)) {
+    if attributes != record.attributes && !matches!(driven, Driven::Ended(Ending::Store(_) | Ending::Lost)) {
         match store.set_attributes(id, &lease, attributes).await {
             Ok(true) => {}
-            Ok(false) => ending = Some(Ending::Lost),
-            Err(error) => ending = Some(Ending::Store(error)),
+            Ok(false) => driven = Driven::Ended(Ending::Lost),
+            Err(error) => driven = Driven::Ended(Ending::Store(error)),
         }
     }
-    match (ending, driven) {
-        (Some(Ending::Store(error)), _) => {
+    match driven {
+        Driven::Ended(Ending::Store(error)) => {
             // Give up the lease, so the queue's retry of this advance can take the run...
             let _ = store
                 .release(id, &lease, Outcome::Waiting { wake_at: Some(now) }, now)
@@ -155,28 +177,29 @@ async fn advance_claimed(
 
             Err(error)
         }
-        (Some(Ending::Lost), _) => Ok(Advanced::Lost),
-        (Some(Ending::Broken(error)), _) | (None, Driven::Returned(Err(error))) => {
+        Driven::Ended(Ending::Lost) => Ok(Advanced::Lost),
+        Driven::Ended(Ending::Broken(error)) | Driven::Returned(Err(error)) => {
             fail(&*store, &record, &lease, Some(registration), error).await
         }
-        (None, Driven::Returned(Ok(output))) => {
+        Driven::Returned(Ok(output)) => {
             if !store.release(id, &lease, Outcome::Completed { output }, now).await? {
                 return Ok(Advanced::Lost);
             }
             emit(RunCompleted {
                 run_id: id,
-                workflow: record.workflow.clone(),
+                workflow: record.workflow,
             })
             .await;
 
             Ok(Advanced::Completed)
         }
-        (None, Driven::Suspended(wake_at)) => {
+        Driven::Suspended(wake_at) => {
             if !store.release(id, &lease, Outcome::Waiting { wake_at }, now).await? {
                 return Ok(Advanced::Lost);
             }
-            // A wake-up is already queued when an earlier advance suspended until the same time...
-            let queued = record.wake_at == wake_at && record.wake_at.is_some_and(|previous| previous > now);
+            // Skip queueing when an earlier wake-up is still pending, unless this job is that wake-up arriving early...
+            let queued = record.wake_at == wake_at
+                && wake_at.is_some_and(|wake_at| wake_at > now && scheduled_for.is_none_or(|at| at < wake_at));
 
             Ok(Advanced::Waiting {
                 wake_at,
@@ -186,7 +209,7 @@ async fn advance_claimed(
                 queue: record.queue,
             })
         }
-        (None, Driven::Outside) => {
+        Driven::Outside => {
             let after = run.passed().map_or_else(
                 || "before its first operation".to_owned(),
                 |passed| format!("after the {passed}"),
@@ -235,6 +258,15 @@ async fn fail(
     Ok(Advanced::Failed(error))
 }
 
+pub(super) async fn retry(store: &dyn ErasedStore, run: &RunRecord) -> Result<bool> {
+    if !store.retry(run.id, now()).await? {
+        return Ok(false);
+    }
+    schedule(run.id, &run.workflow, &run.connection, &run.queue, None).await?;
+
+    Ok(true)
+}
+
 /// Cancel a run and dispatch [`RunCancelled`], returning whether the run was cancelled.
 pub(super) async fn cancel(context: &Context, id: RunId, reason: Option<String>) -> Result<bool> {
     let store = Manager::of(context.services()).store()?;
@@ -252,14 +284,11 @@ pub(super) async fn cancel(context: &Context, id: RunId, reason: Option<String>)
     Ok(true)
 }
 
-async fn emit<E: Send + Sync + 'static>(event: E) {
-    if let Err(error) = panic::catch(crate::event::dispatch(event)).await {
-        Context::expect("a workflow event").report(error);
-    }
-}
-
 /// Run `future`, renewing the run's lease until it finishes or the lease is lost.
-async fn renewing<F: Future>(store: &dyn ErasedStore, id: RunId, lease: &Lease, future: F) -> Option<F::Output> {
+///
+/// When the run was cancelled, the operations that are running finish, and none starts after them.
+/// When another worker claimed the run, it runs them again, so `future` stops at once.
+async fn renewing<F: Future>(store: &dyn ErasedStore, run: &Run, lease: &Lease, future: F) -> Option<F::Output> {
     let mut future = pin!(future);
     let period = LEASE / 3;
     let mut renewals = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -267,9 +296,23 @@ async fn renewing<F: Future>(store: &dyn ErasedStore, id: RunId, lease: &Lease, 
         tokio::select! {
             output = &mut future => return Some(output),
             _ = renewals.tick() => {
-                match store.renew(id, lease, LEASE).await {
+                match store.renew(run.id(), lease, LEASE).await {
                     Ok(true) => {}
-                    Ok(false) => return None,
+                    Ok(false) => {
+                        let cancelled = match store.find(run.id()).await {
+                            Ok(Some(record)) => record.status == Status::Cancelled,
+                            Ok(None) => false,
+                            Err(error) => {
+                                Context::expect("a workflow advance").report(error);
+                                false
+                            }
+                        };
+                        if !cancelled {
+                            return None;
+                        }
+                        run.state().ending.get_or_insert(Ending::Lost);
+                        return Some(future.await);
+                    }
                     Err(error) => Context::expect("a workflow advance").report(error),
                 }
             }
@@ -283,12 +326,14 @@ enum Driven {
     Returned(Result<String>),
     /// Every operation `handle` waits on suspended the run.
     Suspended(Option<Timestamp>),
+    /// The advance ended because a rule failed, the lease was lost, or a store write failed.
+    Ended(Ending),
     /// `handle` waits on something that is neither an operation nor ready.
     Outside,
 }
 
 /// Poll `handle` until it returns, or until it is pending with no operation doing work. It has
-/// then suspended, when an operation suspended the run, or it awaits something outside a step.
+/// then ended, suspended, or awaited something outside a step.
 fn drive<'a>(run: &'a Run, mut handle: BoxFuture<'static, Result<String>>) -> impl Future<Output = Driven> + Send + 'a {
     poll_fn(move |cx| {
         loop {
@@ -301,7 +346,7 @@ fn drive<'a>(run: &'a Run, mut handle: BoxFuture<'static, Result<String>>) -> im
                 return Poll::Ready(Driven::Returned(output));
             }
 
-            let state = run.state();
+            let mut state = run.state();
             if state.is_busy() {
                 return Poll::Pending;
             }
@@ -310,9 +355,12 @@ fn drive<'a>(run: &'a Run, mut handle: BoxFuture<'static, Result<String>>) -> im
                 continue;
             }
 
-            return Poll::Ready(match state.suspension() {
-                Some(wake_at) => Driven::Suspended(wake_at),
-                None => Driven::Outside,
+            return Poll::Ready(if let Some(ending) = state.ending.take() {
+                Driven::Ended(ending)
+            } else if let Some(wake_at) = state.suspension() {
+                Driven::Suspended(wake_at)
+            } else {
+                Driven::Outside
             });
         }
     })
@@ -345,13 +393,24 @@ pub(super) async fn schedule(
     queue: &str,
     at: Option<Timestamp>,
 ) -> Result<()> {
+    enqueue(id, workflow, connection, queue, at, at).await
+}
+
+async fn enqueue(
+    id: RunId,
+    workflow: &str,
+    connection: &str,
+    queue: &str,
+    at: Option<Timestamp>,
+    wake_at: Option<Timestamp>,
+) -> Result<()> {
     let context = Context::expect("a workflow wake-up");
     let due = at.filter(|at| *at > now());
     if due.is_some() && QueueManager::of(context.services()).runs_inline(connection)? {
         return Ok(());
     }
 
-    let mut dispatch = crate::queue::dispatch(Advance { run_id: id })
+    let mut dispatch = crate::queue::dispatch(Advance { run_id: id, wake_at })
         .on_connection(connection)
         .on_queue(queue)
         .display_name(format!("workflow {}", crate::console::theme::type_label(workflow)));
@@ -364,38 +423,21 @@ pub(super) async fn schedule(
 }
 
 /// The time on the application's clock, which runs keep their times by.
-pub fn now() -> Timestamp {
+pub(super) fn now() -> Timestamp {
     Timestamp::try_from(crate::clock::system_now()).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
 /// Encode the context values a run starts with, as its store keeps them.
-///
-/// # Errors
-///
-/// Returns an error if serializing the context values fails.
-pub fn encode_context(context: &Context) -> Result<String> {
-    let values = context.values();
-
-    Ok(serde_json::to_string(&serde_json::json!({
-        "logged": values.logged,
-        "hidden": values.hidden(),
-    }))?)
-}
-
-fn decode_context(context: &str) -> (Map<String, Value>, Map<String, Value>) {
-    let mut values: Map<String, Value> = serde_json::from_str(context).unwrap_or_default();
-    let mut take = |key: &str| match values.remove(key) {
-        Some(Value::Object(map)) => map,
-        _ => Map::new(),
-    };
-
-    (take("logged"), take("hidden"))
+pub(super) fn encode_context(context: &Context) -> Result<String> {
+    Ok(serde_json::to_string(&*context.values())?)
 }
 
 /// The queued job that advances a run once.
 #[derive(Serialize, Deserialize)]
 pub(super) struct Advance {
     pub(super) run_id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) wake_at: Option<Timestamp>,
 }
 
 crate::queue::__queueable::serde_queueable!(Advance);
@@ -405,14 +447,15 @@ impl Job for Advance {
 
     fn options() -> JobOptions {
         // A step may run as long as its own timeout allows, and the lease keeps other advances out...
-        JobOptions::new()
-            .tries(10)
-            .timeout(Duration::from_secs(60 * 60))
-            .backoff([Duration::from_secs(1), Duration::from_secs(10), Duration::from_secs(60)])
+        JobOptions::new().tries(10).timeout(Duration::from_hours(1)).backoff([
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+        ])
     }
 
     async fn handle(self, attempt: &Attempt) -> Result<()> {
-        match advance(self.run_id, HashMap::new()).await? {
+        match advance_run(self.run_id, self.wake_at, HashMap::new()).await? {
             Advanced::Waiting {
                 wake_at,
                 schedule: true,
@@ -427,7 +470,15 @@ impl Job for Advance {
                 };
                 let at = Timestamp::try_from(crate::clock::system_now() + HELD_RETRY).ok();
 
-                schedule(self.run_id, &run.workflow, &run.connection, &run.queue, at).await
+                enqueue(
+                    self.run_id,
+                    &run.workflow,
+                    &run.connection,
+                    &run.queue,
+                    at,
+                    self.wake_at,
+                )
+                .await
             }
             // The run reported its failure, and `workflow:retry` retries it, so the queue mustn't...
             Advanced::Failed(error) => {

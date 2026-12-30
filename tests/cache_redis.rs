@@ -10,6 +10,7 @@ use laravel::config::redis::ConnectionConfig;
 use laravel::redis::{Commands, Connection, RedisManager, client};
 
 use crate::redis::{key, server};
+use crate::support::Lines;
 
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -329,7 +330,7 @@ async fn the_schedulers_locks_are_untraced_but_its_filters_are_not() {
         .create();
 
     // `Lines` registers a second subscriber, so other tests' threads don't cache Redis's spans as disabled...
-    let (_lines, _capture) = crate::logging::Lines::capture();
+    let (_lines, _capture) = Lines::capture();
     let commands = Commands::default();
     let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(commands.clone()));
     app.command("schedule:run").await.assert_successful();

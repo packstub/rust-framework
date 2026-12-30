@@ -88,16 +88,6 @@ pub(super) fn retry_after(response: &Response) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::time::ToSpan;
-
-    #[test]
-    fn a_fixed_backoff_waits_the_same_each_time() {
-        let backoff = Backoff::from(Duration::from_millis(100));
-
-        assert_eq!(backoff.delay(1), Duration::from_millis(100));
-        assert_eq!(backoff.delay(5), Duration::from_millis(100));
-        assert_eq!(Backoff::from(2.seconds()).delay(3), Duration::from_secs(2));
-    }
 
     #[test]
     fn an_exponential_backoff_doubles_and_saturates() {

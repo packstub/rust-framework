@@ -190,7 +190,7 @@ async fn sync_chains_continue_after_success_or_delete_and_stop_at_a_release_or_f
         })
         .await
         .unwrap();
-    assert!(matches!(start, queue::ChainDispatched::Job(_)));
+    assert!(matches!(start, Some(queue::ChainDispatched::Job(_))));
     assert_eq!(
         records(&app).await,
         ["a on sync/default", "b on sync/default", "publish c on sync/podcasts"]
@@ -410,7 +410,7 @@ async fn the_fake_records_the_first_job_with_the_rest_of_its_chain() {
             .catch(Alert("x".into()))
             .await
             .unwrap();
-        assert_eq!(start, queue::ChainDispatched::Job(fake.pushed::<Step>()[0].id()));
+        assert_eq!(start, Some(queue::ChainDispatched::Job(fake.pushed::<Step>()[0].id())));
         step("lonely").dispatch().await.unwrap();
 
         fake.assert_pushed_times::<Step>(2)
@@ -568,7 +568,7 @@ mod database {
     async fn count(app: &Application, table: &str) -> i64 {
         app.scope(async || {
             db::default_connection()?
-                .query(db::sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .query(db::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
                 .scalar::<i64>()
                 .await
         })

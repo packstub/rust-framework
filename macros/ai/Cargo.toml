@@ -1,0 +1,23 @@
+[package]
+name = "laravel-rust-ai-macros"
+description = "Laravel for Rust's procedural macros for AI agents, tools, and output schemas, re-exported by `laravel-rust`"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+laravel-rust-macro-support.workspace = true
+proc-macro2.workspace = true
+quote.workspace = true
+syn = { workspace = true, features = ["clone-impls"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

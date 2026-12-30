@@ -6,7 +6,7 @@ use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::ConnectionConfig;
 use laravel::container::Inject;
-use laravel::db::{self, Driver, col, sqlx::Sqlite};
+use laravel::db::{self, Driver, col};
 use laravel::event::{self, Event};
 use tokio::sync::Notify;
 
@@ -73,7 +73,7 @@ fn application() -> Application {
 }
 
 async fn record_order(event: Event<OrderPlaced>, records: Inject<Records>) -> laravel::Result<()> {
-    let orders: Option<i64> = db::default_connection_for::<Sqlite>()?
+    let orders: Option<i64> = db::default_connection()?
         .query("SELECT COUNT(*) FROM orders WHERE id = ?")
         .bind(event.id)
         .scalar()
@@ -83,14 +83,14 @@ async fn record_order(event: Event<OrderPlaced>, records: Inject<Records>) -> la
 }
 
 async fn create_orders() -> laravel::Result<()> {
-    db::default_connection_for::<Sqlite>()?
+    db::default_connection()?
         .query("CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY)")
         .statement()
         .await?;
     Ok(())
 }
 
-async fn insert_and_dispatch(tx: &mut db::Transaction<'_, Sqlite>, id: i64) -> laravel::Result<()> {
+async fn insert_and_dispatch(tx: &mut db::Transaction<'_>, id: i64) -> laravel::Result<()> {
     tx.query("INSERT INTO orders (id) VALUES (?)").bind(id).insert().await?;
     OrderPlaced { id }.dispatch().await
 }
@@ -117,9 +117,9 @@ async fn events_held_by_another_connections_transaction_dispatch_when_it_commits
         .create();
     let result: laravel::Result<()> = app
         .scope(async || {
-            db::default_connection_for::<Sqlite>()?
+            db::default_connection()?
                 .transaction(async |_| {
-                    db::connection_for::<Sqlite>("reporting")?
+                    db::connection("reporting")?
                         .transaction(async |_| event::dispatch(ReportFiled { id: 1 }).await)
                         .await?;
                     event::dispatch(ReportFiled { id: 2 }).await?;
@@ -139,7 +139,7 @@ async fn savepoint_events_wait_for_the_root_and_rolled_back_savepoints_discard_t
     let records = app.resolve::<Records>().await;
     app.scope(async || {
         create_orders().await?;
-        db::default_connection_for::<Sqlite>()?
+        db::default_connection()?
             .transaction(async |tx| {
                 let mut committed = tx.begin().await?;
                 committed
@@ -167,7 +167,7 @@ async fn background_dispatch_is_scheduled_at_commit_and_discarded_on_rollback() 
     let records = app.resolve::<Records>().await;
     app.scope(async || {
         create_orders().await?;
-        let connection = db::default_connection_for::<Sqlite>()?;
+        let connection = db::default_connection()?;
         let rejected: laravel::Result<()> = connection
             .transaction(async |tx| {
                 tx.query("INSERT INTO orders (id) VALUES (7)").insert().await?;
@@ -211,7 +211,7 @@ async fn fakes_record_events_when_the_transaction_commits() -> laravel::Result<(
     app.scope(async || {
         create_orders().await?;
         let events = Arc::new(event::fake());
-        let connection = db::default_connection_for::<Sqlite>()?;
+        let connection = db::default_connection()?;
         let rejected: laravel::Result<()> = connection
             .transaction(async |tx| {
                 insert_and_dispatch(tx, 9).await?;
@@ -261,7 +261,7 @@ async fn record_shipment(event: Event<OrderShipped>, records: Inject<Records>) {
 }
 
 async fn ship(id: i64, outcome: laravel::Result<()>) -> laravel::Result<()> {
-    db::default_connection_for::<Sqlite>()?
+    db::default_connection()?
         .transaction(async move |_| {
             event::dispatch(OrderShipped { id }).await?;
             outcome
@@ -286,7 +286,7 @@ async fn at_dispatch_listeners_run_during_dispatch_while_the_others_wait() -> la
         );
         assert_eq!(records.all(), ["shipped 1"]);
 
-        db::default_connection_for::<Sqlite>()?
+        db::default_connection()?
             .transaction({
                 let records = records.clone();
                 async move |_| {
@@ -317,7 +317,7 @@ async fn tagged_listeners_are_discovered_with_their_transaction_timing() -> lara
         .create();
     let records = app.resolve::<Records>().await;
     app.scope(async || {
-        db::default_connection_for::<Sqlite>()?
+        db::default_connection()?
             .transaction({
                 let records = records.clone();
                 async move |_| {

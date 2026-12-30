@@ -1,6 +1,6 @@
 use crate::console::ConsoleInternals as _;
 
-use super::{Log, serve};
+use super::{Log, front, serve};
 use crate::console::{Commands, Console, clap, trap_stop};
 
 pub fn register(commands: &mut Commands) {
@@ -54,6 +54,7 @@ impl Start {
             return Ok(1);
         }
 
+        let front = front();
         let tls = settings
             .tls
             .as_ref()
@@ -83,7 +84,7 @@ impl Start {
             "Reverb running at `{scheme}://{local}{path}`. Press Ctrl+C to stop."
         ));
 
-        let server = serve(listener, &settings, tls, log, async move {
+        let server = serve(listener, &settings, &front, tls, log, async move {
             let _ = stop.wait_for(|stopped| *stopped).await;
         });
         let mut server = std::pin::pin!(server);

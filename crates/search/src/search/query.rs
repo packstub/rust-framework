@@ -416,12 +416,12 @@ impl<M: Searchable> Query<M> {
     /// Awaiting the page fails as [`get`](Self::get) does.
     #[track_caller]
     pub fn paginate(&self, per_page: u64) -> Paginate<Paginator<M>> {
-        let search = self.clone();
+        let search = self.unlimited();
         let caller = Location::caller();
         paginate_with(per_page, move |offset, limit| {
             Box::pin(
                 async move {
-                    match search.unlimited().prepare().await? {
+                    match search.prepare().await? {
                         Prepared::Database(query) => {
                             let total = query.count().await?;
                             let items = if offset < total {
@@ -456,12 +456,12 @@ impl<M: Searchable> Query<M> {
     /// Awaiting the page fails as [`get`](Self::get) does.
     #[track_caller]
     pub fn simple_paginate(&self, per_page: u64) -> Paginate<SimplePaginator<M>> {
-        let search = self.clone();
+        let search = self.unlimited();
         let caller = Location::caller();
         simple_paginate_with(per_page, move |offset, limit| {
             Box::pin(
                 async move {
-                    match search.unlimited().prepare().await? {
+                    match search.prepare().await? {
                         Prepared::Database(query) => query.offset(offset).limit(limit).get().await,
                         Prepared::Fused(rankings) => {
                             load(&search.base, rankings.window(offset, Some(limit)).keys).await
@@ -489,7 +489,7 @@ impl<M: Searchable> Query<M> {
     /// Check the search against the rules every engine follows, then choose what answers it.
     async fn prepare(&self) -> Result<Prepared<M>> {
         let model = M::META.name;
-        // Blank terms match every indexed row in a text search, as in Scout, but there's no meaning
+        // Blank terms match every indexed row in a text search, but there's no meaning...
         // to compare...
         if self.mode != Mode::Text && self.terms.trim().is_empty() {
             return Err(crate::error::fail(format!(
@@ -519,7 +519,7 @@ impl<M: Searchable> Query<M> {
         self.check_mode(&sort)?;
         let engine = engine::current().await?;
         if engine.is_none() && self.mode != Mode::Text {
-            // The database compares the model's own embeddings. A remote engine may embed the
+            // The database compares the model's own embeddings. A remote engine may embed the...
             // documents itself, and fails when it doesn't...
             if index.dimensions.is_none() {
                 return Err(semantic::no_embedding_field(what, model));
@@ -530,9 +530,9 @@ impl<M: Searchable> Query<M> {
         let ranking = match self.mode {
             Mode::Text => Ranking::Text,
             Mode::Semantic | Mode::Hybrid => {
-                // The `discard` engine finds nothing, so it doesn't embed the terms.
+                // The `discard` engine finds nothing, so it doesn't embed the terms...
                 let vector = match index.dimensions {
-                    Some(_) if !engine::discards() => semantic::embed(&index, model, what, vec![self.terms.clone()])
+                    Some(_) if !engine::discards() => semantic::embed(&index, what, vec![self.terms.clone()], true)
                         .await?
                         .pop(),
                     _ => None,
@@ -622,12 +622,11 @@ impl<M: Searchable> Query<M> {
                 min_similarity,
             } => Prepared::Database(Box::new(engine::database::semantic(
                 base,
-                index,
                 &self.filters,
                 vector,
                 min_similarity.unwrap_or(semantic::DEFAULT_MIN_SIMILARITY),
                 &request,
-            )?)),
+            ))),
             Ranking::Hybrid {
                 vector: Some(vector),
                 min_similarity,
@@ -641,7 +640,7 @@ impl<M: Searchable> Query<M> {
                 };
                 let text = engine::database::query(base.clone(), index, &self.filters, &[], &window)?;
                 let min_similarity = min_similarity.unwrap_or(semantic::DEFAULT_MIN_SIMILARITY);
-                let meaning = engine::database::semantic(base, index, &self.filters, vector, min_similarity, &window)?;
+                let meaning = engine::database::semantic(base, &self.filters, vector, min_similarity, &window);
                 Prepared::Fused(Rankings {
                     text: keys_of::<M>(&text.pluck(M::META.key).await?)?,
                     text_weight: *text_weight,
@@ -712,20 +711,24 @@ async fn load<M: Searchable>(base: &Builder<M>, keys: Vec<Json>) -> Result<Vec<M
     Ok(order.iter().filter_map(|key| by_key.remove(key)).collect())
 }
 
-/// The model keys that an engine returned. An engine that stores keys as text, such as Typesense, returns `"5"` for the integer key 5.
+/// The model keys that an engine returned. An engine that stores keys as text, such as Typesense,
+/// returns `"5"` for the integer key 5.
 fn decode<M: Model>(keys: &[Json]) -> Result<Vec<M::Key>> {
     keys.iter().map(decode_key::<M>).collect()
 }
 
 fn decode_key<M: Model>(key: &Json) -> Result<M::Key> {
-    match serde_json::from_value(key.clone()) {
-        Ok(key) => Ok(key),
-        Err(error) => match key {
-            Json::String(text) => match serde_json::from_str::<Json>(text) {
-                Ok(number @ Json::Number(_)) => Ok(serde_json::from_value(number)?),
-                _ => Err(error.into()),
-            },
-            _ => Err(error.into()),
-        },
+    let error = match serde_json::from_value(key.clone()) {
+        Ok(key) => return Ok(key),
+        Err(error) => error,
+    };
+
+    // Some engines return numeric keys as strings...
+    if let Json::String(text) = key
+        && let Ok(number @ Json::Number(_)) = serde_json::from_str(text)
+    {
+        return Ok(serde_json::from_value(number)?);
     }
+
+    Err(error.into())
 }

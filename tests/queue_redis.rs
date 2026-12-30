@@ -357,7 +357,7 @@ async fn released_jobs_go_to_the_back_of_the_queue_and_delayed_jobs_wait() {
     app.scope(async || Note("cleared later".into()).dispatch().delay(1.minutes()).await)
         .await
         .unwrap();
-    app.command("queue:clear")
+    app.command("queue:clear --force")
         .await
         .assert_successful()
         .assert_error_output_contains("2 jobs cleared from `redis:");
@@ -693,7 +693,7 @@ async fn each_queue_keeps_its_jobs_on_one_node_of_a_cluster() {
         .collect();
     let expected: Vec<_> = queues.iter().map(|queue| format!("{queue} as attempt 1")).collect();
     assert_eq!(notes, expected, "each queue's job ran, in the queues' order");
-    app.command(&format!("queue:clear --queue={}", queues[0]))
+    app.command(&format!("queue:clear --force --queue={}", queues[0]))
         .await
         .assert_successful()
         .assert_error_output_contains("1 job cleared from `redis:");

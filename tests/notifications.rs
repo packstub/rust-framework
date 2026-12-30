@@ -3,12 +3,14 @@ use laravel::auth::Authenticated;
 use laravel::config::Env;
 use laravel::config::mail::Resend;
 use laravel::crypt::{Cipher, Encrypter};
+use laravel::foundation::ApplicationBuilder;
 use laravel::http::client;
 use laravel::mail::{self, Address, Mailable};
 use laravel::notification;
 use laravel::notification::{
     Mail, Notification, Receives, ReceivesMail, ReceivesSms, Selected, Sms, ToChannel, ToMail, ToSms,
 };
+use laravel::queue::Refused;
 use laravel::sms::{self, PhoneNumber};
 use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
@@ -59,7 +61,7 @@ impl Receives<Webhook> for User {
     }
 }
 
-// A channel as a package would write it: posts the message's JSON to the notifiable's URL. It
+// A channel as a package would write it: posts the message's JSON to the notifiable's URL. It...
 // shares the built-in mail channel's name, so notifications that pick both must still send both...
 #[derive(Clone, Copy)]
 struct Webhook;
@@ -78,13 +80,15 @@ impl From<String> for WebhookMessage {
 #[notification::channel(name = "mail")]
 impl Webhook {
     async fn send(url: String, message: WebhookMessage) -> laravel::Result<()> {
-        client::post(url).json(&message).ensure_successful().await?;
+        let response = client::post(url).json(&message).ensure_successful().await?;
+        if response.text() == "blocked" {
+            return Err(Refused::new("the user blocked the bot").into());
+        }
 
         Ok(())
     }
 }
 
-// Sends the webhook to everyone who has one, and email only to admins, which is decided at runtime...
 struct ServerDown {
     host: &'static str,
 }
@@ -158,7 +162,6 @@ impl InvoicePaid {
     }
 }
 
-// Lists both channels without overriding `channels`, so every user gets both...
 struct Deployed;
 
 impl Notification<User> for Deployed {
@@ -201,6 +204,10 @@ impl ToSms<User> for BrokenFor {
 }
 
 fn app(root: &TempDir) -> Application {
+    configure(root).create()
+}
+
+fn configure(root: &TempDir) -> ApplicationBuilder {
     Application::configure()
         .replace_env(Env::from_iter([
             ("APP_BASE_PATH", root.to_str().unwrap()),
@@ -215,7 +222,6 @@ fn app(root: &TempDir) -> Application {
             config.mail.queue = Some("mail".into());
             config.sms.queue = Some("sms".into());
         })
-        .create()
 }
 
 fn views() -> TempDir {
@@ -501,6 +507,71 @@ async fn package_channels_send_to_each_notifiable_route() {
             assert_eq!(sent[3], hook("james", "Ping"));
         })
         .await;
+}
+
+#[cfg(feature = "database-sqlite")]
+#[tokio::test]
+async fn a_queued_message_a_package_channel_refuses_fails_without_another_attempt() {
+    use laravel::config::database::ConnectionConfig;
+    use laravel::config::queue::DatabaseQueue;
+    use laravel::container::Inject;
+    use laravel::db;
+    use laravel::event::Event;
+    use laravel::queue::events::JobProcessed;
+    use laravel::testing::MakesConsoleRequests;
+
+    use crate::queue::Records;
+    use crate::queue::database::{create_failed_table, create_table};
+
+    let root = views();
+    let url = format!("sqlite://{}?mode=rwc", root.join("queue.sqlite").display());
+    let app = configure(&root)
+        .with_config(move |config, _| {
+            config.database.default = "primary".into();
+            config
+                .database
+                .connections
+                .insert("primary".into(), ConnectionConfig::new(url));
+            config.queue.add_connection("database", DatabaseQueue::new());
+            config.queue.default = "database".into();
+        })
+        .with_services(|services| {
+            services.instance(Records::default());
+        })
+        .with_events(|events, _| {
+            events.listen(|event: Event<JobProcessed>, seen: Inject<Records>| async move {
+                seen.push(format!("attempt {} {}", event.job.attempt, event.outcome));
+            });
+        })
+        .create();
+
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        for sql in [
+            create_table(connection.driver()),
+            create_failed_table(connection.driver()),
+        ] {
+            connection.query(sql).statement().await?;
+        }
+        let _http = client::fake()
+            .with("hooks.example.com/blocked", client::response().body("blocked"))
+            .with("hooks.example.com/down", client::response().status(503));
+
+        for route in ["blocked", "down"] {
+            let user = User::new("Taylor", None, None).with_webhook(&format!("https://hooks.example.com/{route}"));
+            notification::to(&user).queue(Pinged).await?;
+        }
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        app.resolve::<Records>().await.all(),
+        ["attempt 1 failed", "attempt 1 retrying"]
+    );
 }
 
 #[tokio::test]

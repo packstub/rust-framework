@@ -134,19 +134,8 @@ fn key_text(key: &Json) -> String {
 }
 
 /// `search`'s window: how many results to skip and how many to return.
-const fn window(search: &Search) -> (u64, u64) {
-    (
-        search.offset,
-        match search.limit {
-            Some(limit) => limit,
-            None => DEFAULT_LIMIT,
-        },
-    )
-}
-
-/// Merge the search's options into `body`, each replacing Laravel's value of the same name.
-fn merge(body: &mut serde_json::Map<String, Json>, search: &Search) {
-    body.extend(search.options.clone());
+fn window(search: &Search) -> (u64, u64) {
+    (search.offset, search.limit.unwrap_or(DEFAULT_LIMIT))
 }
 
 /// An index name as a URL path segment.

@@ -5,20 +5,12 @@ use laravel::config::Env;
 use laravel::config::redis::ConnectionConfig;
 use laravel::config::session::Driver;
 use laravel::crypt::{Cipher, Encrypter};
-use laravel::http::Request;
 use laravel::redis::{Commands, RedisManager, client};
 use laravel::testing::MakesHttpRequests;
 use serde_json::json;
-use tokio::sync::Notify;
 
+use crate::session_stores::{self, Gate};
 use crate::support::redis::{key, server};
-
-/// Holds `/slow` requests after they've read the session, until the test releases them.
-#[derive(Default)]
-struct Gate {
-    started: Notify,
-    release: Notify,
-}
 
 fn application(prefix: &str) -> Application {
     let (url, prefix) = (server(), prefix.to_owned());
@@ -41,40 +33,7 @@ fn application(prefix: &str) -> Application {
             app.instance(Gate::default());
         })
         .with_routing(|routing, _| {
-            routing.web(|route| {
-                #[derive(serde::Deserialize, laravel::validation::Validate)]
-                struct Remembered {
-                    #[serde(default)]
-                    name: String,
-                }
-                route.post("/remember", |request: Request| async move {
-                    let session = request.session()?;
-                    session.put("name", request.parse::<Remembered>()?.name);
-                    Ok::<_, laravel::Error>(session.id())
-                });
-                route.get("/show", |request: Request| async move {
-                    Ok::<_, laravel::Error>(laravel::http::Json(json!({
-                        "id": request.session()?.id(),
-                        "name": request.session()?.get::<String>("name"),
-                    })))
-                });
-                route.get("/slow", |request: Request| async move {
-                    let gate = laravel::resolve::<Gate>().await?;
-                    gate.started.notify_one();
-                    gate.release.notified().await;
-                    Ok::<_, laravel::Error>(request.session()?.id())
-                });
-                route.post("/login", |request: Request| async move {
-                    let session = request.session()?;
-                    session.regenerate()?;
-                    Ok::<_, laravel::Error>(session.id())
-                });
-                route.post("/logout", |request: Request| async move {
-                    let session = request.session()?;
-                    session.invalidate()?;
-                    Ok::<_, laravel::Error>(session.id())
-                });
-            });
+            routing.web(session_stores::routes);
         })
         .create()
 }
@@ -118,14 +77,7 @@ async fn sessions_are_kept_on_the_session_connection_for_their_lifetime() -> lar
         .await
         .assert_json(json!({ "id": login_id, "name": "Taylor" }));
 
-    let gate = app.resolve::<Gate>().await;
-    let (_, new_id) = tokio::join!(app.get("/slow").with_cookies_from(&login), async {
-        gate.started.notified().await;
-        let new_id = app.post("/logout").with_cookies_from(&login).await.text();
-        gate.release.notify_one();
-        new_id
-    });
-    assert_ne!(new_id, login_id);
+    session_stores::assert_logout_during_request(&app, &login).await;
     assert!(
         !sessions.exists(format!("{prefix}{login_id}").as_str()).await?,
         "a request in flight during logout doesn't store the invalidated session again"
@@ -133,7 +85,8 @@ async fn sessions_are_kept_on_the_session_connection_for_their_lifetime() -> lar
     app.get("/show")
         .with_cookies_from(&first)
         .await
-        .assert_json(json!({ "id": id, "name": null }));
+        .assert_json_path("name", json!(null))
+        .assert_json_path_where("id", |fresh: String| fresh != id);
 
     Ok(())
 }

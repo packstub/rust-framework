@@ -13,9 +13,7 @@ use laravel::testing::{MakesHttpRequests, TestResponse};
 use rstest::rstest;
 use serde_json::json;
 
-use crate::support;
-
-use support::TempDir;
+use crate::support::TempDir;
 
 const REQUESTS: usize = 50;
 

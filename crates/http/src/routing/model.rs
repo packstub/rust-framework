@@ -1,6 +1,7 @@
-use std::any::type_name;
+use std::any::{TypeId, type_name};
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use axum::extract::FromRequestParts;
 use http::request::Parts;
@@ -57,20 +58,28 @@ pub trait RouteModel: Clone + Send + Sync + 'static {
     fn find(key: Self::Key) -> impl Future<Output = Result<Option<Self>>> + Send;
 
     /// The record that `param` names, among the records owned by `parents`, which are the
-    /// parameters before it. By default, this parses the key and calls [`find`](Self::find).
+    /// parameters before it. By default, this parses the key and calls [`find`](Self::find), and
+    /// fails with a `500` when the route names a custom field or scopes the binding to a parent.
     /// `#[model]` narrows the search by the model's relationships, and finds the record by the
     /// field the route names, as `{post:slug}` does.
     #[doc(hidden)]
     fn __find_in_route<'a>(
         param: &'a __Parameter,
-        _parents: &'a [__Parameter],
+        parents: &'a [__Parameter],
     ) -> impl Future<Output = Result<Option<Self>>> + Send + 'a {
-        let key = match &param.field {
-            Some(field) => Err(crate::error::fail(format!(
+        let key = match (&param.field, parents.last()) {
+            (Some(field), _) => Err(crate::error::fail(format!(
                 "can't find a `{}` by `{field}`: only a `#[model]` is found by the field a route names, as in `{{post:slug}}`",
                 type_name::<Self>()
             ))),
-            None => parse::<Self::Key>(&[(param.name.clone(), param.value.clone())], |error| {
+            (None, Some(parent)) => Err(crate::error::fail(format!(
+                "can't scope `{{{}}}` to `{{{}}}`: only a `#[model]` supports scoped bindings, not `{}`. Call \
+                 `without_scoped_bindings()` on the route",
+                param.name,
+                parent.name,
+                type_name::<Self>()
+            ))),
+            (None, None) => parse::<Self::Key>(&[(param.name.clone(), param.value.clone())], |error| {
                 format!(
                     "the `{}` route parameter doesn't fit `{}`: {error}",
                     param.name,
@@ -91,6 +100,7 @@ pub struct __Parameter {
     pub name: String,
     pub value: String,
     pub field: Option<String>,
+    pub extractors: Arc<[TypeId]>,
 }
 
 /// A handler argument that holds the record named by the route's [`RouteModel::PARAMETER`]. It
@@ -139,46 +149,36 @@ pub async fn find<T: RouteModel>(parts: &Parts, name: &str) -> Result<T> {
 /// them. `model` names the type to find, for error messages. This function isn't generic, so it
 /// compiles once for every model.
 fn located(parts: &Parts, name: &str, model: &str) -> Result<(__Parameter, Vec<__Parameter>)> {
-    let from_context = if parts.extensions.get::<CurrentRoute>().is_none() {
-        use crate::context::Internals as _;
-        crate::context::Context::with_current(|ctx| ctx.request()?.current_route().cloned()).flatten()
-    } else {
-        None
-    };
-    let route = parts
-        .extensions
-        .get::<CurrentRoute>()
-        .or_else(|| {
-            from_context
-                .as_deref()
-                .and_then(|any| any.downcast_ref::<CurrentRoute>())
-        })
-        .ok_or_else(|| crate::error::fail(format!("can't find a `{model}`: no route has matched")))?;
-    let mut params: Vec<__Parameter> = route
-        .params()
-        .iter()
-        .map(|(name, value)| __Parameter {
-            name: name.clone(),
-            value: value.clone(),
-            field: route.field(name).map(str::to_owned),
-        })
-        .collect();
-    let Some(index) = params.iter().position(|param| param.name == name) else {
-        return Err(crate::error::fail(format!(
-            "can't find a `{model}`: the route has no `{name}` parameter; to find it by another parameter, \
+    CurrentRoute::with_from_parts(parts, |route| {
+        let extractors = route.extractors();
+        let mut params: Vec<__Parameter> = route
+            .params()
+            .iter()
+            .map(|(name, value)| __Parameter {
+                name: name.clone(),
+                value: value.clone(),
+                field: route.field(name).map(str::to_owned),
+                extractors: Arc::clone(extractors),
+            })
+            .collect();
+        let Some(index) = params.iter().position(|param| param.name == name) else {
+            return Err(crate::error::fail(format!(
+                "can't find a `{model}`: the route has no `{name}` parameter; to find it by another parameter, \
                  call `request.model(\"...\")`"
-        )));
-    };
-    let param = params.remove(index);
-    params.truncate(index);
-    if !route.scopes_binding(&param) {
-        params.clear();
-    } else if let Some(unscoped) = params.iter().rposition(|parent| !route.scopes_binding(parent)) {
-        // Stop the ancestor chain at the nearest parent that binds independently...
-        params.drain(..unscoped);
-    }
+            )));
+        };
+        let param = params.remove(index);
+        params.truncate(index);
+        if !route.scopes_binding(&param) {
+            params.clear();
+        } else if let Some(unscoped) = params.iter().rposition(|parent| !route.scopes_binding(parent)) {
+            // Stop the ancestor chain at the nearest parent that binds independently...
+            params.drain(..unscoped);
+        }
 
-    Ok((param, params))
+        Ok((param, params))
+    })
+    .ok_or_else(|| crate::error::fail(format!("can't find a `{model}`: no route has matched")))?
 }
 
 /// The `T` that `param` names, among the records owned by `parents`, which are the parameters

@@ -11,7 +11,7 @@ use crate::Application;
 use crate::context::{Context, Internals};
 use crate::queue::__queueable::ModelRows;
 use crate::queue::{QueueManager, QueueManagerInternals as _};
-use crate::workflow::store::{Created, Delivery, EntryStatus, Kind, NewRun};
+use crate::workflow::store::{Created, Delivery, EntryStatus, Kind};
 use crate::workflow::{Manager, RunId, RunInfo, Status, StepInfo, Token, Workflow};
 
 /// Runs a workflow in the test's process, without a queue or a worker.
@@ -122,17 +122,14 @@ impl<W: Workflow> TestWorkflow<W> {
                     .unwrap_or_else(|error| panic!("the workflow's queue isn't defined: {error}"));
                 let input = crate::queue::store_queueable("workflow", W::NAME, &workflow, &mut ModelRows::new())
                     .unwrap_or_else(|error| panic!("the workflow doesn't encode: {error}"));
-                let id = RunId::generate();
-                let now = crate::workflow::now();
-                let mut run = NewRun::__starting(
-                    id,
+                let run = crate::workflow::starting_run(
                     W::NAME.to_owned(),
                     input.to_string(),
-                    crate::workflow::encode_context(&context).unwrap_or_default(),
+                    &context,
                     (connection, queue),
-                    now,
+                    tokens,
                 );
-                run.tokens = tokens;
+                let id = run.id;
                 match store(&context).create(run).await {
                     Ok(Created::Saved) => {}
                     Ok(Created::Taken { token, owner }) => {
@@ -451,7 +448,7 @@ impl TestRun {
         let tries = self.step(name).map_or(0, |step| step.tries());
         assert_eq!(
             tries, count,
-            "the step `{name}` was tried {tries} times, not {count}: {self:?}"
+            "the step `{name}` was tried {tries} times, not {count}\n{self:?}"
         );
         self
     }

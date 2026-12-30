@@ -17,9 +17,9 @@ pub(super) type Factory =
 
 pub struct Factories(pub(super) HashMap<String, Factory>);
 
-impl std::fmt::Debug for Factories {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("Factories").finish_non_exhaustive()
+impl fmt::Debug for Factories {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Factories").finish_non_exhaustive()
     }
 }
 
@@ -91,9 +91,21 @@ impl Drivers {
         );
         self
     }
+}
 
-    #[doc(hidden)]
-    pub fn register(self, app: &Bindings) -> Result<Option<Factories>> {
+/// Framework-only helpers on [`Drivers`].
+pub trait DriversInternals {
+    /// Validates configured custom cache drivers and returns their factories unless the
+    /// application already bound a [`CacheManager`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when a configured custom driver isn't registered or failover configuration is invalid.
+    fn register(self, app: &Bindings) -> Result<Option<Factories>>;
+}
+
+impl DriversInternals for Drivers {
+    fn register(self, app: &Bindings) -> Result<Option<Factories>> {
         for (name, store) in &app.config().cache.stores {
             if let StoreConfig::Custom(store) = store
                 && !self.factories.contains_key(&store.driver.to_ascii_lowercase())

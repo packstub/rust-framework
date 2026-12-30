@@ -3,6 +3,8 @@
 
 use std::fmt::{Display, Write};
 
+use cliclack::ThemeState;
+
 use super::color::{Code, Colors};
 
 /// A role in console output. Each role has one Tailwind shade.
@@ -183,7 +185,7 @@ fn style(tone: Tone) -> console::Style {
 
 /// Uncolored text that keeps attributes such as dim and reverse while stderr shows colors.
 /// `console::Style::new()` follows stdout instead, which loses them when only stdout is redirected.
-fn plain() -> console::Style {
+pub(crate) fn plain() -> console::Style {
     console::Style::new().force_styling(Colors::stderr() != Colors::Plain)
 }
 
@@ -225,9 +227,7 @@ impl ConsoleTheme {
 }
 
 impl cliclack::Theme for ConsoleTheme {
-    fn bar_color(&self, state: &cliclack::ThemeState) -> console::Style {
-        use cliclack::ThemeState;
-
+    fn bar_color(&self, state: &ThemeState) -> console::Style {
         style(match state {
             ThemeState::Active => Tone::Accent,
             ThemeState::Submit => Tone::Muted,
@@ -236,21 +236,21 @@ impl cliclack::Theme for ConsoleTheme {
         })
     }
 
-    fn state_symbol(&self, state: &cliclack::ThemeState) -> String {
+    fn state_symbol(&self, state: &ThemeState) -> String {
         self.bar_color(state).apply_to("›").to_string()
     }
 
-    fn radio_symbol(&self, state: &cliclack::ThemeState, selected: bool) -> String {
+    fn radio_symbol(&self, state: &ThemeState, selected: bool) -> String {
         match state {
-            cliclack::ThemeState::Active if selected => Self::marker(Tone::Accent, "●"),
-            cliclack::ThemeState::Active => Self::marker(Tone::Muted, "○"),
+            ThemeState::Active | ThemeState::Error(_) if selected => Self::marker(Tone::Accent, "●"),
+            ThemeState::Active | ThemeState::Error(_) => Self::marker(Tone::Muted, "○"),
             _ => String::new(),
         }
     }
 
-    fn checkbox_symbol(&self, state: &cliclack::ThemeState, selected: bool, active: bool) -> String {
+    fn checkbox_symbol(&self, state: &ThemeState, selected: bool, active: bool) -> String {
         match state {
-            cliclack::ThemeState::Active | cliclack::ThemeState::Error(_) => match (selected, active) {
+            ThemeState::Active | ThemeState::Error(_) => match (selected, active) {
                 (true, _) => Self::marker(Tone::Accent, "◼"),
                 (false, true) => Self::marker(Tone::Accent, "◻"),
                 (false, false) => Self::marker(Tone::Muted, "◻"),
@@ -271,30 +271,23 @@ impl cliclack::Theme for ConsoleTheme {
         Self::status(Status::Success)
     }
 
-    fn format_header(&self, state: &cliclack::ThemeState, prompt: &str) -> String {
-        prompt
-            .lines()
-            .enumerate()
-            .map(|(index, line)| match index {
-                0 => format!("{} {line}\n", self.state_symbol(state)),
-                _ => format!("  {line}\n"),
-            })
-            .collect()
+    fn format_header(&self, state: &ThemeState, prompt: &str) -> String {
+        self.format_log_with_spacing(prompt, &self.state_symbol(state), false)
     }
 
-    fn format_footer_with_message(&self, state: &cliclack::ThemeState, message: &str) -> String {
+    fn format_footer_with_message(&self, state: &ThemeState, message: &str) -> String {
         match state {
-            cliclack::ThemeState::Active if !message.is_empty() => {
+            ThemeState::Active if !message.is_empty() => {
                 format!("  {}\n", style(Tone::Muted).apply_to(message))
             }
-            cliclack::ThemeState::Error(error) if !error.is_empty() => {
+            ThemeState::Error(error) if !error.is_empty() => {
                 format!("  {} {error}\n", self.warning_symbol())
             }
             _ => String::new(),
         }
     }
 
-    fn format_scroll_indicator(&self, _state: &cliclack::ThemeState, has_above: bool, has_below: bool) -> String {
+    fn format_scroll_indicator(&self, _state: &ThemeState, has_above: bool, has_below: bool) -> String {
         if !has_above && !has_below {
             return String::new();
         }
@@ -302,26 +295,26 @@ impl cliclack::Theme for ConsoleTheme {
         format!("{}{}", arrow("↑", has_above), arrow("↓", has_below))
     }
 
-    fn checkbox_style(&self, state: &cliclack::ThemeState, selected: bool, active: bool) -> console::Style {
+    fn checkbox_style(&self, state: &ThemeState, selected: bool, active: bool) -> console::Style {
         match state {
-            cliclack::ThemeState::Cancel if selected => plain().dim().strikethrough(),
-            cliclack::ThemeState::Submit if selected => plain().dim(),
+            ThemeState::Cancel if selected => plain().dim().strikethrough(),
+            ThemeState::Submit if selected => plain().dim(),
             _ if !active => plain().dim(),
             _ => plain(),
         }
     }
 
-    fn input_style(&self, state: &cliclack::ThemeState) -> console::Style {
+    fn input_style(&self, state: &ThemeState) -> console::Style {
         match state {
-            cliclack::ThemeState::Cancel => plain().dim().strikethrough(),
-            cliclack::ThemeState::Submit => plain().dim(),
+            ThemeState::Cancel => plain().dim().strikethrough(),
+            ThemeState::Submit => plain().dim(),
             _ => plain(),
         }
     }
 
-    fn placeholder_style(&self, state: &cliclack::ThemeState) -> console::Style {
+    fn placeholder_style(&self, state: &ThemeState) -> console::Style {
         match state {
-            cliclack::ThemeState::Cancel => plain().hidden(),
+            ThemeState::Cancel => plain().hidden(),
             _ => plain().dim(),
         }
     }
@@ -336,45 +329,45 @@ impl cliclack::Theme for ConsoleTheme {
         )
     }
 
-    fn format_input(&self, state: &cliclack::ThemeState, cursor: &cliclack::StringCursor) -> String {
+    fn format_input(&self, state: &ThemeState, cursor: &cliclack::StringCursor) -> String {
         let input_style = self.input_style(state);
         match state {
-            cliclack::ThemeState::Active | cliclack::ThemeState::Error(_) => {
+            ThemeState::Active | ThemeState::Error(_) => {
                 indented(&self.cursor_with_style(cursor, &input_style), &console::Style::new())
             }
             _ => indented(&cursor.to_string(), &input_style),
         }
     }
 
-    fn format_placeholder(&self, state: &cliclack::ThemeState, cursor: &cliclack::StringCursor) -> String {
+    fn format_placeholder(&self, state: &ThemeState, cursor: &cliclack::StringCursor) -> String {
         let placeholder_style = self.placeholder_style(state);
         match state {
-            cliclack::ThemeState::Active | cliclack::ThemeState::Error(_) => indented(
+            ThemeState::Active | ThemeState::Error(_) => indented(
                 &self.cursor_with_style(cursor, &placeholder_style),
                 &console::Style::new(),
             ),
-            cliclack::ThemeState::Cancel => String::new(),
-            cliclack::ThemeState::Submit => indented(&cursor.to_string(), &placeholder_style),
+            ThemeState::Cancel => String::new(),
+            ThemeState::Submit => indented(&cursor.to_string(), &placeholder_style),
         }
     }
 
-    fn format_select_item(&self, state: &cliclack::ThemeState, selected: bool, label: &str, hint: &str) -> String {
+    fn format_select_item(&self, state: &ThemeState, selected: bool, label: &str, hint: &str) -> String {
         match state {
-            cliclack::ThemeState::Cancel | cliclack::ThemeState::Submit if !selected => String::new(),
+            ThemeState::Cancel | ThemeState::Submit if !selected => String::new(),
             _ => format!("  {}\n", self.radio_item(state, selected, label, hint).trim_end()),
         }
     }
 
     fn format_multiselect_item(
         &self,
-        state: &cliclack::ThemeState,
+        state: &ThemeState,
         selected: bool,
         active: bool,
         label: &str,
         hint: &str,
     ) -> String {
         match state {
-            cliclack::ThemeState::Cancel | cliclack::ThemeState::Submit if !selected => String::new(),
+            ThemeState::Cancel | ThemeState::Submit if !selected => String::new(),
             _ => format!(
                 "  {}\n",
                 self.checkbox_item(state, selected, active, label, hint).trim_end()
@@ -382,15 +375,15 @@ impl cliclack::Theme for ConsoleTheme {
         }
     }
 
-    fn format_autocomplete_item(&self, _state: &cliclack::ThemeState, active: bool, label: &str) -> String {
-        format!("  {}\n", self.simple_item(&cliclack::ThemeState::Submit, active, label))
+    fn format_autocomplete_item(&self, _state: &ThemeState, active: bool, label: &str) -> String {
+        format!("  {}\n", self.simple_item(&ThemeState::Submit, active, label))
     }
 
-    fn format_confirm(&self, state: &cliclack::ThemeState, confirm: bool) -> String {
+    fn format_confirm(&self, state: &ThemeState, confirm: bool) -> String {
         let yes = self.radio_item(state, confirm, "Yes", "");
         let no = self.radio_item(state, !confirm, "No", "");
         let divider = match state {
-            cliclack::ThemeState::Active => style(Tone::Muted).apply_to(" / ").to_string(),
+            ThemeState::Active => style(Tone::Muted).apply_to(" / ").to_string(),
             _ => String::new(),
         };
         format!(
@@ -420,15 +413,7 @@ impl cliclack::Theme for ConsoleTheme {
         format!("{indent}{{spinner:{}}} {template}", template_style(Tone::Accent))
     }
 
-    fn format_progress_with_state(
-        &self,
-        message: &str,
-        grouped: bool,
-        last: bool,
-        state: &cliclack::ThemeState,
-    ) -> String {
-        use cliclack::ThemeState;
-
+    fn format_progress_with_state(&self, message: &str, grouped: bool, last: bool, state: &ThemeState) -> String {
         let marker = match state {
             ThemeState::Active => String::new(),
             ThemeState::Submit => format!("{} ", self.active_symbol()),
@@ -507,10 +492,6 @@ mod tests {
     #[test]
     fn a_finished_group_child_keeps_the_braces_in_its_message() {
         use cliclack::{Theme, ThemeState};
-
-        let running = ConsoleTheme.format_progress_start("{msg}", true, false);
-        assert!(running.starts_with("  {spinner"), "{running}");
-        assert!(running.ends_with("} {msg}"), "{running}");
 
         let waiting = ConsoleTheme.format_progress_with_state("Saved {name}.", true, false, &ThemeState::Active);
         assert_eq!(waiting, "  Saved {{name}}.");

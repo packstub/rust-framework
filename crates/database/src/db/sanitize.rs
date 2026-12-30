@@ -20,7 +20,7 @@ pub(super) fn sanitize(sql: &str, driver: Driver) -> Option<String> {
                 i = string_end(bytes, i, b'\'', mysql)?;
                 out.push('?');
             }
-            // MySQL quotes strings with double quotes too; elsewhere they quote identifiers.
+            // MySQL quotes strings with double quotes too; elsewhere they quote identifiers...
             b'"' if mysql => {
                 i = string_end(bytes, i, b'"', true)?;
                 out.push('?');
@@ -30,7 +30,7 @@ pub(super) fn sanitize(sql: &str, driver: Driver) -> Option<String> {
                 out.push_str(&sql[i..end]);
                 i = end;
             }
-            // A prefixed string, such as `x'ff'`, `b'01'`, `E'\n'`, or `N'name'`.
+            // A prefixed string, such as `x'ff'`, `b'01'`, `E'\n'`, or `N'name'`...
             b'x' | b'X' | b'b' | b'B' | b'e' | b'E' | b'n' | b'N'
                 if !follows_word && bytes.get(i + 1) == Some(&b'\'') =>
             {
@@ -55,7 +55,7 @@ pub(super) fn sanitize(sql: &str, driver: Driver) -> Option<String> {
                     i += 1 + digits;
                     continue;
                 }
-                // A dollar-quoted string, such as `$$text$$` or `$tag$text$tag$`.
+                // A dollar-quoted string, such as `$$text$$` or `$tag$text$tag$`...
                 let tag_length = rest[1..].bytes().take_while(|byte| is_word(*byte)).count();
                 if rest.as_bytes().get(1 + tag_length) != Some(&b'$') {
                     out.push('$');
@@ -87,7 +87,7 @@ pub(super) fn sanitize(sql: &str, driver: Driver) -> Option<String> {
 
 /// Where the string quoted by `quote` at `start` ends, after its closing quote. A doubled quote
 /// continues the string, as does a backslash escape when `backslashes` allows it.
-fn string_end(bytes: &[u8], start: usize, quote: u8, backslashes: bool) -> Option<usize> {
+pub(super) fn string_end(bytes: &[u8], start: usize, quote: u8, backslashes: bool) -> Option<usize> {
     let mut i = start + 1;
     while i < bytes.len() {
         match bytes[i] {
@@ -182,7 +182,7 @@ mod tests {
             sanitize(r"select 'a\', 'secret'", Driver::Postgres).as_deref(),
             Some("select ?, ?")
         );
-        // ...while MySQL's do, so the quote never closes.
+        // ...while MySQL's do, so the quote never closes...
         assert_eq!(sanitize(r"select 'a\'", Driver::MySql), None);
     }
 }

@@ -129,7 +129,7 @@ enum Message {
     Via(TokenStream),
 }
 
-/// Remove the method's `#[via(Channel)]` attribute, returning the channel...
+/// Remove the method's `#[via(Channel)]` attribute, returning the channel.
 fn take_via(method: &mut ImplItemFn) -> syn::Result<Option<TokenStream>> {
     let mut channel = None;
     let mut error = None;
@@ -187,21 +187,11 @@ pub(crate) fn expand_channel(options: ChannelOptions, implementation: ItemImpl) 
         .ok_or_else(|| syn::Error::new_spanned(ty, "a channel requires an async `send(route, message)` function"))?;
     let usage = "`send` is an async function that takes the route and the message, as in `async fn send(webhook: String, message: SlackMessage) -> laravel::Result<()>`";
     crate::syntax::require_async(&send.sig, usage)?;
-    let arguments: Vec<&Type> = send
-        .sig
-        .inputs
-        .iter()
-        .filter_map(|argument| match argument {
-            FnArg::Typed(argument) => Some(&*argument.ty),
-            FnArg::Receiver(_) => None,
-        })
-        .collect();
-    let [route, message] = arguments.as_slice() else {
-        return Err(syn::Error::new_spanned(&send.sig, usage));
+    let mut inputs = send.sig.inputs.iter();
+    let (route, message) = match (inputs.next(), inputs.next(), inputs.next()) {
+        (Some(FnArg::Typed(route)), Some(FnArg::Typed(message)), None) => (&*route.ty, &*message.ty),
+        _ => return Err(syn::Error::new_spanned(&send.sig, usage)),
     };
-    if send.sig.inputs.len() != 2 {
-        return Err(syn::Error::new_spanned(&send.sig, usage));
-    }
     let check = crate::syntax::method(&implementation, "check").map(|_| {
         quote! {
             fn check(__laravel_message: &Self::Message) -> ::laravel::Result<()> {
@@ -238,7 +228,7 @@ pub(crate) fn expand_channel(options: ChannelOptions, implementation: ItemImpl) 
 
 /// Let a method that can't fail return its message: a return type other than a `Result`
 /// becomes `laravel::Result<..>`, and the body runs in a closure, so `return` still works,
-/// whose value is wrapped in `Ok`...
+/// whose value is wrapped in `Ok`.
 fn wrap_in_result(method: &mut ImplItemFn) {
     let ReturnType::Type(_, ty) = &method.sig.output else {
         return;
@@ -262,7 +252,7 @@ fn wrap_in_result(method: &mut ImplItemFn) {
     method.sig.output = parse_quote!(-> ::laravel::Result<#ty>);
 }
 
-/// The notifiable type that a `mail`, `sms`, `slack`, `#[via]`, or `channels` method takes as `&N`, after `&self`...
+/// The notifiable type that a `mail`, `sms`, `slack`, `#[via]`, or `channels` method takes as `&N`, after `&self`.
 fn notifiable_of(method: &ImplItemFn) -> syn::Result<&Type> {
     let name = &method.sig.ident;
     if let Some(asyncness) = &method.sig.asyncness {

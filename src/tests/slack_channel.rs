@@ -1,14 +1,12 @@
 //! Tests of `slack::channel` that need an application.
 
-use crate::http::client::{self};
-use crate::notification::Slack;
-use crate::queue::delivery::Refused;
-use crate::slack::Message;
-
 use serde_json::json;
 
 use crate::config::Env;
-use laravel_notifications::slack::channel::*;
+use crate::http::client;
+use crate::notification::{Channel as _, Slack};
+use crate::queue::Refused;
+use crate::slack::{Message, Route};
 
 #[tokio::test]
 async fn only_lasting_refusals_are_undeliverable() {

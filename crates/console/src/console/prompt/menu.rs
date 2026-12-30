@@ -1,15 +1,15 @@
 use std::any::{Any, type_name};
 use std::fmt;
 use std::future::IntoFuture;
-use std::io;
 
 use futures_util::future::BoxFuture;
 
-use super::{Answer, ExpectedKind, Input, PromptError, PromptState, Validation};
+use super::{Answer, ExpectedKind, Input, PromptError, PromptState, Validation, read};
 use crate::console::Console;
 
-/// A menu option for [`Console::choice`](super::Console::choice) and
-/// [`Console::multiselect`](super::Console::multiselect).
+/// A menu option for [`Console::choice`](super::Console::choice),
+/// [`Console::multiselect`](super::Console::multiselect), and
+/// [`Console::search`](super::Console::search).
 ///
 /// An option has the value the prompt returns, the label it shows, and an optional hint. The
 /// value may be any `Clone + Eq + Send + 'static` type, such as an enum, without converting it to
@@ -31,9 +31,9 @@ use crate::console::Console;
 /// ```
 #[derive(Clone, Debug)]
 pub struct Choice<T = String> {
-    value: T,
-    label: String,
-    hint: String,
+    pub(super) value: T,
+    pub(super) label: String,
+    pub(super) hint: String,
 }
 
 impl<T> Choice<T> {
@@ -137,7 +137,7 @@ impl<T> fmt::Debug for MultiselectPrompt<'_, T> {
 }
 
 impl<'a, T: Clone + Eq + Send + 'static> ChoicePrompt<'a, T> {
-    pub(crate) fn new(console: &'a mut Console, question: String, choices: Vec<Choice<T>>) -> Self {
+    pub(super) fn new(console: &'a mut Console, question: String, choices: Vec<Choice<T>>) -> Self {
         Self {
             state: PromptState::new(console, question),
             input: Single {
@@ -205,7 +205,7 @@ impl<T: AsRef<str>> ChoicePrompt<'_, T> {
 }
 
 impl<'a, T: Clone + Eq + Send + 'static> MultiselectPrompt<'a, T> {
-    pub(crate) fn new(console: &'a mut Console, question: String, choices: Vec<Choice<T>>) -> Self {
+    pub(super) fn new(console: &'a mut Console, question: String, choices: Vec<Choice<T>>) -> Self {
         Self {
             state: PromptState::new(console, question),
             input: Multiple(Menu::new(choices)),
@@ -288,6 +288,13 @@ impl ChoiceAnswer {
             name: type_name::<T>(),
         }
     }
+
+    fn wrong_type<T>(&self, question: &str) -> PromptError {
+        PromptError::InvalidChoice {
+            question: question.to_owned(),
+            reason: format!("expected value type `{}`, received `{}`", type_name::<T>(), self.name),
+        }
+    }
 }
 
 impl fmt::Debug for ChoiceAnswer {
@@ -311,13 +318,13 @@ fn is_string_type<T: 'static>() -> bool {
         || std::any::TypeId::of::<T>() == std::any::TypeId::of::<&str>()
 }
 
-struct Menu<T> {
+pub(super) struct Menu<T> {
     choices: Vec<Choice<T>>,
     searchable: bool,
 }
 
 impl<T> Menu<T> {
-    const fn new(choices: Vec<Choice<T>>) -> Self {
+    pub(super) const fn new(choices: Vec<Choice<T>>) -> Self {
         Self {
             choices,
             searchable: false,
@@ -365,16 +372,13 @@ impl<T: Clone + Eq + 'static> Menu<T> {
         Ok(())
     }
 
-    fn decode(&self, question: &str, answer: &ChoiceAnswer) -> Result<T, PromptError> {
+    pub(super) fn decode(&self, question: &str, answer: &ChoiceAnswer) -> Result<T, PromptError> {
         let typed = answer.value.downcast_ref::<T>();
         let text = string_value(&*answer.value);
         let string_menu = is_string_type::<T>();
 
         if typed.is_none() && !(string_menu && text.is_some()) {
-            return Err(PromptError::InvalidChoice {
-                question: question.to_owned(),
-                reason: format!("expected value type `{}`, received `{}`", type_name::<T>(), answer.name),
-            });
+            return Err(answer.wrong_type::<T>(question));
         }
 
         self.choices
@@ -425,7 +429,7 @@ impl<T: Clone + Eq + Send + 'static> Input<T> for Single<T> {
         self.is_blank.is_some_and(|is_blank| is_blank(value))
     }
 
-    fn interact(&self, question: &str, default: Option<&T>, _validation: &Validation<T>) -> io::Result<T> {
+    fn interact(&self, question: &str, default: Option<&T>, _validation: &Validation<T>) -> Result<T, PromptError> {
         let mut prompt = cliclack::select(question).max_rows(menu_height());
         if self.menu.searchable {
             prompt = prompt.filter_mode();
@@ -436,7 +440,7 @@ impl<T: Clone + Eq + Send + 'static> Input<T> for Single<T> {
         if let Some(default) = default {
             prompt = prompt.initial_value(default.clone());
         }
-        prompt.interact()
+        read(prompt.interact())
     }
 }
 
@@ -446,35 +450,28 @@ impl<T: Clone + Eq + Send + 'static> Input<Vec<T>> for Multiple<T> {
     }
 
     fn decode(&self, question: &str, answer: Answer) -> Result<Vec<T>, PromptError> {
-        match answer {
-            Answer::Multiple(answer) => {
-                if let Some(values) = answer.value.downcast_ref::<Vec<T>>() {
-                    return Ok(values.clone());
-                }
-                let strings = answer
-                    .value
-                    .downcast_ref::<Vec<String>>()
-                    .map(|values| values.iter().map(String::as_str).collect::<Vec<_>>())
-                    .or_else(|| answer.value.downcast_ref::<Vec<&str>>().cloned());
-                if is_string_type::<T>()
-                    && let Some(strings) = strings
-                {
-                    return strings
-                        .into_iter()
-                        .map(|value| self.0.decode(question, &ChoiceAnswer::new(value.to_owned())))
-                        .collect();
-                }
-                Err(PromptError::InvalidChoice {
-                    question: question.to_owned(),
-                    reason: format!(
-                        "expected value type `{}`, received `{}`",
-                        type_name::<Vec<T>>(),
-                        answer.name
-                    ),
-                })
-            }
-            _ => unreachable!("the prompt checks answer types"),
+        let Answer::Multiple(answer) = answer else {
+            unreachable!("the prompt checks answer types")
+        };
+        if let Some(values) = answer.value.downcast_ref::<Vec<T>>() {
+            return Ok(values.clone());
         }
+
+        let strings = answer
+            .value
+            .downcast_ref::<Vec<String>>()
+            .map(|values| values.iter().map(String::as_str).collect::<Vec<_>>())
+            .or_else(|| answer.value.downcast_ref::<Vec<&str>>().cloned());
+        if is_string_type::<T>()
+            && let Some(strings) = strings
+        {
+            return strings
+                .into_iter()
+                .map(|value| self.0.decode(question, &ChoiceAnswer::new(value.to_owned())))
+                .collect();
+        }
+
+        Err(answer.wrong_type::<Vec<T>>(question))
     }
 
     fn validate(&self, question: &str, value: Option<&Vec<T>>) -> Result<(), PromptError> {
@@ -494,7 +491,7 @@ impl<T: Clone + Eq + Send + 'static> Input<Vec<T>> for Multiple<T> {
         question: &str,
         default: Option<&Vec<T>>,
         validation: &Validation<Vec<T>>,
-    ) -> io::Result<Vec<T>> {
+    ) -> Result<Vec<T>, PromptError> {
         let mut prompt = cliclack::multiselect(question)
             .max_rows(menu_height())
             .required(validation.required);
@@ -507,10 +504,10 @@ impl<T: Clone + Eq + Send + 'static> Input<Vec<T>> for Multiple<T> {
         if let Some(default) = default {
             prompt = prompt.initial_values(default.clone());
         }
-        prompt.interact()
+        read(prompt.interact())
     }
 }
 
-fn menu_height() -> usize {
+pub(super) fn menu_height() -> usize {
     usize::from(console::Term::stderr().size().0.saturating_sub(4).max(1))
 }

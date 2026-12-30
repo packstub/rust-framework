@@ -5,17 +5,20 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::json;
 
 use crate::context::Internals;
 use crate::error::Error;
 use crate::errors::Status;
 use crate::http::input::{InputObject, InputValue};
 use crate::http::{Redirect, Request};
+use crate::lang;
 
-// Validation and typed decoding stop at this many failed fields...
-// Otherwise a huge list of bad items makes the errors, and the response, many times larger than the input...
-const MAX_FAILED_FIELDS: usize = 1_000;
+// Validation and typed decoding stop at this many failed fields or bytes of keys and messages...
+// Otherwise a huge list of bad items, or a long key over many bad items, makes the errors and...
+// response many times larger than the input...
+pub(crate) const MAX_FAILED_FIELDS: usize = 1_000;
+pub(crate) const MAX_ERROR_BYTES: usize = 256 * 1024;
 
 /// Field errors for invalid input, with messages keyed by field path, such as `user.email`.
 ///
@@ -43,14 +46,33 @@ const MAX_FAILED_FIELDS: usize = 1_000;
 /// that form. Errors without a form name belong to the `default` form. When a handler returns them
 /// after validating a type with `#[validate(form = "..")]`, such as with [`invalid!`], they belong
 /// to that type's form instead, like the rule errors from the same request.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Status)]
+#[derive(Clone, Default, Serialize, Deserialize, Status)]
 #[serde(transparent)]
 #[status(422)]
 pub struct InvalidInput {
     errors: IndexMap<String, Vec<String>>,
     #[serde(skip)]
     form: Option<String>,
+    #[serde(skip)]
+    bytes: usize,
 }
+
+impl fmt::Debug for InvalidInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InvalidInput")
+            .field("errors", &self.errors)
+            .field("form", &self.form)
+            .finish()
+    }
+}
+
+impl PartialEq for InvalidInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.errors == other.errors && self.form == other.form
+    }
+}
+
+impl Eq for InvalidInput {}
 
 impl InvalidInput {
     /// Returns an empty set of errors without a form name.
@@ -69,7 +91,19 @@ impl InvalidInput {
 
     /// Adds a message for a field, after any messages it already has.
     pub fn add(&mut self, field: impl Into<String>, message: impl Into<String>) -> &mut Self {
-        self.errors.entry(field.into()).or_default().push(message.into());
+        let field = field.into();
+        let message = message.into();
+        let message_len = message.len();
+        match self.errors.entry(field) {
+            indexmap::map::Entry::Occupied(mut entry) => {
+                self.bytes = self.bytes.saturating_add(message_len);
+                entry.get_mut().push(message);
+            }
+            indexmap::map::Entry::Vacant(entry) => {
+                self.bytes = self.bytes.saturating_add(entry.key().len()).saturating_add(message_len);
+                entry.insert(vec![message]);
+            }
+        }
         self
     }
 
@@ -85,9 +119,9 @@ impl InvalidInput {
         self.errors.is_empty()
     }
 
-    /// Whether as many fields have failed as validation and typed decoding report.
+    /// Whether as many fields or error bytes have accumulated as validation and typed decoding report.
     pub(crate) fn is_full(&self) -> bool {
-        self.errors.len() >= MAX_FAILED_FIELDS
+        self.errors.len() >= MAX_FAILED_FIELDS || self.bytes >= MAX_ERROR_BYTES
     }
 
     /// Names the form the errors belong to, for a page with several forms.
@@ -124,30 +158,31 @@ impl InvalidInput {
             return form.clone();
         }
 
-        let input = crate::context::Context::current().and_then(|context| context.request()?.form_input());
-        input
-            .as_deref()
-            .and_then(submitted_form_json)
-            .unwrap_or_else(|| validated_form().unwrap_or("default"))
-            .to_owned()
+        crate::context::Context::current()
+            .and_then(|context| context.request()?.submitted_form())
+            .filter(|form| !form.is_empty())
+            .unwrap_or_else(|| validated_form().unwrap_or("default").to_owned())
     }
 }
 
 /// Writes the first message and the number of remaining messages, such as
 /// "The name field is required. (and 1 more error)", or "The given data was invalid." when there
-/// are no messages.
+/// are no messages, in the current language.
 impl fmt::Display for InvalidInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut messages = self.errors.values().flatten();
         let Some(first) = messages.next() else {
-            return f.write_str("The given data was invalid.");
+            return f.write_str(&lang::translate("The given data was invalid."));
         };
 
         f.write_str(first)?;
         match messages.count() {
             0 => Ok(()),
-            1 => f.write_str(" (and 1 more error)"),
-            more => write!(f, " (and {more} more errors)"),
+            more => write!(
+                f,
+                " {}",
+                lang::choose(more, "(and :count more error)", "(and :count more errors)", &[])
+            ),
         }
     }
 }
@@ -163,17 +198,18 @@ pub(crate) fn render(error: &Error, request: &Request, status: StatusCode) -> Op
     }
 
     if request.expects_json() {
-        let body = json!({ "message": error.to_string(), "errors": invalid });
+        let body = json!({ "message": invalid.to_string(), "errors": invalid });
         return Some((status, axum::Json(body)).into_response());
     }
-    if status != StatusCode::UNPROCESSABLE_ENTITY || request.session().is_err() {
+    if !matches!(status, StatusCode::UNPROCESSABLE_ENTITY | StatusCode::TOO_MANY_REQUESTS) || request.session().is_err()
+    {
         return None;
     }
 
     let input = crate::context::Context::current()
         .and_then(|context| context.request()?.form_input())
         .unwrap_or_else(|| request.form_input());
-    let redirect = Redirect::back().with_errors(invalid).with_input_map(&input);
+    let redirect = Redirect::back().with_errors(invalid).with_input_map(input);
     Some(crate::http::IntoResponse::into_response(redirect).into_http())
 }
 
@@ -181,13 +217,6 @@ pub(super) fn submitted_form(input: &InputObject) -> Option<&str> {
     input
         .get("_form")
         .and_then(InputValue::as_str)
-        .filter(|form| !form.is_empty())
-}
-
-fn submitted_form_json(input: &Map<String, Value>) -> Option<&str> {
-    input
-        .get("_form")
-        .and_then(Value::as_str)
         .filter(|form| !form.is_empty())
 }
 

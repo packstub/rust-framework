@@ -13,16 +13,18 @@ enum Role {
     Id,
     Password,
     RememberToken,
+    TwoFactor,
     Username,
     Email,
     EmailVerifiedAt,
 }
 
 impl Role {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Id,
         Self::Password,
         Self::RememberToken,
+        Self::TwoFactor,
         Self::Username,
         Self::Email,
         Self::EmailVerifiedAt,
@@ -33,6 +35,7 @@ impl Role {
             Self::Id => "id",
             Self::Password => "password",
             Self::RememberToken => "remember_token",
+            Self::TwoFactor => "two_factor",
             Self::Username => "username",
             Self::Email => "email",
             Self::EmailVerifiedAt => "email_verified_at",
@@ -45,6 +48,7 @@ impl Role {
             Self::Id => ("the user's ID", "the ID field"),
             Self::Password => ("the user's password hash", "the hash field"),
             Self::RememberToken => ("the user's remember token", "the token field"),
+            Self::TwoFactor => ("the user's two-factor credentials", "the credentials field"),
             Self::Username => ("the user's username", "the username field"),
             Self::Email => ("the user's email address", "the address field"),
             Self::EmailVerifiedAt => ("when the user verified their email", "the field"),
@@ -143,11 +147,14 @@ pub(crate) fn expand(user: DeriveInput) -> syn::Result<TokenStream> {
     let id = fields.require(Role::Id)?;
     let password = fields.require(Role::Password)?;
     let remember_token = fields.require(Role::RememberToken)?;
+    let email = fields
+        .find(Role::Email)
+        .map(|field| field_name(field).unraw().to_string());
     // Only a marked field is the username, so a `username` handle beside `email` doesn't replace it...
     let username = fields
         .marked(Role::Username)
-        .or_else(|| fields.find(Role::Email))
-        .map(|field| field_name(field).unraw().to_string());
+        .map(|field| field_name(field).unraw().to_string())
+        .or_else(|| email.clone());
     let (login_field, username) = match username {
         Some(name) => (
             quote!(const LOGIN_FIELD: &'static str = #name;),
@@ -155,9 +162,14 @@ pub(crate) fn expand(user: DeriveInput) -> syn::Result<TokenStream> {
         ),
         None => (quote!(), quote!(::core::option::Option::None)),
     };
+    let email = match email {
+        Some(name) => quote!(::core::option::Option::Some(#name)),
+        None => quote!(::core::option::Option::None),
+    };
 
     let id_type = &id.ty;
     let id = field_name(id);
+    let password_field = field_name(password).unraw().to_string();
     let (password, set_password) = {
         let field = field_name(password);
         let span = password.ty.span();
@@ -166,24 +178,47 @@ pub(crate) fn expand(user: DeriveInput) -> syn::Result<TokenStream> {
             quote_spanned!(span=> ::laravel::auth::__private::PasswordField::set_password(&mut self.#field, __laravel_password)),
         )
     };
-    let (remember_token, set_remember_token) = {
+    let remember_token_field = field_name(remember_token).unraw().to_string();
+    let remember_token = {
         let field = field_name(remember_token);
         let span = remember_token.ty.span();
-        (
-            quote_spanned!(span=> ::laravel::auth::__private::RememberTokenField::remember_token(&self.#field)),
-            quote_spanned!(span=>
-                ::laravel::auth::__private::RememberTokenField::set_remember_token(&mut self.#field, __laravel_token)
-            ),
-        )
+        quote_spanned!(span=> ::laravel::auth::__private::RememberTokenField::remember_token(&self.#field))
     };
     let (impl_generics, type_generics, where_clause) = user.generics.split_for_impl();
 
+    let mut credentials = quote!();
+    let mut two_factor = quote!();
+    if let Some(field) = fields.find(Role::TwoFactor) {
+        let field = field_name(field);
+        let column = field.unraw().to_string();
+        let account = field_name(match fields.marked(Role::Username) {
+            Some(username) => username,
+            None => fields.require(Role::Email)?,
+        });
+        credentials = quote! {
+            const TWO_FACTOR_FIELD: Option<&'static str> = Some(#column);
+
+            fn two_factor(&self) -> Option<&::laravel::auth::TwoFactorCredentials> {
+                self.#field.as_deref()
+            }
+        };
+        two_factor = quote! {
+            #[automatically_derived]
+            impl #impl_generics ::laravel::auth::TwoFactorAuthenticatable for #name #type_generics #where_clause {
+                fn two_factor_account(&self) -> &str { &self.#account }
+            }
+        };
+    }
+
     Ok(quote! {
+        #two_factor
+
         #[automatically_derived]
         impl #impl_generics ::laravel::auth::Authenticatable for #name #type_generics #where_clause {
             type Id = #id_type;
 
             #login_field
+            #credentials
 
             fn auth_id(&self) -> #id_type {
                 ::std::clone::Clone::clone(&self.#id)
@@ -199,15 +234,25 @@ pub(crate) fn expand(user: DeriveInput) -> syn::Result<TokenStream> {
         }
 
         #[automatically_derived]
+        impl #impl_generics #name #type_generics #where_clause {
+            /// Whether the current request's personal access token grants `scope` to this user.
+            ///
+            /// Returns `true` for browser sessions and calls outside a token-authenticated request.
+            #[must_use]
+            pub fn token_can(&self, scope: impl ::std::convert::AsRef<str>) -> bool {
+                ::laravel::auth::Authenticatable::token_can(self, scope)
+            }
+        }
+
+        #[automatically_derived]
         impl #impl_generics ::laravel::auth::__private::DerivedAuthenticatable for #name #type_generics #where_clause {
             const USERNAME: ::std::option::Option<&'static str> = #username;
+            const EMAIL: ::std::option::Option<&'static str> = #email;
+            const PASSWORD: &'static str = #password_field;
+            const REMEMBER_TOKEN: &'static str = #remember_token_field;
 
             fn set_password(&mut self, __laravel_password: ::laravel::hash::PasswordHash) {
                 #set_password
-            }
-
-            fn set_remember_token(&mut self, __laravel_token: ::std::string::String) {
-                #set_remember_token
             }
         }
     })
@@ -216,6 +261,13 @@ pub(crate) fn expand(user: DeriveInput) -> syn::Result<TokenStream> {
 pub(crate) fn expand_must_verify_email(user: DeriveInput) -> syn::Result<TokenStream> {
     let name = &user.ident;
     let fields = UserFields::of(&user, "MustVerifyEmail")?;
+    if !user.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &user.generics,
+            "`MustVerifyEmail` registers the user type with the session guard, so it can't be derived for a \
+             generic struct",
+        ));
+    }
 
     let email = fields.require(Role::Email)?;
     let verified_at = fields.require(Role::EmailVerifiedAt)?;
@@ -231,13 +283,6 @@ pub(crate) fn expand_must_verify_email(user: DeriveInput) -> syn::Result<TokenSt
     let verify = quote_spanned!(verified_at.ty.span()=>
         ::laravel::auth::__private::EmailVerifiedField::verify(&mut __laravel_user.#verified_field)
     );
-    if !user.generics.params.is_empty() {
-        return Err(syn::Error::new_spanned(
-            &user.generics,
-            "`MustVerifyEmail` registers the user type with the session guard, so it can't be derived for a \
-             generic struct",
-        ));
-    }
 
     Ok(quote! {
         #[automatically_derived]
@@ -280,7 +325,7 @@ fn roles(field: &Field) -> syn::Result<Vec<Role>> {
         attribute.parse_nested_meta(|meta| {
             let Some(role) = Role::ALL.into_iter().find(|role| meta.path.is_ident(role.name())) else {
                 return Err(meta.error(
-                    "expected `id`, `password`, `remember_token`, `username`, `email`, or `email_verified_at`",
+                    "expected `id`, `password`, `remember_token`, `two_factor`, `username`, `email`, or `email_verified_at`",
                 ));
             };
             roles.push(role);

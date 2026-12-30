@@ -93,7 +93,9 @@ impl Subscriber {
     }
 
     pub(super) fn user_id(&self) -> Option<&Value> {
-        self.data.get("user_id").filter(|id| !id.is_null())
+        self.data
+            .get("user_id")
+            .filter(|id| !matches!(id, Value::Null | Value::Array(_) | Value::Object(_)))
     }
 }
 
@@ -119,19 +121,12 @@ pub(super) struct Channel {
 
 impl Channel {
     pub(super) fn new(name: &str) -> Self {
-        let (kind, cache) = if name.starts_with("private-cache-") {
-            (Kind::Private, true)
-        } else if name.starts_with("presence-cache-") {
-            (Kind::Presence, true)
-        } else if name.starts_with("cache") {
-            (Kind::Public, true)
-        } else {
-            (Self::kind_of(name), false)
-        };
+        let cached =
+            name.starts_with("cache") || name.starts_with("private-cache-") || name.starts_with("presence-cache-");
 
         Self {
-            kind,
-            cache: if cache { Cache::Empty } else { Cache::Off },
+            kind: Self::kind_of(name),
+            cache: if cached { Cache::Empty } else { Cache::Off },
             subscribers: IndexMap::new(),
             members: IndexMap::new(),
             anonymous: 0,
@@ -175,24 +170,24 @@ impl Channel {
 
     /// Removes `socket`'s subscription. Returns the subscriber's user ID when it was a presence
     /// member's last connection, so the member has left.
-    pub(super) fn unsubscribe(&mut self, socket: &SocketId) -> Option<Option<Value>> {
+    pub(super) fn unsubscribe(&mut self, socket: &SocketId) -> Option<Value> {
         let subscriber = self.subscribers.swap_remove(socket)?;
         if self.kind != Kind::Presence {
-            return Some(None);
+            return None;
         }
         let Some(user) = &subscriber.user else {
             self.anonymous -= 1;
-            return Some(None);
+            return None;
         };
 
         let sockets = self.members.get_mut(user).expect("a member's connections are listed");
         sockets.retain(|other| other != socket);
         if !sockets.is_empty() {
-            return Some(None);
+            return None;
         }
         self.members.shift_remove(user);
 
-        Some(subscriber.user_id().cloned())
+        subscriber.user_id().cloned()
     }
 
     /// Queues `frame` for each subscriber other than `except`, and returns how many it reached.
@@ -221,10 +216,6 @@ impl Channel {
         self.members
             .iter()
             .map(|(user, sockets)| (user.as_str(), &self.subscribers[&sockets[0]]))
-    }
-
-    pub(super) fn user_count(&self) -> usize {
-        self.members.len()
     }
 
     pub(super) fn user_ids(&self) -> Vec<Value> {
@@ -265,10 +256,10 @@ impl Channel {
     pub(super) fn info(&self, info: &Info) -> Map<String, Value> {
         let mut details = Map::new();
         if info.wants("occupied") {
-            details.insert("occupied".into(), (!self.subscribers.is_empty()).into());
+            details.insert("occupied".into(), (!self.is_empty()).into());
         }
         if info.wants("user_count") && self.kind == Kind::Presence {
-            details.insert("user_count".into(), self.user_count().into());
+            details.insert("user_count".into(), self.members.len().into());
         }
         if info.wants("subscription_count") && self.kind != Kind::Presence {
             details.insert("subscription_count".into(), self.subscribers.len().into());
@@ -428,11 +419,8 @@ mod tests {
                 "hash": { "7": { "name": "Taylor" }, "9": {} },
             } })
         );
-        assert_eq!(channel.info(&Info::parse("user_count,subscription_count")), {
-            let mut details = Map::new();
-            details.insert("user_count".into(), 2.into());
-            details
-        });
+        let info = channel.info(&Info::parse("user_count,subscription_count"));
+        assert_eq!(Value::Object(info), json!({ "user_count": 2 }));
     }
 
     #[test]
@@ -446,12 +434,12 @@ mod tests {
             json!({ "user_id": "7", "user_info": { "tab": 2 } }),
         );
 
-        assert_eq!(channel.unsubscribe(&SocketId("1.1".into())), Some(None));
+        assert_eq!(channel.unsubscribe(&SocketId("1.1".into())), None);
         assert_eq!(
             subscription_data(&channel),
             json!({ "presence": { "count": 2, "ids": ["7", 9], "hash": { "7": { "tab": 2 }, "9": {} } } })
         );
-        assert_eq!(channel.unsubscribe(&SocketId("3.3".into())), Some(Some(json!("7"))));
+        assert_eq!(channel.unsubscribe(&SocketId("3.3".into())), Some(json!("7")));
         assert_eq!(channel.unsubscribe(&SocketId("3.3".into())), None);
         assert_eq!(channel.user_ids(), [json!(9)]);
     }

@@ -7,7 +7,7 @@ use super::{Identity, SessionStore, Write};
 use crate::config::session::{Driver, Session as SessionConfig};
 use crate::container::Registrar;
 use crate::db::identifier::is_identifier_path;
-use crate::db::{self, Builder, DatabaseManager, Value, col, values};
+use crate::db::{self, Builder, DatabaseManager, col, values};
 use crate::error::Result;
 use crate::foundation::ServiceProvider;
 
@@ -61,12 +61,9 @@ impl SessionStore for DatabaseStore {
     async fn read(&self, id: &str, lifetime: Duration) -> Result<Option<String>> {
         // A replica may not have the previous request's write yet...
         self.sessions()?
-            .select(["payload"])
             .filter(col("id").eq(id) & col("last_activity").ge(idle_since(lifetime)))
             .use_write_connection()
-            .into_query()
-            .retry_on_lost_connection()
-            .scalar()
+            .value("payload")
             .await
     }
 
@@ -79,10 +76,10 @@ impl SessionStore for DatabaseStore {
         write: Write,
     ) -> Result<()> {
         let sessions = self.sessions()?;
-        // A guest's ID is a literal NULL, which fits whatever type the column has. A bound NULL needs a type, and
-        // PostgreSQL rejects one that doesn't match the column...
+        // A guest's ID is a literal NULL, which fits whatever type the column has...
+        // A bound NULL needs a type, and PostgreSQL rejects one that doesn't match the column...
         let row = values! {
-            user_id: identity.user_id().map(|user_id| db::expr(bindable(user_id))),
+            user_id: identity.user_id().map(|user_id| db::expr(db::user_id_value(user_id))),
             ip_address: identity.ip_address().map(|ip| ip.to_string()),
             user_agent: identity.user_agent(),
             payload: payload,
@@ -103,7 +100,7 @@ impl SessionStore for DatabaseStore {
 
     async fn destroy_others(&self, user_id: &serde_json::Value, except: &str) -> Result<()> {
         self.sessions()?
-            .filter(col("user_id").eq(bindable(user_id)) & col("id").ne(except))
+            .filter(col("user_id").eq(db::user_id_value(user_id)) & col("id").ne(except))
             .delete()
             .await?;
 
@@ -131,18 +128,4 @@ fn idle_since(lifetime: Duration) -> Timestamp {
     crate::clock::system_timestamp()
         .checked_sub(lifetime)
         .unwrap_or(Timestamp::MIN)
-}
-
-/// Bind a user's ID as the column type it most likely has: integers for a `BIGINT`, UUIDs for a PostgreSQL `UUID`,
-/// and other strings as text.
-fn bindable(user_id: &serde_json::Value) -> Value<'_> {
-    match user_id {
-        serde_json::Value::Number(id) if id.is_i64() => Value::BigInteger(id.as_i64()),
-        serde_json::Value::Number(id) if id.is_u64() => Value::UnsignedInteger(id.as_u64()),
-        serde_json::Value::String(id) => match uuid::Uuid::parse_str(id) {
-            Ok(uuid) => Value::Uuid(Some(uuid)),
-            Err(_) => Value::Text(Some(id.as_str().into())),
-        },
-        other => Value::Text(Some(other.to_string().into())),
-    }
 }

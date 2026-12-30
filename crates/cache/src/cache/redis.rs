@@ -85,7 +85,7 @@ fn connection_failed(connection: &str, error: RedisError) -> Error {
 }
 
 /// A counter's error: the store's own error when the value isn't an integer or would overflow,
-/// since Redis works, otherwise the connection's error...
+/// since Redis works, otherwise the connection's error.
 fn counter_error(connection: &str, key: &str, error: RedisError) -> Error {
     let detail = error.detail().unwrap_or_default();
     if detail.contains("not an integer") {
@@ -143,19 +143,17 @@ impl Store for RedisStore {
     }
 
     async fn increment_or_add(&self, key: &str, by: i64, ttl: Duration) -> Result<i64> {
-        let mut connection = self.connection()?;
-
         INCREMENT_OR_ADD
             .key(key)
             .arg(by)
             .arg(milliseconds(ttl))
-            .invoke_async(&mut connection)
+            .invoke_async(&mut self.connection()?)
             .await
             .map_err(|error| counter_error(&self.connection, key, error))
     }
 
     async fn compare_and_swap(&self, key: &str, current: Option<&str>, new: String, ttl: Duration) -> Result<bool> {
-        let swapped: i64 = COMPARE_AND_SWAP
+        COMPARE_AND_SWAP
             .key(key)
             .arg(u8::from(current.is_some()))
             .arg(current.unwrap_or_default())
@@ -163,9 +161,7 @@ impl Store for RedisStore {
             .arg(milliseconds(ttl))
             .invoke_async(&mut self.connection()?)
             .await
-            .map_err(self.failed())?;
-
-        Ok(swapped == 1)
+            .map_err(self.failed())
     }
 
     async fn touch(&self, key: &str, ttl: Duration) -> Result<bool> {
@@ -206,12 +202,10 @@ impl Store for RedisStore {
     }
 
     async fn release_lock(&self, name: &str, owner: &str) -> Result<bool> {
-        let mut connection = self.lock_connection()?;
-
         RELEASE_LOCK
             .key(name)
             .arg(owner)
-            .invoke_async(&mut connection)
+            .invoke_async(&mut self.lock_connection()?)
             .await
             .map_err(self.lock_failed())
     }
@@ -223,13 +217,11 @@ impl Store for RedisStore {
     }
 
     async fn refresh_lock(&self, name: &str, owner: &str, ttl: Duration) -> Result<bool> {
-        let mut connection = self.lock_connection()?;
-
         REFRESH_LOCK
             .key(name)
             .arg(owner)
             .arg(milliseconds(ttl))
-            .invoke_async(&mut connection)
+            .invoke_async(&mut self.lock_connection()?)
             .await
             .map_err(self.lock_failed())
     }

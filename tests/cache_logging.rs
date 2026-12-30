@@ -5,7 +5,7 @@ use laravel::cache;
 use laravel::config::Env;
 use serde_json::Value;
 
-use crate::logging::Lines;
+use crate::support::Lines;
 
 const MINUTE: Duration = Duration::from_secs(60);
 

@@ -44,6 +44,20 @@ impl Searchable for Post {
     }
 }
 
+#[model(searchable)]
+pub struct Headline {
+    pub id: i64,
+    #[search]
+    pub title: String,
+    pub rank: i64,
+}
+
+impl Searchable for Headline {
+    fn indexed(query: Builder<Self>) -> Builder<Self> {
+        query.latest(Headline::rank)
+    }
+}
+
 /// The search terms a test route reads from its query string.
 #[laravel::query]
 pub(crate) struct SearchTerms {
@@ -315,9 +329,9 @@ async fn a_search_matches_text_prefixes_and_full_text(app: Application) -> larav
             ]
         );
 
-        // Without an order, PostgreSQL and MySQL put the full-text match first, and every
-        // database puts the newest keys first after that. SQLite matches `full_text` fields with
-        // `like`, so it has no relevance to order by.
+        // Without an order, PostgreSQL and MySQL put the full-text match first, and every...
+        // database puts the newest keys first after that. SQLite matches `full_text` fields with...
+        // `like`, so it has no relevance to order by...
         let relevant = Post::search("rust").keys().await?;
         if db::default_connection()?.driver() == Driver::Sqlite {
             assert_eq!(relevant, [6, 3, 2, 1]);
@@ -330,14 +344,6 @@ async fn a_search_matches_text_prefixes_and_full_text(app: Application) -> larav
     .await
 }
 
-/// | Post | Title | Body |
-/// | --- | --- | --- |
-/// | 1 | Tomato soup | A winter classic |
-/// | 2 | Tomato sauce | For pasta |
-/// | 3 | Soup of the day | Roasted tomato and basil |
-/// | 4 | Weeknight soup | Lentils in an hour |
-/// | 5 | Gazpacho | A cold tomato soup |
-/// | 6 | Carbonara | Guanciale, eggs, and pecorino |
 async fn a_search_applies_the_model_querys_filters_and_orders(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         seed().await?;
@@ -352,7 +358,6 @@ async fn a_search_applies_the_model_querys_filters_and_orders(app: Application) 
             ["Rust for web developers", "Shipping on Fridays", "Go concurrency"]
         );
 
-        // Each `filter` adds to the others.
         let narrowed = Post::search("rust")
             .filter(Post::rank.ge(20))
             .filter(Post::id.is_not_in([1]))
@@ -406,7 +411,7 @@ async fn a_search_applies_the_model_querys_filters_and_orders(app: Application) 
             [3]
         );
 
-        // The key orders a search without a `sort` mark.
+        // The key orders a search without a `sort` mark...
         assert_eq!(
             Post::search("rust").order_by(Post::id.desc()).keys().await?,
             [6, 3, 2, 1]
@@ -433,8 +438,6 @@ async fn a_search_rejects_what_only_sql_can_run(app: Application) -> laravel::Re
             "a search of `Post` can't order by `title`, which isn't marked `#[search(sortable)]`; add `sortable` to \
              the `#[search(..)]` of `Post`'s `title` field"
         );
-        // A condition on more than one field, or one that only SQL can run, names the forms a
-        // search takes.
         let combined = "a search of `Post` filters on one field per `filter`, with `eq`, `ne`, `lt`, `le`, `gt`, \
                         `ge`, `is_in`, or `is_not_in` and a value; call `filter` once for each condition, put a \
                         condition that only SQL can run, such as `like`, a relationship's `has`, or `db::raw!`, in \
@@ -454,7 +457,7 @@ async fn a_search_rejects_what_only_sql_can_run(app: Application) -> laravel::Re
             error(Post::search("rust").order_by(db::raw!("rank * 2").desc())).await,
             "a search of `Post` can't order by an expression; order by a field marked `#[search(sortable)]`"
         );
-        // The database runs no request, so an engine's own filter would silently drop.
+        // The database runs no request, so an engine's own filter would silently drop...
         assert_eq!(
             error(Post::search("rust").options(json!({ "filter": "rank = 1" }))).await,
             "the `database` engine runs a search of `Post` as a query, so it has no request for `options`; use \
@@ -475,7 +478,7 @@ async fn search_pages_keep_the_query_string(app: Application) -> laravel::Result
     assert_eq!(page["data"][0]["title"], "Shipping on Fridays");
     assert_eq!(page["data"][1]["title"], "Rust for web developers");
     assert_eq!(page["prev_page_url"], "http://localhost/posts?q=rust&sort=rank&page=1");
-    assert_eq!(page["next_page_url"], serde_json::Value::Null);
+    assert_eq!(page["next_page_url"], Value::Null);
 
     let page = app.get("/posts/simple?q=rust&sort=rank").await.assert_ok().json();
     assert_eq!(page["data"][0]["title"], "Rust drafts");
@@ -487,7 +490,7 @@ async fn search_pages_keep_the_query_string(app: Application) -> laravel::Result
     let past = app.get("/posts?q=rust&page=9").await.assert_ok().json();
     assert_eq!((past["total"].clone(), past["data"].clone()), (json!(4), json!([])));
 
-    // Blank terms match every indexed row, so the archived post stays out.
+    // Blank terms match every indexed row, so the archived post stays out...
     let all = app.get("/posts?q=").await.assert_ok().json();
     assert_eq!(all["total"], 5);
     assert_eq!(all["data"][0]["title"], "Rust drafts");
@@ -500,11 +503,106 @@ async fn search_pages_keep_the_query_string(app: Application) -> laravel::Result
     Ok(())
 }
 
+/// A model with only a `full_text` column, which PostgreSQL already indexes without a `UNION`.
+#[model(table = "posts", searchable(index = "body_only_posts"))]
+pub struct BodyOnlyPost {
+    pub id: i64,
+    #[search(full_text)]
+    pub body: String,
+}
+
+impl Searchable for BodyOnlyPost {}
+
+async fn a_mixed_search_uses_the_postgres_full_text_index(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        seed().await?;
+
+        let driver = db::default_connection()?.driver();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&captured);
+        db::listen(move |info| {
+            log.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(info.sql.clone());
+        });
+
+        let mixed = Post::search("rust").filter(Post::published.eq(true)).keys().await?;
+        assert_eq!(mixed.len(), 3);
+        let mixed_sql = captured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .expect("the mixed search ran a query");
+
+        let _ = BodyOnlyPost::search("rust").keys().await?;
+        let full_text_only_sql = captured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .expect("the full-text-only search ran a query");
+
+        if driver != Driver::Postgres {
+            assert!(
+                !mixed_sql.contains(" union "),
+                "{driver:?} should keep a plain OR without a union:\n{mixed_sql}"
+            );
+            return Ok(());
+        }
+
+        // PostgreSQL unions the filtered like and full-text keys so both branches keep the...
+        // outer filter and `indexed` scope while using the full-text GIN index...
+        let (likes_branch, full_text_branch) = mixed_sql
+            .split_once(" union ")
+            .expect("PostgreSQL mixed search should union the like and full-text keys");
+        for branch in [likes_branch, full_text_branch] {
+            assert!(
+                branch.contains(r#""posts"."published""#),
+                "filter missing from branch:\n{mixed_sql}"
+            );
+            assert!(
+                branch.contains(r#""posts"."archived""#),
+                "indexed scope missing from branch:\n{mixed_sql}"
+            );
+        }
+        assert!(
+            !full_text_only_sql.contains(" union "),
+            "a full-text-only model needs no union:\n{full_text_only_sql}"
+        );
+
+        let plan = db::transaction(async |tx| {
+            tx.query("set local enable_seqscan = off").statement().await?;
+            let lines: Vec<String> = tx
+                .query(db::AssertSqlSafe(format!("explain {mixed_sql}")))
+                .bind(false)
+                .bind(false)
+                .bind(true)
+                .bind("%rust%")
+                .bind("rust%")
+                .bind(false)
+                .bind(true)
+                .bind("rust")
+                .bind("rust")
+                .select_as()
+                .await?;
+            Ok(lines.join("\n"))
+        })
+        .await?;
+        assert!(
+            plan.contains("posts_body_fulltext"),
+            "the search didn't use posts_body_fulltext:\n{mixed_sql}\n{plan}"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
 on_each_database! {
     a_search_matches_text_prefixes_and_full_text => "laravel_search_text",
     a_search_applies_the_model_querys_filters_and_orders => "laravel_search_filters",
     a_search_rejects_what_only_sql_can_run => "laravel_search_rules",
     search_pages_keep_the_query_string => "laravel_search_pages",
+    a_mixed_search_uses_the_postgres_full_text_index => "laravel_search_index",
 }
 
 /// The scenarios that read what each sync sends, on the `memory` engine.
@@ -547,11 +645,11 @@ mod synced {
 
             let mut quiet = search::without_syncing(async || create!(Post { ..new_post("Quiet") }).await).await?;
             assert!(!indexed(&quiet));
-            // `indexed` filters the rows, so an update of an unmarked column, `views`, syncs too.
+            // `indexed` filters the rows, so an update of an unmarked column, `views`, syncs too...
             update!(quiet { views: 7 }).await?;
             assert!(indexed(&quiet));
 
-            // `indexed` filters on `archived`, so archiving takes the post out of the index.
+            // `indexed` filters on `archived`, so archiving takes the post out of the index...
             update!(tips { archived: true }).await?;
             assert!(!indexed(&tips));
             model::without_events(async { update!(tips { archived: false }).await }).await?;
@@ -576,8 +674,8 @@ mod synced {
             search::sync(vec![tips.clone(), deleted]).await?;
             assert_eq!(index.documents("posts").len(), 1);
 
-            // A bulk delete skips model events, and a query finds only the rows left, so the posts
-            // loaded before the delete tell `sync` which documents to remove.
+            // A bulk delete skips model events, and a query finds only the rows left, so the posts...
+            // loaded before the delete tell `sync` which documents to remove...
             let doomed = Post::query().filter(Post::id.eq(tips.id));
             let gone = doomed.get().await?;
             doomed.delete().await?;
@@ -586,8 +684,8 @@ mod synced {
             assert!(!indexed(&tips));
             assert!(index.documents("posts").is_empty());
 
-            // A write in a transaction syncs after the commit, which `without_syncing` still mutes,
-            // whether it wraps the transaction or the transaction wraps it, as in a seeder.
+            // A write in a transaction syncs after the commit, which `without_syncing` still mutes,...
+            // whether it wraps the transaction or the transaction wraps it, as in a seeder...
             let around = search::without_syncing(async || {
                 db::transaction(async |_| create!(Post { ..new_post("Seeded") }).await).await
             })
@@ -638,9 +736,40 @@ mod synced {
         Ok(())
     }
 
+    async fn import_reads_every_row_when_indexed_orders_them(app: Application) -> laravel::Result<()> {
+        app.scope(async || {
+            db::default_connection()?
+                .schema()
+                .create("headlines", |table| {
+                    table.id();
+                    table.string("title");
+                    table.big_integer("rank");
+                })
+                .await?;
+            search::without_syncing(async || {
+                for rank in 1..=1200 {
+                    create!(Headline {
+                        title: format!("Headline {rank}"),
+                        rank,
+                    })
+                    .await?;
+                }
+                Ok::<_, laravel::Error>(())
+            })
+            .await
+        })
+        .await?;
+
+        app.command("search:import Headline").await.assert_successful();
+        assert_eq!(app.resolve::<Memory>().await.keys("headlines").len(), 1200);
+
+        Ok(())
+    }
+
     on_each_database! {
         writes_sync_the_index_through_indexed => "laravel_search_sync",
         import_and_flush_fill_and_empty_the_index => "laravel_search_import",
+        import_reads_every_row_when_indexed_orders_them => "laravel_search_import_ordered",
     }
 }
 
@@ -651,9 +780,9 @@ async fn the_database_engine_has_no_index_to_import() {
     let app = app(connection);
     app.scope(seed).await.unwrap();
 
-    // The guide's step after renaming an index runs in every environment, so a deploy script
-    // with `search:delete-index old_posts` doesn't fail where the `database` engine keeps no
-    // indexes.
+    // The guide's step after renaming an index runs in every environment, so a deploy script...
+    // with `search:delete-index old_posts` doesn't fail where the `database` engine keeps no...
+    // indexes...
     for command in [
         "search:import Post",
         "search:flush Post",
@@ -669,7 +798,6 @@ async fn the_database_engine_has_no_index_to_import() {
         .await
         .assert_successful()
         .assert_error_output_contains("The `database` engine keeps no indexes, so there's nothing to do.");
-    // `search:index` still fails for a model that doesn't exist.
     app.command("search:index Nope")
         .await
         .assert_failed()
@@ -763,7 +891,7 @@ mod queued {
         assert!(!index.keys("posts").contains(&post.id));
         assert_eq!(queued_jobs(&app).await, 2);
 
-        // Within `debounce_for`, the worker finds no job that's ready.
+        // Within `debounce_for`, the worker finds no job that's ready...
         work(&app).await.assert_successful();
         assert!(!index.keys("posts").contains(&post.id));
 
@@ -779,7 +907,7 @@ mod queued {
         assert_eq!(index.documents("posts")[0]["title"], "Rust tricks");
         assert_eq!(queued_jobs(&app).await, 0);
 
-        // A bulk sync dispatches a chunk that runs without waiting.
+        // A bulk sync dispatches a chunk that runs without waiting...
         app.scope(async || {
             Post::query().update().archived(true).await?;
             search::sync(Post::query()).await

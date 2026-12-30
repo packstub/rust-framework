@@ -134,89 +134,54 @@ impl PartialOrd<Span> for ExactDuration {
     }
 }
 
-impl Add for ExactDuration {
-    type Output = Self;
+macro_rules! impl_op {
+    ($trait:ident, $method:ident, $assign_trait:ident, $assign_method:ident) => {
+        impl $trait for ExactDuration {
+            type Output = Self;
 
-    fn add(self, other: Self) -> Self {
-        Self(self.0 + other.0)
-    }
+            fn $method(self, other: Self) -> Self {
+                Self(self.0.$method(other.0))
+            }
+        }
+
+        impl $trait<Duration> for ExactDuration {
+            type Output = Self;
+
+            fn $method(self, other: Duration) -> Self {
+                Self(self.0.$method(other))
+            }
+        }
+
+        impl $trait<ExactDuration> for Duration {
+            type Output = Self;
+
+            fn $method(self, other: ExactDuration) -> Self {
+                self.$method(other.0)
+            }
+        }
+
+        impl $assign_trait for ExactDuration {
+            fn $assign_method(&mut self, other: Self) {
+                self.0.$assign_method(other.0);
+            }
+        }
+
+        impl $assign_trait<Duration> for ExactDuration {
+            fn $assign_method(&mut self, other: Duration) {
+                self.0.$assign_method(other);
+            }
+        }
+
+        impl $assign_trait<ExactDuration> for Duration {
+            fn $assign_method(&mut self, other: ExactDuration) {
+                self.$assign_method(other.0);
+            }
+        }
+    };
 }
 
-impl Add<Duration> for ExactDuration {
-    type Output = Self;
-
-    fn add(self, other: Duration) -> Self {
-        Self(self.0 + other)
-    }
-}
-
-impl Add<ExactDuration> for Duration {
-    type Output = Self;
-
-    fn add(self, other: ExactDuration) -> Self {
-        self + other.0
-    }
-}
-
-impl Sub for ExactDuration {
-    type Output = Self;
-
-    fn sub(self, other: Self) -> Self {
-        Self(self.0 - other.0)
-    }
-}
-
-impl Sub<Duration> for ExactDuration {
-    type Output = Self;
-
-    fn sub(self, other: Duration) -> Self {
-        Self(self.0 - other)
-    }
-}
-
-impl Sub<ExactDuration> for Duration {
-    type Output = Self;
-
-    fn sub(self, other: ExactDuration) -> Self {
-        self - other.0
-    }
-}
-
-impl AddAssign for ExactDuration {
-    fn add_assign(&mut self, other: Self) {
-        self.0 += other.0;
-    }
-}
-
-impl AddAssign<Duration> for ExactDuration {
-    fn add_assign(&mut self, other: Duration) {
-        self.0 += other;
-    }
-}
-
-impl AddAssign<ExactDuration> for Duration {
-    fn add_assign(&mut self, other: ExactDuration) {
-        *self += other.0;
-    }
-}
-
-impl SubAssign for ExactDuration {
-    fn sub_assign(&mut self, other: Self) {
-        self.0 -= other.0;
-    }
-}
-
-impl SubAssign<Duration> for ExactDuration {
-    fn sub_assign(&mut self, other: Duration) {
-        self.0 -= other;
-    }
-}
-
-impl SubAssign<ExactDuration> for Duration {
-    fn sub_assign(&mut self, other: ExactDuration) {
-        *self -= other.0;
-    }
-}
+impl_op!(Add, add, AddAssign, add_assign);
+impl_op!(Sub, sub, SubAssign, sub_assign);
 
 impl Sum for ExactDuration {
     fn sum<I: Iterator<Item = Self>>(durations: I) -> Self {

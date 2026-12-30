@@ -29,11 +29,11 @@ use std::hash::Hash;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-pub(crate) use crate::db::{Creates, Entries, Loader, Timestamps};
+pub(crate) use crate::db::{Creates, Entries, InlineColumn, Loader, Timestamps};
 use crate::db::{Decode, FromRow, IntoExpr, Value};
 use crate::time::Timestamp;
 
-pub use self::aggregate::{Numeric, Ordered, RelationCount};
+pub use self::aggregate::{Numeric, Ordered, RelationAggregate};
 #[doc(hidden)]
 pub use self::column::{__Date, __Json, __Text, __Time, __Vector, QueryTable};
 pub use self::column::{Column, ComparableList, ComparableTo};
@@ -75,7 +75,7 @@ pub use self::morph::{
 #[doc(hidden)]
 pub use self::query::{__Connection, __is, __query};
 #[doc(hidden)]
-pub use self::queued::__Models;
+pub use self::queued::{__Models, QueuedKey};
 #[doc(hidden)]
 pub use self::relation::__Counts;
 #[doc(hidden)]
@@ -139,6 +139,13 @@ pub trait Model:
     /// Returns the connection the model was read from.
     #[doc(hidden)]
     fn __connection(&self) -> &__Connection;
+
+    #[doc(hidden)]
+    fn __connection_mut(&mut self) -> &mut __Connection;
+
+    /// Calls the model's `refresh`, for code that only knows `M: Model`.
+    #[doc(hidden)]
+    fn __refresh(&mut self) -> impl Future<Output = crate::Result<()>> + Send;
 
     /// Calls the model's `without_relations`, for code that only knows `M: Model`.
     #[doc(hidden)]
@@ -259,7 +266,7 @@ pub fn __stamp<T: From<Timestamp>>(now: Timestamp) -> T {
 /// A type that can be a model's key.
 ///
 /// The database assigns integer keys. When a create doesn't set the key, it generates a version 7
-/// [`Uuid`](uuid::Uuid) or a [`Ulid`](ulid::Ulid). A create must always set a `String` key.
+/// [`Uuid`](uuid::Uuid) or a [`Ulid`](crate::str::Ulid). A create must always set a `String` key.
 ///
 /// A `Newtype` over one of these types can also be a key, and gets
 /// its value the same way as the type it wraps. The newtype must also implement `Eq`, `Hash`,
@@ -315,7 +322,7 @@ impl ModelKey for uuid::Uuid {
     }
 }
 
-impl ModelKey for ulid::Ulid {
+impl ModelKey for crate::str::Ulid {
     fn source() -> KeySource<Self> {
         KeySource::Generated(crate::str::ulid())
     }

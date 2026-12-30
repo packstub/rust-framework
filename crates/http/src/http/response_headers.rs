@@ -5,6 +5,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, header};
 
 use crate::context::Internals;
 use crate::error::Error;
+use crate::error::ErrorInternals as _;
 
 /// Send a header in `target`, replacing any header with the same name. When the name or value
 /// isn't a valid header, the response fails instead.

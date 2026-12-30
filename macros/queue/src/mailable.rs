@@ -2,7 +2,7 @@ use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
-use syn::{Data, DeriveInput, Fields, Ident, LitStr};
+use syn::{Data, DeriveInput, Expr, ExprLit, ExprPath, Fields, Ident, Lit, LitStr};
 
 pub(crate) fn expand(mailable: DeriveInput) -> syn::Result<TokenStream> {
     let options = Options::parse(&mailable)?;
@@ -30,8 +30,8 @@ pub(crate) fn expand(mailable: DeriveInput) -> syn::Result<TokenStream> {
         }
 
         let key = ident.unraw().to_string();
-        // Spanned at the field, so a type that isn't `Serialize` is reported there; the borrow is
-        // needed for fields that aren't `Copy`.
+        // Spanned at the field, so a type that isn't `Serialize` is reported there...
+        // Borrowed, since a field may not be `Copy`...
         inserts.push(quote_spanned! {span=>
             #[allow(clippy::needless_borrows_for_generic_args)]
             __laravel_data.insert(#key, &self.#ident);
@@ -52,17 +52,23 @@ pub(crate) fn expand(mailable: DeriveInput) -> syn::Result<TokenStream> {
     };
     let words = words(&name.unraw().to_string());
     let subject = match options.subject {
-        Some(subject) => {
+        Some(Subject::Function(function)) => quote!(#function(self)),
+        Some(Subject::Text(subject)) => {
             let fields = fields.iter().map(|field| &field.ident);
+            let values = placeholders(&subject.value()).into_iter().map(|placeholder| {
+                let format = LitStr::new(&format!("{{{placeholder}}}"), subject.span());
+
+                quote!((#placeholder, ::std::format!(#format)))
+            });
             quote! {{
                 #[allow(unused_variables)]
                 let Self { #(#fields),* } = self;
-                ::std::format!(#subject)
+                ::laravel::mail::__subject(#subject, ::std::format!(#subject), &[#(#values),*])
             }}
         }
         None => {
             let subject = words.join(" ");
-            quote!(#subject)
+            quote!(::laravel::mail::__subject(#subject, #subject.to_owned(), &[]))
         }
     };
     let body = match (options.view, options.text) {
@@ -109,7 +115,29 @@ pub(crate) fn expand(mailable: DeriveInput) -> syn::Result<TokenStream> {
 struct Options {
     view: Option<LitStr>,
     text: Option<LitStr>,
-    subject: Option<LitStr>,
+    subject: Option<Subject>,
+}
+
+enum Subject {
+    /// The subject itself, with `{field}` placeholders.
+    Text(LitStr),
+    /// A function that takes the mailable and returns the subject, such as `Self::subject`.
+    Function(ExprPath),
+}
+
+impl syn::parse::Parse for Subject {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        match input.parse()? {
+            Expr::Lit(ExprLit {
+                lit: Lit::Str(text), ..
+            }) => Ok(Self::Text(text)),
+            Expr::Path(function) => Ok(Self::Function(function)),
+            other => Err(syn::Error::new_spanned(
+                other,
+                "`subject` is a string or a function, such as `Self::subject`",
+            )),
+        }
+    }
 }
 
 impl Options {
@@ -121,12 +149,17 @@ impl Options {
             .filter(|attribute| attribute.path().is_ident("mail"))
         {
             attribute.parse_nested_meta(|meta| {
+                if meta.path.is_ident("subject") {
+                    if options.subject.is_some() {
+                        return Err(meta.error("duplicate mail option"));
+                    }
+                    options.subject = Some(meta.value()?.parse()?);
+                    return Ok(());
+                }
                 let slot = if meta.path.is_ident("view") {
                     &mut options.view
                 } else if meta.path.is_ident("text") {
                     &mut options.text
-                } else if meta.path.is_ident("subject") {
-                    &mut options.subject
                 } else {
                     return Err(meta.error("expected `view`, `text`, or `subject`"));
                 };
@@ -170,6 +203,25 @@ impl Role {
 
         Ok(role)
     }
+}
+
+/// What's inside the braces of each placeholder of a format string: `id` and `total:.2` for
+/// `#{id} costs {total:.2}`.
+fn placeholders(format: &str) -> Vec<String> {
+    let mut placeholders = Vec::new();
+    // `{{` is a literal brace...
+    let mut rest = format;
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start + 1..];
+        if let Some(literal) = rest.strip_prefix('{') {
+            rest = literal;
+        } else if let Some(end) = rest.find('}') {
+            placeholders.push(rest[..end].to_owned());
+            rest = &rest[end + 1..];
+        }
+    }
+
+    placeholders
 }
 
 /// A type's name split into words: `OrderShipped` is `Order` and `Shipped`, and `HTTPError` is
@@ -218,6 +270,12 @@ mod tests {
     }
 
     #[test]
+    fn placeholders_leave_out_literal_braces() {
+        assert_eq!(placeholders("{{{topic}}} costs ${price:.2}"), ["topic", "price:.2"]);
+        assert_eq!(placeholders("{{topic}}"), [""; 0]);
+    }
+
+    #[test]
     fn invalid_mailables_have_actionable_errors() {
         for (input, message) in [
             ("struct Example(u64);", "named fields, or a unit struct"),
@@ -229,6 +287,14 @@ mod tests {
             (
                 "#[mail(view = \"a\", view = \"b\")] struct Example;",
                 "duplicate mail option",
+            ),
+            (
+                "#[mail(subject = \"a\", subject = Self::subject)] struct Example;",
+                "duplicate mail option",
+            ),
+            (
+                "#[mail(subject = self.subject())] struct Example;",
+                "a string or a function",
             ),
             ("struct Example { #[mail(from)] user: u64 }", "expected `to`, `cc`"),
             ("struct Example { #[mail(to, cc)] user: u64 }", "one mail option"),

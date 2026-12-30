@@ -1,5 +1,5 @@
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use axum::extract::FromRequestParts;
 use http::request::Parts;
@@ -38,7 +38,7 @@ impl RequestId {
         let mut bytes = [0_u8; 16];
 
         if getrandom::fill(&mut bytes).is_err() {
-            let nanos = SystemTime::now()
+            let nanos = crate::wasm::system_time()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();

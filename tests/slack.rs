@@ -152,7 +152,7 @@ fn slack_accepts() -> client::FakeResponse {
     client::response().json(json!({ "ok": true, "channel": "C1", "ts": "1.2" }))
 }
 
-/// The blocks Slack received, with the action IDs, which hash what each element carries, taken out...
+/// The blocks Slack received, with the action IDs, which hash what each element carries, taken out.
 fn without_action_ids(mut body: Value) -> (Value, Vec<String>) {
     let mut ids = Vec::new();
     for element in body["blocks"][3]["elements"].as_array_mut().unwrap() {
@@ -309,7 +309,7 @@ async fn the_notification_fake_records_slack_messages() {
         .await;
 }
 
-/// The body and headers of an interaction request signed with `secret` `age` seconds ago...
+/// The body and headers of an interaction request signed with `secret` `age` seconds ago.
 fn signed(payload: &Value, age: u64, secret: &str) -> (String, String, String) {
     let body = serde_urlencoded::to_string([("payload", payload.to_string())]).unwrap();
     let now = std::time::SystemTime::now()
@@ -327,7 +327,7 @@ fn signed(payload: &Value, age: u64, secret: &str) -> (String, String, String) {
     )
 }
 
-/// A `block_actions` payload for one element of the message, as Slack sends it...
+/// A `block_actions` payload for one element of the message, as Slack sends it.
 fn clicked(element: &Value, used: Value) -> Value {
     // Slack makes up an action ID for an element without one, such as a link button...
     let id = element.get("action_id").cloned().unwrap_or_else(|| "WaXA".into());

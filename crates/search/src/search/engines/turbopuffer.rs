@@ -1,14 +1,13 @@
-//! [Turbopuffer](https://turbopuffer.com/docs), as Scout's `TurbopufferEngine` writes and queries
-//! its namespaces.
+//! [Turbopuffer](https://turbopuffer.com/docs) namespaces.
 //!
 //! Each row's `id` holds the model's key. A search ranks rows by the BM25 score of the text
 //! fields, each multiplied by its weight, and the first write to a missing namespace creates it.
 
 use serde_json::{Map, Value as Json, json};
 
-use super::{found, meaning, merge, missing, needs_embeddings, segment, successful, text_fields, weights, window};
+use super::{found, meaning, missing, needs_embeddings, segment, successful, text_fields, weights, window};
 use crate::Result;
-use crate::http::client::{self, Error as HttpError, PendingRequest, Response};
+use crate::http::client::{self, PendingRequest};
 use crate::search::config::TurbopufferEngine as Settings;
 use crate::search::engine::{Engine, Hits, Search};
 use crate::search::filter::{Filter, Operator};
@@ -64,42 +63,34 @@ impl Turbopuffer {
 
     /// Write to the namespace, creating it with the marks' schema when it's missing. A namespace
     /// with vectors compares them by cosine distance.
-    async fn write(&self, index: &Index, body: Map<String, Json>) -> Result<()> {
-        successful(self.send(index, body).await?)?;
-
-        Ok(())
-    }
-
-    async fn send(&self, index: &Index, mut body: Map<String, Json>) -> Result<Result<Response, HttpError>> {
+    async fn write(&self, index: &Index, mut body: Map<String, Json>) -> Result<()> {
         check_name(&index.name)?;
         body.insert("schema".into(), self.schema(index));
         if index.dimensions.is_some() || self.native(index).is_some() {
             body.insert("distance_metric".into(), json!("cosine_distance"));
         }
         let request = client::post(self.namespace(&index.name, "")).json(body);
+        successful(self.request(request).send().await)?;
 
-        Ok(self.request(request).send().await)
+        Ok(())
     }
 }
 
 impl Engine for Turbopuffer {
     async fn upsert(&self, index: &Index, documents: &[Document]) -> Result<()> {
-        if documents.is_empty() {
-            return Ok(());
-        }
         let mut rows = Vec::new();
         for document in documents {
             let mut row = document.fields.clone();
             row.insert("id".to_owned(), document.key.clone());
-            // Every row of a namespace with a vector attribute needs a vector, so a row without
-            // an embedding gets a zero vector, which ranks last by meaning and keeps the row in
-            // text searches.
+            // Every row of a namespace with a vector attribute needs a vector, so a row without...
+            // an embedding gets a zero vector, which ranks last by meaning and keeps the row in...
+            // text searches...
             if let Some(dimensions) = index.dimensions
                 && row.get(EMBEDDING_COLUMN).is_none_or(Json::is_null)
             {
                 row.insert(EMBEDDING_COLUMN.to_owned(), json!(vec![0.0; dimensions as usize]));
             }
-            // Turbopuffer refuses to embed an empty string, so a row without text embeds a space.
+            // Turbopuffer refuses to embed an empty string, so a row without text embeds a space...
             if self.native(index).is_some() {
                 let text = document.text(text_fields(index));
                 row.insert(
@@ -115,9 +106,6 @@ impl Engine for Turbopuffer {
     }
 
     async fn delete(&self, index: &Index, keys: &[Json]) -> Result<()> {
-        if keys.is_empty() {
-            return Ok(());
-        }
         let request = client::post(self.namespace(&index.name, "")).json(json!({ "deletes": keys }));
         found(self.request(request).send().await)?;
 
@@ -125,7 +113,7 @@ impl Engine for Turbopuffer {
     }
 
     async fn search(&self, index: &Index, search: &Search) -> Result<Hits> {
-        // As in Scout, Turbopuffer ranks a search by its text's BM25 score, or a search without
+        // Turbopuffer ranks a search by its text's BM25 score, or a search without...
         // terms by one attribute, the key by default...
         let blank = search.terms.trim().is_empty();
         let order = match (blank, search.sort.as_slice()) {
@@ -161,19 +149,19 @@ impl Engine for Turbopuffer {
         let semantic = meaning(search).is_some();
         let (offset, limit) = window(search);
 
-        // A page past the first 10,000 matches, such as one a reader typed into the URL, is
+        // A page past the first 10,000 matches, such as one a reader typed into the URL, is...
         // empty, and still counts them...
         let mut raw = json!({ "rows": [] });
         let mut keys: Vec<Json> = Vec::new();
         if offset < MAX_WINDOW && semantic {
-            // A semantic or hybrid query has no offset, so it reads the matches up to the end of
-            // the page and keeps the page.
+            // A semantic or hybrid query has no offset, so it reads the matches up to the end of...
+            // the page and keeps the page...
             let end = (offset + limit).min(MAX_WINDOW);
             let body = self.semantic(index, search, &fields, filters.as_ref(), end)?;
             let Some(found) = self.query(index, body).await? else {
                 return Ok(missing());
             };
-            // A reranked multi-query answers with one list, under its first result.
+            // A reranked multi-query answers with one list, under its first result...
             let rows = if found["rows"].is_array() {
                 &found["rows"]
             } else {
@@ -205,7 +193,7 @@ impl Engine for Turbopuffer {
             }
             body.insert("offset".into(), json!(offset));
             body.insert("limit".into(), json!(limit.min(MAX_WINDOW - offset)));
-            merge(&mut body, search);
+            body.extend(search.options.clone());
             let Some(found) = self.query(index, Json::Object(body)).await? else {
                 return Ok(missing());
             };
@@ -217,27 +205,23 @@ impl Engine for Turbopuffer {
             return Ok(Hits::new(keys, total).raw(raw));
         }
 
-        // BM25 ranks only the rows with one of the terms' tokens or a word that starts with the
-        // last one, so the count matches those rows. Blank terms and a nearest-neighbor query rank
-        // every row, so they count every row.
+        // BM25 ranks only the rows with one of the terms' tokens or a word that starts with the...
+        // last one, so the count matches those rows. Blank terms and a nearest-neighbor query rank...
+        // every row, so they count every row...
         let mut count: Vec<Json> = Vec::new();
         if !blank && !semantic {
-            let mut matches: Vec<Json> = fields
+            let matches: Vec<Json> = fields
                 .iter()
                 .map(|field| json!([field.name, "ContainsAnyToken", search.terms, { "last_as_prefix": true }]))
                 .collect();
-            count.push(if matches.len() == 1 {
-                matches.remove(0)
-            } else {
-                json!(["Or", matches])
-            });
+            if let Some(matched) = combine("Or", matches) {
+                count.push(matched);
+            }
         }
         count.extend(filters);
         let mut body = json!({ "aggregate_by": { "count": ["Count"] } });
-        match count.len() {
-            0 => {}
-            1 => body["filters"] = count.remove(0),
-            _ => body["filters"] = json!(["And", count]),
+        if let Some(filter) = combine("And", count) {
+            body["filters"] = filter;
         }
         let counted = self.query(index, body).await?;
         let total = counted
@@ -249,7 +233,7 @@ impl Engine for Turbopuffer {
     }
 
     async fn flush(&self, index: &Index) -> Result<()> {
-        // Scout flushes a namespace by deleting it, and the next write creates it again.
+        // Flushing deletes the namespace, and the next write creates it again...
         self.delete_index(&index.name).await?;
 
         Ok(())
@@ -280,7 +264,7 @@ impl Turbopuffer {
         }
     }
 
-    /// The query of a semantic or hybrid search's first `limit` matches, as Scout sends it. A
+    /// The query of a semantic or hybrid search's first `limit` matches. A
     /// semantic search ranks by the nearest neighbors to the terms' embedding, and a hybrid
     /// search sends a BM25 query and that nearest-neighbor query in one multi-query, which
     /// Turbopuffer fuses by reciprocal rank fusion with the search's weights.
@@ -310,7 +294,7 @@ impl Turbopuffer {
                 query.insert("filters".into(), filters.clone());
             }
             query.insert("limit".into(), json!(limit));
-            merge(&mut query, search);
+            query.extend(search.options.clone());
             Json::Object(query)
         };
 
@@ -328,11 +312,47 @@ impl Turbopuffer {
     /// filterable, and an ANN index on the embedding. With `TURBOPUFFER_EMBEDDING_MODEL`, a model
     /// without embeddings gets an attribute of its text that Turbopuffer embeds.
     fn schema(&self, index: &Index) -> Json {
-        let mut schema = schema(index);
-        if let Some(model) = self.native(index) {
-            schema[NATIVE_INPUT] = json!({ "type": "string", "embed": model, "filterable": false });
+        let mut schema = Map::new();
+        schema.insert(
+            "id".into(),
+            json!(if index.key_kind == Kind::Integer {
+                "uint"
+            } else {
+                "string"
+            }),
+        );
+        for field in index
+            .fields
+            .iter()
+            .filter(|field| field.name != index.key && field.name != "id")
+        {
+            let kind = match field.kind {
+                Kind::Text | Kind::Id => "string",
+                Kind::Integer | Kind::Timestamp | Kind::Date => "int",
+                Kind::Float => "float",
+                Kind::Bool => "bool",
+            };
+            let value = if field.text.is_some() && field.kind == Kind::Text {
+                json!({ "type": "string", "full_text_search": true, "filterable": field.filter })
+            } else {
+                json!(kind)
+            };
+            schema.insert(field.name.to_owned(), value);
         }
-        schema
+        if let Some(dimensions) = index.dimensions {
+            schema.insert(
+                EMBEDDING_COLUMN.to_owned(),
+                json!({ "type": format!("[{dimensions}]f32"), "ann": true }),
+            );
+        }
+        if let Some(model) = self.native(index) {
+            schema.insert(
+                NATIVE_INPUT.to_owned(),
+                json!({ "type": "string", "embed": model, "filterable": false }),
+            );
+        }
+
+        Json::Object(schema)
     }
 }
 
@@ -343,13 +363,6 @@ impl Turbopuffer {
 /// with `last_as_prefix`: "carb" finds "carbonara", and whole words keep their BM25 order.
 fn rank_by(fields: &[&Field], terms: &str) -> Json {
     let last = terms.split_whitespace().last().unwrap_or(terms);
-    let weighted = |weight: u32, bm25: Json| {
-        if weight == 1 {
-            bm25
-        } else {
-            json!(["Product", weight, bm25])
-        }
-    };
     let ranks: Vec<Json> = fields
         .iter()
         .map(|field| {
@@ -360,7 +373,11 @@ fn rank_by(fields: &[&Field], terms: &str) -> Json {
                     [field.name, "BM25", last, { "last_as_prefix": true }]
                 ]
             ]);
-            weighted(field.weight, bm25)
+            if field.weight == 1 {
+                bm25
+            } else {
+                json!(["Product", field.weight, bm25])
+            }
         })
         .collect();
     if let [rank] = ranks.as_slice() {
@@ -377,47 +394,6 @@ fn ids(rows: &Json) -> Vec<Json> {
         .flatten()
         .map(|row| row["id"].clone())
         .collect()
-}
-
-/// The namespace's schema, from the marks: `id` typed by the key, each other marked field typed by
-/// its Rust type, full-text search on each text field, which a filter mark makes filterable, and
-/// an ANN index on the embedding.
-fn schema(index: &Index) -> Json {
-    let mut schema = Map::new();
-    schema.insert(
-        "id".into(),
-        json!(if index.key_kind == Kind::Integer {
-            "uint"
-        } else {
-            "string"
-        }),
-    );
-    for field in index
-        .fields
-        .iter()
-        .filter(|field| field.name != index.key && field.name != "id")
-    {
-        let kind = match field.kind {
-            Kind::Text | Kind::Id => "string",
-            Kind::Integer | Kind::Timestamp | Kind::Date => "int",
-            Kind::Float => "float",
-            Kind::Bool => "bool",
-        };
-        let value = if field.text.is_some() && field.kind == Kind::Text {
-            json!({ "type": "string", "full_text_search": true, "filterable": field.filter })
-        } else {
-            json!(kind)
-        };
-        schema.insert(field.name.to_owned(), value);
-    }
-    if let Some(dimensions) = index.dimensions {
-        schema.insert(
-            EMBEDDING_COLUMN.to_owned(),
-            json!({ "type": format!("[{dimensions}]f32"), "ann": true }),
-        );
-    }
-
-    Json::Object(schema)
 }
 
 /// Turbopuffer names a namespace with up to 128 letters, digits, `_`, `.`, and `-`.
@@ -439,7 +415,7 @@ fn check_name(name: &str) -> Result<()> {
 /// The filters as a Turbopuffer filter, such as `["published", "Eq", true]`, or `None` without
 /// filters. The key is `id`.
 fn filters(index: &Index, filters: &[Filter]) -> Option<Json> {
-    let mut all: Vec<Json> = filters
+    let all: Vec<Json> = filters
         .iter()
         .map(|filter| {
             let name = if filter.field == index.key {
@@ -460,9 +436,14 @@ fn filters(index: &Index, filters: &[Filter]) -> Option<Json> {
             json!([name, operator, filter.value])
         })
         .collect();
-    match all.len() {
+
+    combine("And", all)
+}
+
+fn combine(operator: &str, mut items: Vec<Json>) -> Option<Json> {
+    match items.len() {
         0 => None,
-        1 => all.pop(),
-        _ => Some(json!(["And", all])),
+        1 => items.pop(),
+        _ => Some(json!([operator, items])),
     }
 }

@@ -328,8 +328,5 @@ impl From<&str> for Password {
     }
 }
 
-#[cfg(feature = "database")]
-crate::__sqlx_text_newtype!(PasswordHash);
-
 #[cfg(test)]
 mod tests;

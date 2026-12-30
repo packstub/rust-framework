@@ -13,8 +13,11 @@
 //! | `queues:{name}:notify` | List | A token for each available job, which waiting workers block on |
 
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::watch;
+
+use super::driver::{ReserveUntil, is_stopped, stopped};
 use super::{Driver, LEASE, QueueSizes, Reservation, ReservedJob};
 use crate::config::queue::RedisQueue;
 use crate::error::Result;
@@ -194,14 +197,23 @@ impl RedisDriver {
         self.redis.connection(&self.connection)
     }
 
-    async fn take(&self, connection: &Connection, queues: &[String], woken: Option<&str>) -> Result<Option<RedisJob>> {
+    async fn take(
+        &self,
+        connection: &Connection,
+        queues: &[String],
+        woken: Option<&str>,
+        stop: Option<&watch::Receiver<bool>>,
+    ) -> Result<Option<RedisJob>> {
         for queue in queues {
-            let now = unix_millis();
+            if is_stopped(stop) {
+                return Ok(None);
+            }
+            let now = crate::clock::system_now();
             let pop_notify = u8::from(woken != Some(key(queue, ":notify").as_str()));
             let reserved: Option<(String, u32, String)> = RESERVE
                 .key(&keys(queue))
-                .arg(now)
-                .arg(now.saturating_add(millis(LEASE)))
+                .arg(unix_millis(now, Duration::ZERO))
+                .arg(unix_millis(now, LEASE))
                 .arg(pop_notify)
                 .invoke_async(&mut connection.clone())
                 .await?;
@@ -237,9 +249,68 @@ impl RedisDriver {
                         self.connection
                     ))
                 })??;
-        *self.blocking.lock().unwrap_or_else(PoisonError::into_inner) = Some(blocking);
+        let previous = self
+            .blocking
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(blocking);
+        drop(previous);
 
         Ok(notified.map(|[notify, _]| notify))
+    }
+
+    async fn reserve_first(
+        &self,
+        queues: &[String],
+        mut stop: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<Option<RedisJob>> {
+        if queues.is_empty() || is_stopped(stop.as_deref()) {
+            return Ok(None);
+        }
+        let connection = self.connection()?;
+        if let Some(job) = self.take(&connection, queues, None, stop.as_deref()).await? {
+            return Ok(Some(job));
+        }
+
+        let Some(block_for) = self.block_for else {
+            return Ok(None);
+        };
+        if is_stopped(stop.as_deref()) {
+            return Ok(None);
+        }
+        let notify = match stop.as_deref_mut() {
+            Some(stop) => tokio::select! {
+                biased;
+                notified = self.wait(queues, block_for) => notified?,
+                () = stopped(stop) => return Ok(None),
+            },
+            None => self.wait(queues, block_for).await?,
+        };
+        let Some(notify) = notify else {
+            return Ok(None);
+        };
+
+        let job = self.take(&connection, queues, Some(&notify), stop.as_deref()).await?;
+        // Put the waited queue's token back when a higher-priority queue won or the worker stopped first...
+        let restore = match &job {
+            Some(job) => key(&job.queue, ":notify") != notify,
+            None => is_stopped(stop.as_deref()),
+        };
+        if restore {
+            let () = crate::redis::client::cmd("RPUSH")
+                .arg(notify)
+                .arg(1)
+                .query_async(&mut connection.clone())
+                .await?;
+        }
+
+        Ok(job)
+    }
+}
+
+impl ReserveUntil for RedisDriver {
+    async fn reserve_until(&self, queues: &[String], stop: &mut watch::Receiver<bool>) -> Result<Option<RedisJob>> {
+        self.reserve_first(queues, Some(stop)).await
     }
 }
 
@@ -250,7 +321,7 @@ impl Driver for RedisDriver {
         let mut push = PUSH.key(&keys(queue));
         push.arg(crate::str::uuid7().to_string()).arg(payload);
         if !delay.is_zero() {
-            push.arg(unix_millis().saturating_add(millis(delay)));
+            push.arg(unix_millis(crate::clock::system_now(), delay));
         }
         let () = push.invoke_async(&mut self.connection()?).await?;
 
@@ -258,32 +329,7 @@ impl Driver for RedisDriver {
     }
 
     async fn reserve(&self, queues: &[String]) -> Result<Option<RedisJob>> {
-        if queues.is_empty() {
-            return Ok(None);
-        }
-        let connection = self.connection()?;
-        if let Some(job) = self.take(&connection, queues, None).await? {
-            return Ok(Some(job));
-        }
-
-        let Some(block_for) = self.block_for else {
-            return Ok(None);
-        };
-        let Some(notify) = self.wait(queues, block_for).await? else {
-            return Ok(None);
-        };
-
-        let job = self.take(&connection, queues, Some(&notify)).await?;
-        // A higher-priority queue won, so put the waited queue's token back...
-        if job.as_ref().is_some_and(|job| key(&job.queue, ":notify") != notify) {
-            let () = crate::redis::client::cmd("RPUSH")
-                .arg(notify)
-                .arg(1)
-                .query_async(&mut connection.clone())
-                .await?;
-        }
-
-        Ok(job)
+        self.reserve_first(queues, None).await
     }
 
     async fn clear(&self, queue: &str) -> Result<u64> {
@@ -307,7 +353,7 @@ impl Driver for RedisDriver {
     async fn sizes(&self, queue: &str) -> Result<Option<QueueSizes>> {
         let (pending, delayed, reserved, first): (u64, u64, u64, Option<String>) = SIZES
             .key(&keys(queue))
-            .arg(unix_millis())
+            .arg(unix_millis(crate::clock::system_now(), Duration::ZERO))
             .invoke_async(&mut self.connection()?)
             .await?;
 
@@ -363,7 +409,7 @@ impl ReservedJob for RedisJob {
     }
 
     async fn renew(&self) -> Result<Reservation> {
-        self.run_owned(&RENEW, Some(unix_millis().saturating_add(millis(LEASE))))
+        self.run_owned(&RENEW, Some(unix_millis(crate::clock::system_now(), LEASE)))
             .await
     }
 
@@ -372,7 +418,7 @@ impl ReservedJob for RedisJob {
     }
 
     async fn release(&self, delay: Duration) -> Result<Reservation> {
-        let available_at = (!delay.is_zero()).then(|| unix_millis().saturating_add(millis(delay)));
+        let available_at = (!delay.is_zero()).then(|| unix_millis(crate::clock::system_now(), delay));
 
         self.run_owned(&RELEASE, available_at).await
     }
@@ -386,14 +432,45 @@ fn key(queue: &str, suffix: &str) -> String {
     format!("queues:{{{queue}}}{suffix}")
 }
 
-fn unix_millis() -> u64 {
-    millis(
-        crate::clock::system_now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default(),
-    )
+fn unix_millis(now: SystemTime, delay: Duration) -> u64 {
+    if delay.is_zero() {
+        let elapsed = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+        return u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    }
+    let Some(due) = now.checked_add(delay) else {
+        return u64::MAX;
+    };
+    let elapsed = due.duration_since(UNIX_EPOCH).unwrap_or_default();
+
+    u64::try_from(elapsed.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
 }
 
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_millis_floors_zero_delay_and_rounds_positive_delays_up() {
+        let base = 1_796_644_800u64;
+        for (now, delay, want) in [
+            (UNIX_EPOCH + Duration::new(base, 850_000), Duration::ZERO, base * 1_000),
+            (
+                UNIX_EPOCH + Duration::new(base, 850_000),
+                Duration::from_nanos(9_999_950_000),
+                base * 1_000 + 10_001,
+            ),
+            (
+                UNIX_EPOCH + Duration::new(base, 200_000),
+                Duration::from_micros(800),
+                base * 1_000 + 1,
+            ),
+            (
+                UNIX_EPOCH + Duration::new(base, 0),
+                Duration::from_nanos(1),
+                base * 1_000 + 1,
+            ),
+        ] {
+            assert_eq!(unix_millis(now, delay), want);
+        }
+    }
 }

@@ -11,7 +11,9 @@ use tracing::Instrument;
 
 use crate::context::{Context, Internals};
 use crate::error::Result;
+use crate::errors::cloud::{self, Execution};
 use crate::errors::panic::catch_quietly;
+use crate::time::{Span, ToSpan};
 
 mod arguments;
 #[doc(hidden)]
@@ -37,7 +39,7 @@ pub use output::{Console, ConsoleInternals};
 pub use progress::{Progress, ProgressGroup, ProgressUpdate};
 #[doc(hidden)]
 pub use prompt::{Answer, ChoiceAnswer, ExpectedPrompt};
-pub use prompt::{Choice, ChoicePrompt, MultiselectPrompt, PasswordPrompt, Prompt, PromptError, Suggest};
+pub use prompt::{Choice, ChoicePrompt, MultiselectPrompt, PasswordPrompt, Prompt, PromptError, SearchPrompt, Suggest};
 #[doc(hidden)]
 pub use signals::trap_stop;
 pub use signals::{Shutdown, Signal, Signals};
@@ -112,7 +114,13 @@ pub use clap;
 /// The `with_ticks` option also runs the application's [ticks](crate::task::Ticks) while the command
 /// runs, with [`Host::Command`](crate::foundation::Host::Command) and the command's name as their
 /// host, and their shutdown ticks once it returns. A command with `with_ticks` is long-running too.
-/// On an impl, `long_running` and `with_ticks` are the only options the attribute takes.
+///
+/// `isolatable` adds `--isolated[=<CODE>]` to skip a run when another instance holds the
+/// command's cache lock. Use `isolated` to take the lock even without the flag. A skipped run
+/// exits with `CODE`, or `isolated_exit_code` (default `0`). Set `isolated_for = 10.minutes()`
+/// to change how long the lock survives if the command stops without releasing it (default one
+/// hour). A command struct can define [`isolatable_id`](Command::isolatable_id) and
+/// [`isolated_for`](Command::isolated_for) alongside `handle` to choose the lock from its arguments.
 ///
 /// ```
 /// use laravel::console::command;
@@ -160,6 +168,15 @@ pub struct __Registration {
 }
 inventory::collect!(__Registration);
 
+/// When a command takes its cache lock and how it reports contention.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Isolation {
+    /// Take the lock even when the caller omits `--isolated`.
+    pub by_default: bool,
+    /// Exit status when another run holds the lock and the caller didn't specify a code.
+    pub exit_code: u8,
+}
+
 /// A command that parses its arguments with clap.
 ///
 /// Most commands implement this trait with [`macro@command`]. The command's clap definition
@@ -177,6 +194,19 @@ pub trait Command: clap::Parser + Send + 'static {
     /// Tests that run the command don't run its ticks. [`macro@command`] sets this constant from
     /// its `with_ticks` option.
     const TICKS: bool = false;
+
+    /// Offer `--isolated` when set. [`macro@command`] sets this for `isolatable` and `isolated`.
+    const ISOLATION: Option<Isolation> = None;
+
+    /// An optional suffix for the command's lock name, such as a tenant ID.
+    fn isolatable_id(&self) -> Option<String> {
+        None
+    }
+
+    /// How long the lock survives if the command stops without releasing it.
+    fn isolated_for(&self) -> Span {
+        1.hour()
+    }
 
     /// Run the command and return its exit status.
     ///
@@ -238,6 +268,17 @@ pub fn command_span(context: &Context) -> tracing::Span {
         .unwrap_or_else(tracing::Span::none)
 }
 
+fn record(context: &Context, root: &clap::Command, matches: &clap::ArgMatches) {
+    let config = context.config();
+    if let Some(monitoring) = &config.cloud.error_monitoring
+        && let Some(name) = matches.subcommand_name()
+    {
+        let line = arguments::command_line(root, matches, &monitoring.redact_command_input_fields);
+        let execution = Execution::command(config, name.to_owned(), line);
+        let _ = context.local::<cloud::Running>().0.set(Arc::new(execution));
+    }
+}
+
 /// What a command function or a command struct's `handle` method may return.
 ///
 /// `()` and `Ok(())` exit with status `0`, and a `u8` exits with that status. The error type must
@@ -261,29 +302,29 @@ pub fn command_span(context: &Context) -> tracing::Span {
 pub trait CommandResult: sealed::Result {
     /// Normalize a handler's return value into a numeric exit status.
     #[doc(hidden)]
-    fn into_result(self) -> Result<u8>;
+    fn __into_result(self) -> Result<u8>;
 }
 
 impl CommandResult for () {
-    fn into_result(self) -> Result<u8> {
+    fn __into_result(self) -> Result<u8> {
         Ok(0)
     }
 }
 
 impl CommandResult for u8 {
-    fn into_result(self) -> Result<u8> {
+    fn __into_result(self) -> Result<u8> {
         Ok(self)
     }
 }
 
 impl CommandResult for Result<()> {
-    fn into_result(self) -> Result<u8> {
+    fn __into_result(self) -> Result<u8> {
         self.map(|()| 0)
     }
 }
 
 impl CommandResult for Result<u8> {
-    fn into_result(self) -> Result<u8> {
+    fn __into_result(self) -> Result<u8> {
         self
     }
 }
@@ -296,12 +337,44 @@ mod sealed {
     impl Result for crate::Result<u8> {}
 }
 
-type Run = for<'a> fn(clap::ArgMatches, &'a mut Console) -> BoxFuture<'a, Result<u8>>;
+type Run = for<'a> fn(&'a str, clap::ArgMatches, &'a mut Console) -> BoxFuture<'a, Result<u8>>;
+
+async fn run_command<C: Command>(name: &str, matches: clap::ArgMatches, console: &mut Console) -> Result<u8> {
+    let command = C::from_arg_matches(&matches)?;
+    let Some(isolation) = C::ISOLATION.filter(|settings| settings.by_default || matches.contains_id("isolated")) else {
+        return handle(name, command, console).await;
+    };
+
+    let mut key = format!("framework/command:{}:{name}", name.len());
+    if let Some(id) = command.isolatable_id() {
+        key.push(':');
+        key.push_str(&id);
+    }
+    let lock = crate::cache::lock(&key, command.isolated_for())?;
+    if let Some(code) = lock.get(|| handle(name, command, console)).await? {
+        return Ok(code);
+    }
+
+    console.line(format!("The [{name}] command is already running."));
+    Ok(matches
+        .get_one::<u8>("isolated")
+        .copied()
+        .unwrap_or(isolation.exit_code))
+}
+
+async fn handle<C: Command>(name: &str, command: C, console: &mut Console) -> Result<u8> {
+    // Tests run commands with a captured console, and run ticks themselves...
+    if C::TICKS && !console.is_captured() {
+        let context = Context::expect("console command execution");
+        crate::task::ticks::start(&context, crate::foundation::Host::Command(name.to_owned()));
+    }
+
+    command.handle(console).await
+}
 
 struct Registered {
     definition: clap::Command,
     long_running: bool,
-    ticks: bool,
     run: Run,
 }
 
@@ -342,19 +415,24 @@ impl Commands {
     /// commands.add::<Inspire>();
     /// ```
     pub fn add<C: Command>(&mut self) -> &mut Self {
-        let definition = C::command();
+        let mut definition = C::command();
+        if C::ISOLATION.is_some() {
+            definition = definition.arg(
+                clap::Arg::new("isolated")
+                    .long("isolated")
+                    .help("Do not run the command if another instance of the command is already running")
+                    .value_name("CODE")
+                    .num_args(0..=1)
+                    .require_equals(true)
+                    .value_parser(clap::value_parser!(u8)),
+            );
+        }
         self.registered.insert(
             definition.get_name().to_owned(),
             Registered {
                 definition,
                 long_running: C::LONG_RUNNING,
-                ticks: C::TICKS,
-                run: |matches, console| {
-                    Box::pin(async move {
-                        let command = C::from_arg_matches(&matches)?;
-                        Command::handle(command, console).await
-                    })
-                },
+                run: |name, matches, console| Box::pin(run_command::<C>(name, matches, console)),
             },
         );
 
@@ -403,17 +481,14 @@ impl Commands {
         self
     }
 
-    fn listing(&self) -> clap::builder::StyledStr {
+    fn listing(&self, colors: Colors, heading: clap::builder::styling::Style) -> clap::builder::StyledStr {
         let mut commands: Vec<_> = self
             .registered
             .values()
             .map(|command| &command.definition)
             .filter(|command| !command.is_hide_set())
             .collect();
-        commands.sort_by_key(|command| {
-            let name = command.get_name();
-            (name.split_once(':').map_or("", |(namespace, _)| namespace), name)
-        });
+        commands.sort_by_key(|command| (namespace(command.get_name()), command.get_name()));
 
         let width = commands
             .iter()
@@ -422,14 +497,13 @@ impl Commands {
             .unwrap_or(0)
             // Line descriptions up with the global options above, whose widest is `-n, --no-interaction`...
             .max("-n, --no-interaction".len());
-        let heading = clap::builder::styling::Style::new().bold();
-        let literal = Tone::Accent.clap(Colors::stdout());
+        let literal = Tone::Accent.clap(colors);
         let mut listing = format!("{heading}Commands:{heading:#}\n");
         let mut previous_namespace = "";
 
         for command in commands {
             let name = command.get_name();
-            let namespace = name.split_once(':').map_or("", |(namespace, _)| namespace);
+            let namespace = namespace(name);
             if namespace != previous_namespace {
                 let _ = writeln!(listing, "\n{heading} {namespace}{heading:#}");
                 previous_namespace = namespace;
@@ -450,6 +524,11 @@ impl Commands {
     }
 }
 
+/// A command's first namespace, such as `cache` for `cache:clear`, or nothing for a bare command.
+fn namespace(name: &str) -> &str {
+    name.split_once(':').map_or("", |(namespace, _)| namespace)
+}
+
 /// What Laravel's own crates validate and execute on [`Commands`].
 ///
 /// The `laravel` crate doesn't export this trait, so applications can't call these methods.
@@ -463,6 +542,10 @@ pub trait CommandsInternals {
     ///
     /// Returns an error describing the first conflict or invalid command definition.
     fn validate(&self) -> Result<(), String>;
+
+    /// Records the command for error reports when the application fails to boot, so
+    /// [`run`](Self::run) never records it.
+    fn record(&self, program: OsString, arguments: Vec<OsString>);
 
     /// Parse `arguments` and execute the matched command.
     ///
@@ -497,7 +580,7 @@ impl CommandsInternals for Commands {
             .help_template(format!(
                 "{{name}} {{version}}\n\n{{usage-heading}} {{usage}}\n\n{heading}Options:{heading:#}\n{{options}}{{after-help}}"
             ))
-            .after_help(self.listing())
+            .after_help(self.listing(colors, heading))
             .disable_help_subcommand(true)
             .subcommand_required(true)
             .args(arguments::global_options())
@@ -524,7 +607,7 @@ impl CommandsInternals for Commands {
             }
         }
 
-        // Clap reports an invalid definition by panicking.
+        // Clap reports an invalid definition by panicking...
         for command in self.registered.values() {
             let name = command.definition.get_name();
             catch_quietly(|| command.definition.clone().debug_assert())
@@ -532,6 +615,13 @@ impl CommandsInternals for Commands {
         }
 
         catch_quietly(|| self.definition().debug_assert())
+    }
+
+    fn record(&self, program: OsString, arguments: Vec<OsString>) {
+        let mut root = arguments::with_local_verbosity(self.definition());
+        if let Ok(matches) = root.try_get_matches_from_mut(std::iter::once(program).chain(arguments)) {
+            record(&Context::expect("console command execution"), &root, &matches);
+        }
     }
 
     async fn run(&self, program: OsString, arguments: Vec<OsString>, console: &mut Console) -> Result<u8> {
@@ -545,10 +635,10 @@ impl CommandsInternals for Commands {
                 Ok(matches)
             }
         });
+        let bin_name = root.get_bin_name().unwrap_or("app");
         let mut matches = match parsed {
             Ok(matches) => matches,
             Err(error) => {
-                let bin_name = root.get_bin_name().unwrap_or("app");
                 return Ok(arguments::render_parse_error(
                     error,
                     &definition,
@@ -565,19 +655,16 @@ impl CommandsInternals for Commands {
             console.disable_interaction();
         }
 
+        let context = Context::expect("console command execution");
+        record(&context, &root, &matches);
+
         let (name, matches) = matches.remove_subcommand().expect("a subcommand is required");
         let registered = &self.registered[&name];
-        let mut definition = definition.bin_name(root.get_bin_name().unwrap_or("app"));
+        let mut definition = definition.bin_name(bin_name);
         definition.build();
 
-        let context = Context::expect("console command execution");
         let running = context.local::<Running>();
         let _ = running.definition.set(definition);
-
-        // Tests run commands with a captured console, and run ticks themselves...
-        if registered.ticks && !console.is_captured() {
-            crate::task::ticks::start(&context, crate::foundation::Host::Command(name.clone()));
-        }
 
         if !registered.long_running {
             let span = tracing::info_span!(
@@ -585,6 +672,8 @@ impl CommandsInternals for Commands {
                 "command",
                 command = %name,
                 otel.name = %name,
+                sentry.name = %name,
+                sentry.op = "console.command",
                 otel.status_code = tracing::field::Empty,
                 process.exit.code = tracing::field::Empty,
             );
@@ -593,7 +682,7 @@ impl CommandsInternals for Commands {
         }
 
         signals::SignalScope::new(console)
-            .run((registered.run)(matches, console))
+            .run((registered.run)(&name, matches, console))
             .instrument(command_span(&context))
             .await?
     }

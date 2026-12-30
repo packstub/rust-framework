@@ -79,7 +79,7 @@ pub(crate) fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
         #vis #sig {
             async fn __laravel_seeder() #output #block
 
-            // Boxed, so a seeder's future stays small however much its body awaits.
+            // Boxed, so a seeder's future stays small however much its body awaits...
             ::laravel::db::__seed(#seeder, #body).await
         }
 

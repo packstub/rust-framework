@@ -6,25 +6,27 @@ use syn::{Data, DeriveInput, Fields, Generics, parse_quote};
 
 pub(crate) fn expand_json(input: DeriveInput) -> TokenStream {
     let name = &input.ident;
+    let named = matches!(&input.data, Data::Struct(data) if matches!(data.fields, Fields::Named(_)));
     let (implementation, types, constraints) = input.generics.split_for_impl();
-    let predicates = constraints.into_iter().flat_map(|clause| clause.predicates.iter());
-    // A type that only serializes, such as one that borrows its fields, still binds. The bound is
-    // higher-ranked so that it isn't a trivially false bound on a type without generics.
+    let predicates: Vec<_> = constraints
+        .into_iter()
+        .flat_map(|clause| clause.predicates.iter())
+        .collect();
+    // A type that only serializes, such as one that borrows its fields, still binds. The bound is...
+    // higher-ranked so that it isn't a trivially false bound on a type without generics...
     let decode = quote! {
         impl #implementation ::laravel::db::Decode for #name #types
         where
             #(#predicates,)*
             for<'__decode> #name #types: ::laravel::db::__DeserializeOwned,
         {
-            fn decode(__laravel_row: &::laravel::db::AnyRow, __laravel_index: usize) -> ::laravel::Result<Self> {
+            fn decode(__laravel_row: &::laravel::db::Row, __laravel_index: usize) -> ::laravel::Result<Self> {
                 <::laravel::db::Json<Self> as ::laravel::db::Decode>::decode(__laravel_row, __laravel_index).map(|__laravel_json| __laravel_json.0)
             }
         }
     };
-    // An `Encrypted` column of the type encrypts its JSON. The bounds are higher-ranked for the
-    // same reason as `decode`'s.
-    let (implementation, types, constraints) = input.generics.split_for_impl();
-    let predicates = constraints.into_iter().flat_map(|clause| clause.predicates.iter());
+    // An `Encrypted` column of the type encrypts its JSON. The bounds are higher-ranked for the...
+    // same reason as `decode`'s...
     let encryptable = quote! {
         impl #implementation ::laravel::crypt::Encryptable for #name #types
         where
@@ -52,26 +54,25 @@ pub(crate) fn expand_json(input: DeriveInput) -> TokenStream {
             }
         }
     };
-    // A form field of the type validates as the JSON it serializes to.
-    let (implementation, types, constraints) = input.generics.split_for_impl();
-    let predicates = constraints.into_iter().flat_map(|clause| clause.predicates.iter());
-    let project = quote! {
-        impl #implementation ::laravel::validation::__private::Project for #name #types
-        where
-            #(#predicates,)*
-            for<'__project> #name #types: ::laravel::db::__Serialize,
-        {
-            fn project<'__laravel_a>(
-                &'__laravel_a self,
-                _: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
-                _: &str,
-                _: &::laravel::validation::__private::ProjectContext,
-            ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
-                ::laravel::validation::__private::project_json(self)
+    // A form field of the type validates as the JSON it serializes to. A struct with named fields...
+    // validates field by field instead, through `#[laravel::input]` or `Validate`...
+    let project = (!named).then(|| {
+        quote! {
+            impl #implementation ::laravel::validation::__private::Project for #name #types
+            where
+                #(#predicates,)*
+                for<'__project> #name #types: ::laravel::db::__Serialize,
+            {
+                fn project<'__laravel_a>(
+                    &'__laravel_a self,
+                    _: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
+                    _: &::laravel::validation::__private::ProjectContext,
+                ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
+                    ::laravel::validation::__private::project_json(self)
+                }
             }
         }
-    };
-    let (implementation, types, constraints) = input.generics.split_for_impl();
+    });
     let json_column = quote! {
         impl #implementation ::laravel::model::__Json for #name #types #constraints {}
     };
@@ -100,23 +101,45 @@ pub(crate) fn expand_enum(input: DeriveInput) -> syn::Result<TokenStream> {
     let (implementation, types, constraints) = input.generics.split_for_impl();
     let decode = quote! {
         impl #implementation ::laravel::db::Decode for #name #types #constraints {
-            fn decode(__laravel_row: &::laravel::db::AnyRow, __laravel_index: usize) -> ::laravel::Result<Self> {
+            fn decode(__laravel_row: &::laravel::db::Row, __laravel_index: usize) -> ::laravel::Result<Self> {
                 ::laravel::db::__decode_enum(__laravel_row, __laravel_index)
             }
         }
     };
-    // A form field reads the variant's serde name, so rules see one spelling whichever alias the
+    // A form field reads the variant's serde name, so rules see one spelling whichever alias the...
     // request used...
     let project = quote! {
         impl #implementation ::laravel::validation::__private::Project for #name #types #constraints {
             fn project<'__laravel_a>(
                 &'__laravel_a self,
                 _: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
-                _: &str,
                 _: &::laravel::validation::__private::ProjectContext,
             ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
                 ::laravel::validation::__private::project_enum(self)
             }
+        }
+
+        impl #implementation ::laravel::validation::IntoRuleChoice for #name #types #constraints {
+            fn into_rule_choice(self) -> ::std::string::String {
+                let ::laravel::validation::__private::Decoded::String(name) =
+                    ::laravel::validation::__private::project_enum(&self)
+                else {
+                    ::core::panic!("{} must serialize to a string to use it in a validation rule", ::core::stringify!(#name));
+                };
+                name.into_string()
+            }
+        }
+
+        impl #implementation ::core::convert::From<#name #types> for ::laravel::validation::RuleValue #constraints {
+            fn from(variant: #name #types) -> Self {
+                Self::from(::laravel::validation::IntoRuleChoice::into_rule_choice(variant))
+            }
+        }
+    };
+    let variants = data.variants.iter().map(|variant| &variant.ident);
+    let list = quote! {
+        impl #implementation ::laravel::Enum for #name #types #constraints {
+            const VARIANTS: &'static [Self] = &[#(Self::#variants),*];
         }
     };
     let binding = binding(&name, input.generics, format_ident!("__enum"), format_ident!("Text"));
@@ -124,6 +147,7 @@ pub(crate) fn expand_enum(input: DeriveInput) -> syn::Result<TokenStream> {
     Ok(quote! {
         ::laravel::__database! { #binding #decode }
         #project
+        #list
     })
 }
 
@@ -154,10 +178,10 @@ pub(crate) fn expand_newtype(input: DeriveInput) -> syn::Result<TokenStream> {
         None => (quote!(0), quote!(Self)),
     };
 
-    // The bounds that depend on the application's types are higher-ranked, so an impl whose bound
-    // doesn't hold is left out instead of failing to compile on a trivially false bound: a newtype
-    // over a number has no `like`, one over text has no `with_sum`, one without `Add` has no `+=`,
-    // and one without `Display` isn't a key.
+    // The bounds that depend on the application's types are higher-ranked, so an impl whose bound...
+    // doesn't hold is left out instead of failing to compile on a trivially false bound: a newtype...
+    // over a number has no `like`, one over text has no `with_sum`, one without `Add` has no `+=`,...
+    // and one without `Display` isn't a key...
     Ok(quote! {
         ::laravel::__database! {
         impl ::laravel::db::Nullable for #name {
@@ -181,7 +205,7 @@ pub(crate) fn expand_newtype(input: DeriveInput) -> syn::Result<TokenStream> {
             }
         }
         impl ::laravel::db::Decode for #name {
-            fn decode(__laravel_row: &::laravel::db::AnyRow, __laravel_index: usize) -> ::laravel::Result<Self> {
+            fn decode(__laravel_row: &::laravel::db::Row, __laravel_index: usize) -> ::laravel::Result<Self> {
                 <#inner as ::laravel::db::Decode>::decode(__laravel_row, __laravel_index).map(#construct)
             }
         }
@@ -266,10 +290,9 @@ pub(crate) fn expand_newtype(input: DeriveInput) -> syn::Result<TokenStream> {
             fn project<'__laravel_a>(
                 &'__laravel_a self,
                 raw: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
-                path: &str,
                 ctx: &::laravel::validation::__private::ProjectContext,
             ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
-                ::laravel::validation::__private::Project::project(&self.#member, raw, path, ctx)
+                ::laravel::validation::__private::Project::project(&self.#member, raw, ctx)
             }
 
             fn transform(&mut self) {

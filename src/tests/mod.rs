@@ -3,10 +3,12 @@
 
 mod auth_pages;
 mod broadcast_reverb;
+mod cache_lock;
 #[cfg(unix)]
 mod console_signals;
 mod event;
 mod http_sse;
+mod lang_messages;
 mod mail_attachment;
 mod mail_pending;
 mod slack_channel;

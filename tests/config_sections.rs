@@ -277,3 +277,37 @@ async fn framework_sections_are_read_and_set_like_the_application_s_own() {
     );
     app.get("/name").await.assert_ok().assert_see("Shop Admin");
 }
+
+#[test]
+fn separator_fields_split_string_defaults() {
+    #[derive(Debug, PartialEq, Section)]
+    struct Proxies {
+        #[env("TRUSTED_PROXIES", separator = ",", default = "10.0.0.0/8, 127.0.0.1/32, ")]
+        trusted: Vec<String>,
+        #[env("OPTIONAL_ORIGINS", separator = "|", default = "https://a.test|https://b.test")]
+        origins: Option<Vec<String>>,
+    }
+
+    assert_eq!(
+        Proxies::default(),
+        Proxies {
+            trusted: vec!["10.0.0.0/8".to_owned(), "127.0.0.1/32".to_owned()],
+            origins: Some(vec!["https://a.test".to_owned(), "https://b.test".to_owned()]),
+        }
+    );
+
+    let from_empty = Proxies::from_env(&Env::default());
+    assert_eq!(from_empty, Proxies::default());
+
+    let from_env = Proxies::from_env(&Env::from_iter([
+        ("TRUSTED_PROXIES", "192.168.0.0/16"),
+        ("OPTIONAL_ORIGINS", "https://override.test"),
+    ]));
+    assert_eq!(
+        from_env,
+        Proxies {
+            trusted: vec!["192.168.0.0/16".to_owned()],
+            origins: Some(vec!["https://override.test".to_owned()]),
+        }
+    );
+}

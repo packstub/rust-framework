@@ -1,12 +1,11 @@
 //! Tests of `broadcast::reverb` that need an application.
-use crate::broadcast::grant;
-use crate::broadcast::reverb::Event;
-use crate::broadcast::reverb::publish;
-use crate::broadcast::reverb::signed_query;
+
 use serde_json::json;
 
+use crate::broadcast::grant;
+use crate::broadcast::reverb::{Event, publish, signed_query};
 use crate::config::broadcasting::Reverb;
-use crate::http::client::{self};
+use crate::http::client;
 
 #[test]
 fn signs_the_official_rest_api_example() {

@@ -3,7 +3,7 @@
 //! Use these macros through the `laravel` crate, which re-exports and documents them:
 //!
 //! - `#[laravel::auth::page]` and `laravel::auth::{Authenticatable, MustVerifyEmail, policy}`
-//! - `#[laravel::input]`
+//! - `#[laravel::input]` and `#[laravel::query]`
 //! - `#[laravel::http::middleware]`
 //! - `laravel::routing::{resource!, debug_handler}`
 
@@ -92,4 +92,15 @@ pub fn policy(args: TokenStream, input: TokenStream) -> TokenStream {
         "`#[policy]` goes on the impl of a policy struct, as in `#[policy] impl PostPolicy { .. }`",
         |NoArguments, implementation| policy::expand(implementation),
     )
+}
+
+fn argument_types<'a>(signature: &'a syn::Signature, receiver_error: &str) -> syn::Result<Vec<&'a syn::Type>> {
+    signature
+        .inputs
+        .iter()
+        .map(|input| match input {
+            syn::FnArg::Typed(argument) => Ok(argument.ty.as_ref()),
+            syn::FnArg::Receiver(_) => Err(syn::Error::new_spanned(input, receiver_error)),
+        })
+        .collect()
 }

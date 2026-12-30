@@ -16,10 +16,10 @@ pub(crate) fn expand(_: NoArguments, mut item: ItemStruct) -> syn::Result<TokenS
 
     let struct_defaults = serde_default(&item.attrs);
     let mut default_fns = Vec::new();
-    let struct_name = item.ident.clone();
-    let (_, ty_generics, _) = item.generics.split_for_impl();
+    let name = &item.ident;
+    let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
     let turbofish = ty_generics.as_turbofish();
-    let type_path = format!("{struct_name}{}", quote!(#turbofish));
+    let type_path = format!("{name}{}", quote!(#turbofish));
 
     for field in fields.named.iter_mut() {
         let mut field_default = None;
@@ -76,8 +76,6 @@ pub(crate) fn expand(_: NoArguments, mut item: ItemStruct) -> syn::Result<TokenS
     }
 
     let defaults_impl = (!default_fns.is_empty()).then(|| {
-        let name = &item.ident;
-        let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
         quote! {
             impl #impl_generics #name #ty_generics #where_clause {
                 #(#default_fns)*

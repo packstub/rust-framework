@@ -28,7 +28,7 @@ struct TransformShapes {
     #[validate(required, email, lowercase)]
     email: String,
     #[transform(uppercase)]
-    #[validate(required, min_length(2), max_length(2), uppercase, one_of("US", "CA"))]
+    #[validate(required, min_length(2), max_length(2), uppercase, one_of(["US", "CA"]))]
     country: String,
     #[transform(lowercase)]
     nickname: Option<String>,
@@ -110,7 +110,6 @@ async fn transforms_apply_to_string_fields_wrappers_collections_newtypes_and_nes
     assert_eq!(body["typed_email"], "newtype@example.com");
     assert_eq!(body["contact"]["email"], "nested@example.com");
 
-    // Distinct catches duplicates produced by lowercasing both Vec and HashSet.
     let duplicate = app
         .post("/api/shapes")
         .json(json!({
@@ -164,7 +163,6 @@ impl ValidatesRequest for DynamicRulesForm {
     }
 
     async fn rules(&self, _: &Request, rules: Rules) -> laravel::Result<Rules> {
-        // `rules` sees the already-transformed `self.role`.
         if self.role == "admin" {
             return Ok(rules.field("note", [Rule::min_length(5)]));
         }
@@ -186,7 +184,6 @@ async fn transforms_run_before_custom_rules_dynamic_rules_confirmed_and_cross_fi
         })
         .create();
 
-    // Confirmed matches even when confirmation differs in casing; custom rule sees lowercased value.
     let ok = app
         .post("/api/dynamic")
         .json(json!({
@@ -203,7 +200,6 @@ async fn transforms_run_before_custom_rules_dynamic_rules_confirmed_and_cross_fi
         json!({"email": "taylor@example.com", "role": "admin", "badge": "A-1"})
     );
 
-    // Dynamic `rules(&self)` and `required_if(role, "admin")` both observe lowercased `role`.
     let fail = app
         .post("/api/dynamic")
         .json(json!({
@@ -270,7 +266,7 @@ async fn transforms_apply_in_parse_middleware_json_and_query() {
     struct Filters {
         #[transform(lowercase)]
         #[default = "ALL".to_owned()]
-        #[validate(one_of("all", "active", "archived"))]
+        #[validate(one_of(["all", "active", "archived"]))]
         status: String,
         #[transform(uppercase)]
         country: Option<String>,
@@ -336,7 +332,7 @@ async fn transforms_apply_in_parse_middleware_json_and_query() {
 #[tokio::test]
 async fn unique_and_exists_query_the_database_with_transformed_values() {
     use laravel::config::database::ConnectionConfig;
-    use laravel::db::{self, sqlx::AssertSqlSafe};
+    use laravel::db::{self, AssertSqlSafe};
 
     #[laravel::input]
     #[validate(anyone)]
@@ -386,7 +382,6 @@ async fn unique_and_exists_query_the_database_with_transformed_values() {
     .await
     .unwrap();
 
-    // Mixed-case duplicate email is lowercased before `unique` queries the table.
     let dup = app
         .post("/api/register")
         .json(json!({"email": "Taylor@Example.COM"}))
@@ -394,7 +389,6 @@ async fn unique_and_exists_query_the_database_with_transformed_values() {
     dup.assert_status(422);
     assert!(dup.json()["errors"].get("email").is_some());
 
-    // Unused email passes `unique` and reaches the handler already lowercased.
     let fresh = app
         .post("/api/register")
         .json(json!({"email": "NewUser@Example.COM"}))
@@ -402,7 +396,6 @@ async fn unique_and_exists_query_the_database_with_transformed_values() {
     fresh.assert_ok();
     fresh.assert_see("newuser@example.com");
 
-    // Mixed-case existing email matches `exists` after lowercasing.
     let found = app
         .post("/api/lookup")
         .json(json!({"email": "TAYLOR@EXAMPLE.COM"}))

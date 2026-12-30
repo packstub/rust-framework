@@ -34,7 +34,6 @@ mod drivers;
 mod fake;
 mod providers;
 
-use crate::session::SessionInternals as _;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -56,7 +55,7 @@ use crate::config::social::{Credentials, Social};
 use crate::context::{Context, Internals};
 use crate::http::Redirect;
 use crate::http::client::Client;
-use crate::session::Session;
+use crate::session::{Session, SessionInternals as _};
 use crate::time::Timestamp;
 
 static CLIENT: LazyLock<Client> = LazyLock::new(Client::for_provider);
@@ -141,8 +140,10 @@ impl fmt::Display for Provider {
 
 #[cfg(feature = "database")]
 mod database {
+    use std::borrow::Cow;
+
     use super::Provider;
-    use crate::db::{AnyRow, Decode, JsonElement, Nullable, Value};
+    use crate::db::{Decode, JsonElement, Nullable, Row, Value};
 
     impl JsonElement for Provider {}
 
@@ -160,18 +161,18 @@ mod database {
 
     impl<'a> From<&'a Provider> for Value<'a> {
         fn from(provider: &'a Provider) -> Self {
-            Self::Text(Some(std::borrow::Cow::Borrowed(provider.as_str())))
+            Self::Text(Some(Cow::Borrowed(provider.as_str())))
         }
     }
 
     impl<'a> From<&&'a Provider> for Value<'a> {
         fn from(provider: &&'a Provider) -> Self {
-            Self::Text(Some(std::borrow::Cow::Borrowed(provider.as_str())))
+            (*provider).into()
         }
     }
 
     impl Decode for Provider {
-        fn decode(row: &AnyRow, index: usize) -> crate::Result<Self> {
+        fn decode(row: &Row, index: usize) -> crate::Result<Self> {
             String::decode(row, index).map(Self::from)
         }
     }
@@ -324,21 +325,54 @@ pub fn redirect(provider: impl Into<Provider>) -> crate::Result<Redirect> {
 pub fn provider(provider: impl Into<Provider>) -> PendingRedirect {
     PendingRedirect {
         provider: provider.into(),
+        client: None,
         scopes: Vec::new(),
         parameters: Vec::new(),
     }
 }
 
-/// A pending redirect to a provider, with its scopes and parameters. [`provider`] returns one.
+/// A pending login with a provider, with its client, scopes, and parameters. [`provider`]
+/// returns one.
 #[derive(Debug, Clone)]
-#[must_use = "a pending redirect does nothing until `redirect()` builds it"]
+#[must_use = "a pending redirect does nothing until `redirect()` or `user()` runs it"]
 pub struct PendingRedirect {
     provider: Provider,
+    client: Option<Credentials>,
     scopes: Vec<String>,
     parameters: Vec<(String, String)>,
 }
 
 impl PendingRedirect {
+    /// Logs in with this OAuth client instead of the one configured for the provider. Its
+    /// `redirect` is the callback URL, or `/auth/{provider}/callback` when it's `None`.
+    ///
+    /// Use it when each login chooses its client, such as a client that each tenant stores in
+    /// the database. Pass the same client to the callback's [`user`](Self::user), which needs the
+    /// secret to exchange the code:
+    ///
+    /// ```no_run
+    /// use laravel::auth::social::{self, Provider};
+    /// use laravel::config::social::Credentials;
+    ///
+    /// # async fn example() -> laravel::Result<()> {
+    /// let client = Credentials {
+    ///     client_id: "tenant-id".into(),
+    ///     client_secret: "tenant-secret".into(),
+    ///     redirect: Some("/login/callback?tenant=acme".into()),
+    /// };
+    ///
+    /// // The redirect route:
+    /// social::provider(Provider::GOOGLE).client(client.clone()).redirect()?;
+    ///
+    /// // The callback route:
+    /// let user = social::provider(Provider::GOOGLE).client(client).user().await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn client(mut self, client: Credentials) -> Self {
+        self.client = Some(client);
+        self
+    }
+
     /// Asks for these scopes in addition to the provider's defaults.
     pub fn scopes<S: Into<String>>(mut self, scopes: impl IntoIterator<Item = S>) -> Self {
         self.scopes.extend(scopes.into_iter().map(Into::into));
@@ -378,15 +412,15 @@ impl PendingRedirect {
     #[track_caller]
     pub fn redirect(self) -> crate::Result<Redirect> {
         let context = Context::expect("laravel::auth::social::redirect()");
-        let driver = registration(&context, &self.provider)?;
+        let registration = context.part::<Registered>().get(&self.provider)?;
+
         if let Some(fake) = Fakes::of(&context).active() {
             let url = format!("https://social.fake/{}/authorize", self.provider);
             fake.record_redirect(self.provider);
             return Ok(leave_for(&context, url));
         }
 
-        let social = &context.config().social;
-        let credentials = credentials(social, &self.provider, &driver.label)?;
+        let credentials = self.credentials(&context, &registration.label)?;
         let session = Session::of(&context).ok_or_else(|| {
             crate::error::fail("social login needs a session: use it in routes of the `web` group, which start one")
         })?;
@@ -395,16 +429,75 @@ impl PendingRedirect {
             verifier: crate::str::random(64),
             callback_url: callback_url(&self.provider, credentials),
         };
-        let url = self.authorize_url(driver, credentials, &login)?;
+        let url = self.authorize_url(registration, credentials, &login)?;
 
         session.put(&session_key(&self.provider), &login);
         Ok(leave_for(&context, url))
     }
 
+    /// Returns the profile of the user that the provider sent back, on the callback route. Scopes
+    /// and parameters don't apply to the callback.
+    ///
+    /// # Errors
+    ///
+    /// Fails when [`user`](fn@user) would fail.
+    ///
+    /// # Panics
+    ///
+    /// Panics when [`user`](fn@user) would panic.
+    pub async fn user(self) -> Result<User, Error> {
+        let context = Context::expect("laravel::auth::social::user()");
+        let registration = context.part::<Registered>().get(&self.provider)?;
+
+        if let Some(fake) = Fakes::of(&context).active() {
+            return fake.user(&self.provider);
+        }
+
+        let Registration { label, driver } = registration;
+        let credentials = self.credentials(&context, label)?;
+        let (login, code) = callback(&context, &self.provider, label)?;
+
+        let response = exchange(registration, credentials, &login, &code).await?;
+        let tokens = Tokens {
+            label,
+            client_id: &credentials.client_id,
+            response: &response,
+        };
+        let profile = driver.user(&tokens).await?;
+        if profile.id.is_empty() {
+            return Err(Error::Provider(format!("{label}'s profile has no ID")));
+        }
+
+        Ok(User {
+            provider: self.provider,
+            id: profile.id,
+            name: profile.name,
+            nickname: profile.nickname,
+            email: profile.email,
+            avatar: profile.avatar,
+            token: response.into_token(),
+            raw: profile.raw,
+        })
+    }
+
+    fn credentials<'a>(&'a self, context: &'a Context, label: &str) -> Result<&'a Credentials, Error> {
+        if let Some(client) = &self.client {
+            return Ok(client);
+        }
+
+        let name = self.provider.as_str();
+        context.config().social.client(name).ok_or_else(|| {
+            let prefix = Social::env_prefix(name);
+            tracing::warn!("set {prefix}_CLIENT_ID and {prefix}_CLIENT_SECRET to log in with {label}");
+
+            Error::NotConfigured(self.provider.clone())
+        })
+    }
+
     /// The provider's authorization URL for the login, with the driver's scopes and then these.
     fn authorize_url(
         &self,
-        driver: &Registration,
+        Registration { label, driver }: &Registration,
         credentials: &Credentials,
         login: &PendingLogin,
     ) -> Result<String, Error> {
@@ -417,7 +510,7 @@ impl PendingRedirect {
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(login.verifier.as_bytes()));
 
         let mut url = Url::parse(&driver.authorize_url())
-            .map_err(|error| Error::Provider(format!("{}'s authorization URL is invalid: {error}", driver.label)))?;
+            .map_err(|error| Error::Provider(format!("{label}'s authorization URL is invalid: {error}")))?;
         url.query_pairs_mut()
             .append_pair("client_id", &credentials.client_id)
             .append_pair("redirect_uri", &login.callback_url)
@@ -461,46 +554,7 @@ fn leave_for(context: &Context, url: String) -> Redirect {
 /// Panics outside an application context, or when the request has no session. Only routes in
 /// the `web` group start a session.
 pub async fn user(provider: impl Into<Provider>) -> Result<User, Error> {
-    let provider = provider.into();
-    let context = Context::expect("laravel::auth::social::user()");
-    let driver = registration(&context, &provider)?;
-    if let Some(fake) = Fakes::of(&context).active() {
-        return fake.user(&provider);
-    }
-
-    let config = context.config();
-    let credentials = credentials(&config.social, &provider, &driver.label)?;
-    let (login, code) = callback(&context, &provider, &driver.label)?;
-
-    let response = exchange(driver, credentials, &login, &code).await?;
-    let tokens = Tokens {
-        label: &driver.label,
-        client_id: &credentials.client_id,
-        response: &response,
-    };
-    let profile = driver.user(&tokens).await?;
-    if profile.id.is_empty() {
-        return Err(Error::Provider(format!("{}'s profile has no ID", driver.label)));
-    }
-
-    Ok(User {
-        provider,
-        id: profile.id,
-        name: profile.name,
-        nickname: profile.nickname,
-        email: profile.email,
-        avatar: profile.avatar,
-        token: response.token(),
-        raw: profile.raw,
-    })
-}
-
-/// The driver registered under the provider's name.
-fn registration<'a>(context: &'a Context, provider: &Provider) -> Result<&'a Registration, Error> {
-    context
-        .part::<Registered>()
-        .get(provider)
-        .ok_or_else(|| Error::UnknownProvider(provider.clone()))
+    self::provider(provider).user().await
 }
 
 /// Checks the callback's query against the session's pending login, which it pulls so each state
@@ -510,7 +564,7 @@ fn callback(context: &Context, provider: &Provider, label: &str) -> Result<(Pend
         panic!("social login needs a session: use it in routes of the `web` group, which start one");
     };
     let login: Option<PendingLogin> = session.pull(&session_key(provider));
-    let query: HashMap<String, String> = context.request().map_or_else(HashMap::new, |request| {
+    let mut query: HashMap<String, String> = context.request().map_or_else(HashMap::new, |request| {
         url::form_urlencoded::parse(request.query().as_bytes())
             .into_owned()
             .collect()
@@ -536,19 +590,18 @@ fn callback(context: &Context, provider: &Provider, label: &str) -> Result<(Pend
                 .is_some_and(|state| bool::from(state.as_bytes().ct_eq(login.state.as_bytes())))
         })
         .ok_or(Error::InvalidState)?;
-    let code = query.get("code").cloned().ok_or(Error::InvalidState)?;
+    let code = query.remove("code").ok_or(Error::InvalidState)?;
 
     Ok((login, code))
 }
 
 /// Exchanges the callback's code for the provider's tokens.
 async fn exchange(
-    driver: &Registration,
+    Registration { label, driver }: &Registration,
     credentials: &Credentials,
     login: &PendingLogin,
     code: &str,
 ) -> Result<TokenResponse, Error> {
-    let label = &driver.label;
     let response = CLIENT
         .post(driver.token_url())
         .accept_json()
@@ -599,7 +652,7 @@ struct TokenResponse {
 }
 
 impl TokenResponse {
-    fn token(&self) -> Token {
+    fn into_token(self) -> Token {
         let expires_at = self.expires_in.and_then(|seconds| {
             crate::now()
                 .timestamp()
@@ -608,8 +661,8 @@ impl TokenResponse {
         });
 
         Token {
-            access: self.access_token.clone(),
-            refresh: self.refresh_token.clone(),
+            access: self.access_token,
+            refresh: self.refresh_token,
             expires_at,
             scopes: self
                 .scope
@@ -629,17 +682,6 @@ struct PendingLogin {
     state: String,
     verifier: String,
     callback_url: String,
-}
-
-/// The provider's OAuth client, or [`Error::NotConfigured`] with a warning that names the
-/// variables to set.
-fn credentials<'a>(social: &'a Social, provider: &Provider, label: &str) -> Result<&'a Credentials, Error> {
-    social.client(provider.as_str()).ok_or_else(|| {
-        let prefix = Social::env_prefix(provider.as_str());
-        tracing::warn!("set {prefix}_CLIENT_ID and {prefix}_CLIENT_SECRET to log in with {label}");
-
-        Error::NotConfigured(provider.clone())
-    })
 }
 
 fn session_key(provider: &Provider) -> String {

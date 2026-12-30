@@ -5,6 +5,7 @@
     - [Arguments and options](#arguments-and-options)
     - [Exit status](#exit-status)
     - [Command structs](#command-structs)
+    - [Isolatable commands](#isolatable-commands)
 - [Registering commands](#registering-commands)
 - [Writing output](#writing-output)
     - [Styled text](#styled-text)
@@ -12,6 +13,7 @@
 - [Prompting for input](#prompting-for-input)
     - [Validating answers](#validating-answers)
     - [Menus](#menus)
+    - [Searching](#searching)
     - [Autocomplete and multiline answers](#autocomplete-and-multiline-answers)
     - [Running unattended](#running-unattended)
 - [Showing progress](#showing-progress)
@@ -36,7 +38,7 @@ laravel list                 # list every command
 laravel help route:list      # show a command's help
 ```
 
-In production, you run the binary you built with the same arguments, such as `./app migrate --force`.
+In production, you run the binary you built with the same arguments (`./app migrate --force`).
 
 Every command boots your application and executes inside an [application context](context.md), so `config`, `resolve`, URL helpers, and your [log channels](logging.md) work as they do in HTTP handlers. Because there is no incoming HTTP request, session and request helpers are not available.
 
@@ -126,12 +128,12 @@ Each parameter's Rust type determines how clap parses it:
 | --- | --- |
 | `i64`, `String`, `PathBuf`, and other parsed types | Required value. |
 | `Option<T>` | Optional value. |
-| `bool` with `#[arg(long)]` | Boolean switch, such as `--force`. |
-| `Vec<T>` | Repeated value, such as `--tag rust --tag laravel`. |
+| `bool` with `#[arg(long)]` | Boolean switch (`--force`). |
+| `Vec<T>` | Repeated value (`--tag rust --tag laravel`). |
 | Enum deriving `clap::ValueEnum` with `#[arg(value_enum)]` | One of the enum's variants, listed in `--help`. |
 | Struct deriving `clap::Args` with `#[command(flatten)]` | Shared group of options reused across commands. |
 
-Command-level attributes, such as aliases, follow the command name. Any of clap's [command attributes](https://docs.rs/clap/latest/clap/_derive/#command-attributes) are supported:
+Command-level attributes, like aliases, follow the command name. Any of clap's [command attributes](https://docs.rs/clap/latest/clap/_derive/#command-attributes) are supported:
 
 ```rust
 #[command("posts:publish", visible_alias = "publish")]
@@ -204,6 +206,120 @@ impl PublishPost {
 
 Unlike command functions, command structs must be [registered explicitly](#registering-commands).
 
+<a name="isolatable-commands"></a>
+### Isolatable commands
+
+Sometimes you may want to ensure that only one instance of a command can run at a time. To opt a command into isolation, add `isolatable` to the `#[command]` attribute on a command function or a command struct's `impl` block:
+
+```rust
+use laravel::console::command;
+
+#[command("posts:publish", isolatable)]
+async fn publish_posts() {
+    // ...
+}
+```
+
+> [!WARNING]
+> To coordinate locks across separate processes or servers, configure a shared cache store like `database` or `redis` as your application's default cache driver. The default `memory` store only coordinates runs within a single process.
+
+Marking a command as `isolatable` automatically adds an `--isolated` option to the command without you having to declare it yourself. When you run the command with `--isolated`, Laravel tries to acquire an [atomic lock](cache.md#atomic-locks) using your application's default cache store:
+
+```shell
+laravel posts:publish --isolated
+```
+
+If another instance of the command is already running, Laravel prints `The [posts:publish] command is already running.` and skips executing the handler. Without the `--isolated` flag, the command runs normally without checking or acquiring the lock.
+
+If you want a command to always acquire the lock on every run without callers needing to pass `--isolated`, use `isolated` instead of `isolatable`:
+
+```rust
+use laravel::console::command;
+
+#[command("posts:publish", isolated)]
+async fn publish_posts() {
+    // ...
+}
+```
+
+<a name="customizing-the-exit-code"></a>
+#### Customizing the exit code
+
+By default, when an isolated command is skipped because another instance is already running, it still exits with status code `0` (success). If a script or monitoring job needs to know that the command was skipped, you can pass a custom exit code (between `0` and `255`) to the `--isolated` option:
+
+```shell
+laravel posts:publish --isolated=12
+```
+
+<a name="lock-id"></a>
+#### Lock ID
+
+By default, Laravel keys the lock on the command's name, so only one instance of the command can run at a time regardless of its arguments. Sometimes you may want to allow concurrent runs for different inputs, such as letting two different teams run `users:import` at the same time while still preventing duplicate imports for the same team.
+
+On a command struct, define an `isolatable_id` method returning a value that scopes the lock (any type implementing `Display`):
+
+```rust
+use laravel::console::clap;
+
+#[derive(clap::Parser)]
+#[command(name = "users:import")]
+struct ImportUsers {
+    team: u64,
+}
+
+#[laravel::console::command(isolated)]
+impl ImportUsers {
+    fn isolatable_id(&self) -> u64 {
+        self.team
+    }
+
+    async fn handle(self) {
+        // ...
+    }
+}
+```
+
+<a name="lock-expiration"></a>
+#### Lock expiration
+
+Laravel automatically releases the lock as soon as your command finishes, even if it returns an error. If the process is killed or interrupted before it can release the lock, the lock expires automatically after one hour.
+
+For a command that runs every few minutes, an hour is a long time to stay blocked after a crash. To change that fallback expiration, add `isolated_for` to the `#[command]` attribute. Choose a duration longer than the command's expected runtime, since another instance can start once the lock expires:
+
+```rust
+use laravel::console::command;
+
+#[command("feeds:sync", isolated, isolated_for = 10.minutes())]
+async fn sync_feeds() {
+    // ...
+}
+```
+
+If the expiration depends on the command's arguments, define an `isolated_for` method on a [command struct](#command-structs) instead. For example, you may give a full import more time than an incremental one:
+
+```rust
+use laravel::console::clap;
+use laravel::time::{Span, ToSpan};
+
+#[derive(clap::Parser)]
+#[command(name = "users:import")]
+struct ImportUsers {
+    #[arg(long)]
+    full: bool,
+}
+
+#[laravel::console::command(isolated)]
+impl ImportUsers {
+    fn isolated_for(&self) -> Span {
+        if self.full { 2.hours() } else { 15.minutes() }
+    }
+
+    async fn handle(self) {
+        // ...
+    }
+}
+```
+
 <a name="registering-commands"></a>
 ## Registering commands
 
@@ -254,7 +370,7 @@ console.table(
 );
 ```
 
-To display a titled message block on stderr, such as post-install instructions, use `note`:
+To display a titled message block on stderr (post-install instructions, for example), use `note`:
 
 ```rust
 console.note("Next steps", "Review your configuration, then run the import.");
@@ -280,7 +396,7 @@ console.markup(format!(
 ));
 ```
 
-Colors accept ANSI names such as `red`, [Tailwind CSS colors](https://tailwindcss.com/docs/colors) such as `emerald-400`, or hex codes such as `#ff8800`. Always wrap untrusted or user-supplied text with `escape_markup` so `<` characters are not parsed as tags.
+Colors accept ANSI names (`red`), [Tailwind CSS colors](https://tailwindcss.com/docs/colors) (`emerald-400`), or hex codes (`#ff8800`). Always wrap untrusted or user-supplied text with `escape_markup` so `<` characters are not parsed as tags.
 
 <a name="quiet-and-verbose-output"></a>
 ### Quiet and verbose output
@@ -365,6 +481,14 @@ let queue = console.ask("Which queue?").default("default").await?;
 
 If the user presses Ctrl+C during a prompt, Laravel returns `PromptError::Cancelled`. Propagating it with `?` exits the command with status `130` without reporting an error.
 
+For destructive commands that should pause before running in production, call `confirm_to_proceed` with your command's `--force` flag. When `APP_ENV` is `production` and `force` is `false`, Laravel warns that the application is in production and asks for confirmation with a default of no, returning `false` after printing `"Command cancelled."` if the user declines:
+
+```rust
+if !console.confirm_to_proceed(force).await? {
+    return Ok(1);
+}
+```
+
 <a name="validating-answers"></a>
 ### Validating answers
 
@@ -397,7 +521,7 @@ let password = console
     .await?;
 ```
 
-In an interactive terminal, validation errors re-prompt the user until they provide a valid answer. Because `validate` is synchronous, load any data it needs (such as existing emails) before displaying the prompt. `placeholder` renders dimmed hint text in an empty input without setting a default value.
+In an interactive terminal, validation errors re-prompt the user until they provide a valid answer. Because `validate` is synchronous, load any data it needs (existing emails, for example) before displaying the prompt. `placeholder` renders dimmed hint text in an empty input without setting a default value.
 
 <a name="menus"></a>
 ### Menus
@@ -416,9 +540,9 @@ let roles = console
     .await?;
 ```
 
-Defaults match an option's value rather than its index. Chain `.searchable()` on either menu to let users filter options by typing, and `.required(true)` on `multiselect` to require at least one selection.
+Defaults match an option's value rather than its index. Chain `.searchable()` on either menu to let users filter options by typing, and `.required(true)` on `multiselect` to require at least one selection. To pick from a large table without loading every row up front, use a [search prompt](#searching) instead.
 
-When you want an option's display label to differ from its returned value, pass `Choice` items. Each `Choice` can also include a hint and preserves your value's Rust type, such as an enum:
+When you want an option's display label to differ from its returned value, pass `Choice` items. Each `Choice` can also include a hint and preserves your value's Rust type, like an enum:
 
 ```rust
 use laravel::console::Choice;
@@ -444,6 +568,47 @@ let environment = console
 ```
 
 Defaults, validation callbacks, and scripted test answers all operate on the underlying choice values rather than their display labels.
+
+<a name="searching"></a>
+### Searching
+
+A `searchable` menu filters options you've already loaded into memory, which isn't practical when picking from a large table. Instead, use `search` to query matching options as the user types. Laravel calls your closure with the current search text (starting with an empty string when the prompt opens) and displays the `Choice` items you return:
+
+```rust
+use laravel::console::Choice;
+
+let user_id = console
+    .search("Which user?", |query: String| async move {
+        let users = User::query()
+            .filter(User::name.contains(&query))
+            .limit(10)
+            .get()
+            .await?;
+
+        Ok(users.into_iter().map(|user| Choice::new(user.id, user.name)))
+    })
+    .placeholder("Search by name")
+    .await?;
+```
+
+Laravel waits for each query to finish before redrawing the list, so keep the query fast and limit the number of rows returned. If your closure returns an error, the prompt fails with `PromptError::Search`.
+
+You may also chain `.validate(...)` to check the chosen value before the prompt accepts it:
+
+```rust
+let user_id = console
+    .search("Which user?", search_users)
+    .validate(|&id| {
+        if id == 1 {
+            Err("That user is protected.")
+        } else {
+            Ok(())
+        }
+    })
+    .await?;
+```
+
+Because a search prompt can't define a default value, it fails with `PromptError::NonInteractive` when the command [runs unattended](#running-unattended). Accept the value as a command argument as well, and only prompt when the caller omits it.
 
 <a name="autocomplete-and-multiline-answers"></a>
 ### Autocomplete and multiline answers
@@ -481,7 +646,7 @@ let description = console.ask("Describe your project").multiline().await?;
 <a name="running-unattended"></a>
 ### Running unattended
 
-When a deploy script or cron job runs your command, nobody is present to answer interactive prompts. Pass `--no-interaction` (`-n`) to automatically answer every prompt with its default value. Laravel also enters non-interactive mode automatically when stdin is not attached to a terminal. Every prompt (including confirmations) must define a `.default(..)` in non-interactive mode, or the command fails with `PromptError::NonInteractive`.
+When a deploy script or cron job runs your command, nobody is present to answer interactive prompts. Pass `--no-interaction` (`-n`) to automatically answer every prompt with its default value. Laravel also enters non-interactive mode automatically when stdin is not attached to a terminal. Every prompt that runs in non-interactive mode (including confirmations) needs a `.default(..)`, or the command fails with `PromptError::NonInteractive`. Because `search` prompts can't have a default, skip them when the caller supplies the value on the command line.
 
 Because `--quiet` does not disable prompts on its own, pass both flags for fully unattended runs:
 
@@ -554,7 +719,7 @@ console
     .await?;
 ```
 
-The collection must have a known length (such as a `Vec`, array, or range). If any iteration returns an error, `progress_each` stops immediately and returns that error.
+The collection must have a known length (a `Vec`, array, or range). If any iteration returns an error, `progress_each` stops immediately and returns that error.
 
 <a name="running-work-with-a-spinner"></a>
 ### Running work with a spinner
@@ -643,7 +808,7 @@ console.trap(Signal::Hangup, move |_| {
 <a name="long-running-commands"></a>
 ### Long-running commands
 
-Commands such as `serve`, `queue:work`, or a custom feed poller run indefinitely until stopped. By default, Laravel wraps each command in a `command` [span](logging.md#command-context) for its entire lifetime. On a command that never exits, that span stays open forever and groups all work into a single unfinished [trace](tracing.md). Add `long_running` to the attribute so the command runs without an enclosing span:
+Commands like `serve`, `queue:work`, or a custom feed poller run indefinitely until stopped. By default, Laravel wraps each command in a `command` [span](logging.md#command-context) for its entire lifetime. On a command that never exits, that span stays open forever and groups all work into a single unfinished [trace](tracing.md). Add `long_running` to the attribute so the command runs without an enclosing span:
 
 ```rust
 use laravel::console::command;
@@ -757,7 +922,9 @@ async fn it_creates_a_user(app: Application) {
 }
 ```
 
-Use `expects_choice` and `expects_multiselect` for menus, passing the underlying choice values such as `Environment::Staging`. Once you script any answer, you must script every prompt the command asks; the test fails on an unused expectation, an unexpected prompt, or an answer rejected by validation. Without scripted answers, each prompt uses its default.
+Use `expects_choice` and `expects_multiselect` for menus, passing the underlying choice values (like `Environment::Staging`). For search prompts, call `expects_search` with the prompt text, search query, and selected value (for example, `.expects_search("Which user?", "tay", 1)`). Laravel runs your search closure with that query and fails the test if the selected value isn't among the results.
+
+Once you script any answer, you must script every prompt the command asks; the test fails on an unused expectation, an unexpected prompt, or an answer rejected by validation. Without scripted answers, each prompt uses its default.
 
 To test signal traps, send a simulated signal with `sends_signal`:
 

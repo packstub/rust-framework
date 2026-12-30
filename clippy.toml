@@ -1,0 +1,4 @@
+await-holding-invalid-types = [
+    { path = "tracing::span::Entered", reason = "the span stays entered on the thread for every other task; use `.instrument(span)`" },
+    { path = "tracing::span::EnteredSpan", reason = "the span stays entered on the thread for every other task; use `.instrument(span)`" },
+]

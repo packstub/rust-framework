@@ -68,6 +68,18 @@ async fn show_user(Params(user): Params<u64>) -> laravel::Result<String> {
     Ok(format!("User {}", name.or_abort(404)?))
 }
 
+struct PreviousPage;
+
+impl Middleware for PreviousPage {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let mut request = request.into_http();
+        request
+            .headers_mut()
+            .insert("referer", laravel::http::HeaderValue::from_static("/users/2"));
+        Ok(next.run(Request::from_http(request)).await)
+    }
+}
+
 struct LowercaseNames;
 
 impl Middleware for LowercaseNames {
@@ -154,6 +166,9 @@ fn app(debug: bool, trace: &Trace) -> Application {
                     route.get("/urls", urls);
                     route.get("/invoices/invoice-{invoice}", show_invoice);
                     route.post("/back", || async { Redirect::back() });
+                    route
+                        .post("/back/previous", || async { Redirect::back() })
+                        .middleware(PreviousPage);
                     route.post("/comments", || async {
                         Redirect::route(show_user, 2).with_fragment("comment-3")
                     });
@@ -249,45 +264,39 @@ async fn redirect_routes_fill_in_their_parameters() {
 async fn options_requests_are_answered_with_the_routes_methods() {
     let app = app(false, &Trace::default());
 
-    let allow = |response: &laravel::testing::TestResponse| {
-        let mut methods: Vec<String> = response
-            .header("allow")
-            .unwrap_or_default()
-            .split(',')
-            .map(|method| method.trim().to_owned())
-            .collect();
-        methods.sort();
-        methods
-    };
-
-    let options = app.request(laravel::http::Method::OPTIONS, "/users/1").await;
-    options.assert_ok();
-    assert_eq!(allow(&options), ["GET", "HEAD"]);
-
-    let wrong = app.delete("/users/1").await;
-    wrong.assert_status(405);
-    assert_eq!(allow(&wrong), ["GET", "HEAD"]);
+    app.request(Method::OPTIONS, "/users/1")
+        .await
+        .assert_ok()
+        .assert_header("allow", "GET, HEAD");
+    app.delete("/users/1")
+        .await
+        .assert_status(405)
+        .assert_header("allow", "GET, HEAD");
 }
 
 #[tokio::test]
-async fn routes_api_requests_under_the_api_prefix() {
-    let app = app(false, &Trace::default());
+async fn api_routes_use_the_api_prefix_without_the_web_group() {
+    let trace = Trace::default();
+    let app = app(false, &trace);
 
     app.get("/api/status")
         .await
         .assert_ok()
         .assert_json(json!({ "ok": true }));
+    assert_eq!(trace.take(), ["global (-)"]);
 }
 
 #[tokio::test]
-async fn unmatched_requests_render_a_not_found_page() {
-    let app = app(false, &Trace::default());
+async fn unmatched_requests_run_global_middleware_and_render_a_not_found_page() {
+    let trace = Trace::default();
+    let app = app(false, &trace);
 
     app.get("/nope")
         .await
         .assert_not_found()
         .assert_see("404")
         .assert_see("Not Found");
+    assert_eq!(trace.take(), ["global (-)"]);
 }
 
 #[tokio::test]
@@ -298,26 +307,6 @@ async fn middleware_runs_global_then_group_then_route() {
     app.get("/admin/open").await.assert_ok();
 
     assert_eq!(trace.take(), ["global (-)", "web (/admin/open)", "admin (/admin/open)"]);
-}
-
-#[tokio::test]
-async fn global_middleware_run_for_requests_no_route_matches() {
-    let trace = Trace::default();
-    let app = app(false, &trace);
-
-    app.get("/nope").await.assert_not_found();
-
-    assert_eq!(trace.take(), ["global (-)"]);
-}
-
-#[tokio::test]
-async fn api_routes_dont_get_the_web_group() {
-    let trace = Trace::default();
-    let app = app(false, &trace);
-
-    app.get("/api/status").await.assert_ok();
-
-    assert_eq!(trace.take(), ["global (-)"]);
 }
 
 #[tokio::test]
@@ -332,7 +321,7 @@ async fn middleware_can_short_circuit_or_pass_requests_on() {
 async fn requests_expose_json_input_and_the_route() {
     let app = app(false, &Trace::default());
 
-    // Query parameters never bleed into body parsing.
+    // Query parameters never bleed into body parsing...
     app.post("/echo?admin=1")
         .json(json!({ "name": "Taylor", "tags": ["a", "b"] }))
         .await
@@ -448,6 +437,158 @@ async fn redirects_append_query_parameters_before_any_fragment() {
         .await
         .assert_redirect_to("/users/2?tab=comments#reply");
     app.post("/with-empty-query").await.assert_redirect_to("/users/2");
+}
+
+#[rstest]
+#[case::a_path("/users/1")]
+#[case::this_site("http://localhost/users/1")]
+#[tokio::test]
+async fn redirects_back_to_the_referer(#[case] referer: &str) {
+    let app = app(false, &Trace::default());
+
+    app.post("/back")
+        .header("referer", referer)
+        .await
+        .assert_header("location", referer);
+}
+
+#[rstest]
+#[case::another_site("https://evil.example/phish")]
+#[case::a_longer_host("http://localhost.evil.example/phish")]
+#[case::user_info("http://localhost@evil.example/phish")]
+#[case::another_scheme("https://localhost/users/1")]
+#[case::another_port("http://localhost:8080/users/1")]
+#[case::protocol_relative("//evil.example/phish")]
+#[case::backslashes("/\\evil.example/phish")]
+#[tokio::test]
+async fn redirects_back_home_from_other_sites(#[case] referer: &str) {
+    let app = app(false, &Trace::default());
+
+    app.post("/back")
+        .header("referer", referer)
+        .await
+        .assert_redirect_to("/");
+}
+
+#[tokio::test]
+async fn redirects_back_to_the_referer_middleware_set() {
+    let app = app(false, &Trace::default());
+
+    app.post("/back/previous")
+        .header("referer", "/users/1")
+        .await
+        .assert_redirect_to("/users/2");
+}
+
+#[tokio::test]
+async fn redirects_back_across_chained_global_middleware_and_tower_layers() {
+    struct RedirectBack;
+
+    impl Middleware for RedirectBack {
+        async fn handle(&self, _request: Request, _next: Next) -> laravel::Result<Response> {
+            Ok(Redirect::back().into_response())
+        }
+    }
+
+    struct ClearReferer;
+
+    impl Middleware for ClearReferer {
+        async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+            request.headers_mut().remove("referer");
+            Ok(next.run(request).await)
+        }
+    }
+
+    let set_referer_layer = || {
+        laravel::http::layer(axum::middleware::from_fn(
+            |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                request
+                    .headers_mut()
+                    .insert("referer", laravel::http::HeaderValue::from_static("/users/3"));
+                next.run(request).await
+            },
+        ))
+    };
+
+    let chained_global = Application::configure()
+        .replace_env(Env::default())
+        .with_middleware(|middleware, _| {
+            middleware.append(PreviousPage).append(RedirectBack);
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post("/back", || async { "ok" });
+            });
+        })
+        .create();
+
+    chained_global
+        .post("/api/back")
+        .header("referer", "/users/1")
+        .await
+        .assert_redirect_to("/users/2");
+
+    let route_layer = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(move |routing, _| {
+            routing.api(move |route: &mut Router| {
+                route
+                    .post("/back", || async { Redirect::back() })
+                    .middleware(set_referer_layer());
+                route
+                    .post("/back/cleared", || async { Redirect::back() })
+                    .middleware(ClearReferer);
+            });
+        })
+        .create();
+
+    route_layer
+        .post("/api/back")
+        .header("referer", "/users/1")
+        .await
+        .assert_redirect_to("/users/3");
+
+    route_layer
+        .post("/api/back/cleared")
+        .header("referer", "/users/1")
+        .await
+        .assert_redirect_to("/");
+
+    let global_layer = Application::configure()
+        .replace_env(Env::default())
+        .with_middleware(move |middleware, _| {
+            middleware.append(set_referer_layer());
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post("/back", || async { Redirect::back() });
+            });
+        })
+        .create();
+
+    global_layer
+        .post("/api/back")
+        .header("referer", "/users/1")
+        .await
+        .assert_redirect_to("/users/3");
+
+    let global_layer_before_middleware = Application::configure()
+        .replace_env(Env::default())
+        .with_middleware(move |middleware, _| {
+            middleware.append(set_referer_layer()).append(RedirectBack);
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post("/back", || async { "ok" });
+            });
+        })
+        .create();
+
+    global_layer_before_middleware
+        .post("/api/back")
+        .header("referer", "/users/1")
+        .await
+        .assert_redirect_to("/users/3");
 }
 
 #[tokio::test]
@@ -743,6 +884,288 @@ async fn json_over_the_body_limit_is_too_large() {
         .await
         .assert_status(413)
         .assert_header("content-type", "application/json");
+}
+
+#[tokio::test]
+async fn json_key_budget_scales_with_limit_body() {
+    use laravel::http::middleware::LimitBody;
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                let echo =
+                    |Json(payload): Json<serde_json::Value>| async move { payload.to_string().len().to_string() };
+                route.post("/default", echo);
+                route.post("/large", echo).middleware(LimitBody::megabytes(10));
+                route.post("/unlimited", echo).middleware(LimitBody::none());
+                route.post("/tight", echo).middleware(LimitBody::bytes(64 * 1024));
+            });
+        })
+        .create();
+
+    let under_a_long_key = |key_len: usize, items: usize| {
+        let mut body = serde_json::Map::new();
+        body.insert("k".repeat(key_len), json!(vec![0; items]));
+        serde_json::Value::Object(body)
+    };
+
+    // The default `LimitBody` (2 MB) caps cumulative JSON key bytes at 20 MB...
+    app.post("/api/default")
+        .json(under_a_long_key(64 * 1024, 320))
+        .await
+        .assert_status(413)
+        .assert_header("content-type", "application/json")
+        .assert_json(json!({ "message": "The POST data is too large." }));
+    app.post("/api/default")
+        .json(under_a_long_key(64 * 1024, 300))
+        .await
+        .assert_ok();
+
+    // Raising or removing `LimitBody` scales or removes the JSON key budget...
+    app.post("/api/large")
+        .json(under_a_long_key(64 * 1024, 320))
+        .await
+        .assert_ok();
+    app.post("/api/unlimited")
+        .json(under_a_long_key(64 * 1024, 320))
+        .await
+        .assert_ok();
+
+    // Lowering `LimitBody` tightens the JSON key budget (64 KB -> 640 KB keys)...
+    app.post("/api/tight")
+        .json(under_a_long_key(16 * 1024, 50))
+        .await
+        .assert_status(413)
+        .assert_json(json!({ "message": "The POST data is too large." }));
+    app.post("/api/tight")
+        .json(under_a_long_key(16 * 1024, 30))
+        .await
+        .assert_ok();
+
+    // These bodies fit under `LimitBody`, but their non-empty containers exceed the key budget...
+    for (item, count) in [(r#"{"":0}"#, 45_000), ("[0]", 170_000)] {
+        let body = format!(r#"{{"d":[{}]}}"#, vec![item; count].join(","));
+        app.post("/api/default")
+            .header("content-type", "application/json")
+            .body(body)
+            .await
+            .assert_status(413)
+            .assert_json(json!({ "message": "The POST data is too large." }));
+    }
+}
+
+struct InjectTitle;
+
+impl Middleware for InjectTitle {
+    async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+        request.transform_input(|map| {
+            map.insert("title".into(), json!("injected"));
+        });
+
+        Ok(next.run(request).await)
+    }
+}
+
+#[tokio::test]
+async fn lazy_json_input_validates_syntax_respects_object_transforms_and_tiny_limits() {
+    use laravel::http::middleware::LimitBody;
+
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    struct Payload {
+        title: String,
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route
+                    .post("/tiny", |Json(body): Json<serde_json::Value>| async move {
+                        body.to_string()
+                    })
+                    .middleware(LimitBody::bytes(4));
+                route.post("/raw", |request: Request| async move {
+                    request.content().map_or(0, bytes::Bytes::len).to_string()
+                });
+                route
+                    .post(
+                        "/transformed",
+                        |Json(payload): Json<Payload>| async move { payload.title },
+                    )
+                    .middleware(InjectTitle);
+            });
+        })
+        .create();
+
+    app.post("/api/tiny")
+        .header("content-type", "application/json")
+        .body("{}")
+        .await
+        .assert_ok()
+        .assert_see("{}");
+
+    app.post("/api/raw")
+        .header("content-type", "application/json")
+        .body("{not json")
+        .await
+        .assert_status(400);
+
+    app.post("/api/transformed")
+        .header("content-type", "application/json")
+        .body(" \n\t{}")
+        .await
+        .assert_ok()
+        .assert_see("injected");
+}
+
+#[tokio::test]
+async fn lazy_form_input_spoofs_by_the_last_method_field_and_respects_object_transforms() {
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    struct Payload {
+        title: String,
+        tags: Vec<String>,
+    }
+
+    static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    struct CountBuilds;
+
+    impl Middleware for CountBuilds {
+        async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+            request.transform_input(|_| {
+                BUILT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+            Ok(next.run(request).await)
+        }
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post("/posts", || async { "posted" });
+                route.post("/unread", || async { "unread" }).middleware(CountBuilds);
+                route.put("/posts", || async { "put" });
+                route
+                    .post("/transformed", |request: Request| async move {
+                        let payload: Payload = request.parse()?;
+                        Ok::<_, laravel::Error>(format!("{} {}", payload.title, payload.tags.join(",")))
+                    })
+                    .middleware(InjectTitle);
+            });
+        })
+        .create();
+
+    // `_method` is read from the form's fields as the parsed input would hold it...
+    for (body, expected) in [
+        ("_method=PUT", "put"),
+        ("_method=PATCH&_method=PUT", "put"),
+        ("_method[x]=1&_method=PUT", "put"),
+        ("_method=PUT&_method[x]=1", "posted"),
+        ("_method=PUT&_method[]=1", "posted"),
+        ("_method[=PUT", "put"),
+        ("_methods=PUT", "posted"),
+    ] {
+        app.post("/api/posts")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .await
+            .assert_ok()
+            .assert_see(expected);
+    }
+
+    app.post("/api/transformed")
+        .form([("title", "sent"), ("tags[]", "a"), ("tags[]", "b")])
+        .await
+        .assert_ok()
+        .assert_see("injected a,b");
+
+    app.post("/api/unread")
+        .form([("title", "sent"), ("tags[]", "a")])
+        .await
+        .assert_ok()
+        .assert_see("unread");
+    assert_eq!(BUILT.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn validation_and_decoding_cap_accumulated_error_bytes() {
+    use std::collections::HashMap;
+
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    struct Group {
+        #[validate(each(min_value(10)))]
+        items: Vec<i64>,
+    }
+
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    #[validate(anyone)]
+    struct Batch {
+        groups: HashMap<String, Group>,
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post(
+                    "/batch",
+                    |laravel::validation::Valid(batch): laravel::validation::Valid<Batch>| async move {
+                        batch.groups.len().to_string()
+                    },
+                );
+            });
+        })
+        .create();
+
+    let long_key = "k".repeat(64 * 1024);
+
+    // 300 decode failures under a 64 KB key (~66 KB body, under the 20 MB key cap) would...
+    // produce ~39 MB of JSON errors without an error-byte budget...
+    let bad_decode = json!({
+        "groups": {
+            &long_key: { "items": vec!["not-a-number"; 300] },
+        }
+    });
+    let decode_response = app.post("/api/batch").json(bad_decode).await;
+    decode_response.assert_unprocessable();
+    let decode_body = decode_response.text();
+    assert!(
+        decode_body.len() < 512 * 1024,
+        "422 decode response should be bounded, got {} bytes",
+        decode_body.len()
+    );
+    let decode_json = decode_response.json();
+    let decode_errors = decode_json["errors"].as_object().unwrap();
+    assert!(!decode_errors.is_empty());
+    assert!(decode_errors.len() < 10);
+
+    // 300 rule failures under a 64 KB key are bounded the same way...
+    let bad_rules = json!({
+        "groups": {
+            &long_key: { "items": vec![1; 300] },
+        }
+    });
+    let rule_response = app.post("/api/batch").json(bad_rules).await;
+    rule_response.assert_unprocessable();
+    let rule_body = rule_response.text();
+    assert!(
+        rule_body.len() < 512 * 1024,
+        "422 validation response should be bounded, got {} bytes",
+        rule_body.len()
+    );
+    let rule_json = rule_response.json();
+    let rule_errors = rule_json["errors"].as_object().unwrap();
+    assert!(!rule_errors.is_empty());
+    assert!(rule_errors.len() < 10);
+
+    let valid_batch = json!({
+        "groups": {
+            &long_key: { "items": vec![10; 300] },
+        }
+    });
+    app.post("/api/batch").json(valid_batch).await.assert_ok();
 }
 
 #[tokio::test]

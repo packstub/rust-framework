@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[derive(Debug, Default)]
-pub struct Memos(Mutex<HashMap<u64, HashMap<String, Option<String>>>>);
+pub(super) struct Memos(Mutex<HashMap<u64, HashMap<String, Option<String>>>>);
 
 impl Memos {
     fn stores(&self) -> MutexGuard<'_, HashMap<u64, HashMap<String, Option<String>>>> {

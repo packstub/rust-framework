@@ -18,21 +18,20 @@ pub(super) async fn send(settings: &Telnyx, sms: &Sms) -> Result<SentSms> {
             "the Telnyx sender has no API key; set `TELNYX_KEY` or `TELNYX_API_KEY`",
         ));
     }
-    let mut body = json!({ "to": sms.to().as_str(), "text": sms.text() });
-    let fields = body.as_object_mut().expect("the payload is an object");
-    if let Some(from) = sms.from() {
-        fields.insert("from".into(), from.into());
+    if sms.from().is_none() && settings.messaging_profile_id.is_none() {
+        return Err(crate::error::fail(
+            "the Telnyx sender needs a `from` number or a messaging profile; set `SMS_FROM` or \
+             `TELNYX_MESSAGING_PROFILE_ID`",
+        ));
     }
-    match &settings.messaging_profile_id {
-        Some(profile) => fields.insert("messaging_profile_id".into(), profile.as_str().into()),
-        None if sms.from().is_none() => {
-            return Err(crate::error::fail(
-                "the Telnyx sender needs a `from` number or a messaging profile; set `SMS_FROM` or \
-                 `TELNYX_MESSAGING_PROFILE_ID`",
-            ));
-        }
-        None => None,
-    };
+
+    let mut body = json!({ "to": sms.to().as_str(), "text": sms.text() });
+    if let Some(from) = sms.from() {
+        body["from"] = from.into();
+    }
+    if let Some(profile) = &settings.messaging_profile_id {
+        body["messaging_profile_id"] = profile.as_str().into();
+    }
 
     let response = CLIENT
         .post(format!("{}/v2/messages", settings.endpoint.trim_end_matches('/')))
@@ -65,7 +64,7 @@ pub(super) async fn send(settings: &Telnyx, sms: &Sms) -> Result<SentSms> {
 }
 
 /// Telnyx's error, with the response as its source so a queued message can tell a rejection
-/// from an outage. A conflict other than a request still in progress is [refused](Rejection::refused)...
+/// from an outage. A conflict other than a request still in progress is [refused](Rejection::refused).
 fn rejection(response: client::Response) -> Error {
     let body = response.json::<Value>().ok();
     let error = body.as_ref().and_then(|body| body.get("errors")?.get(0));
@@ -73,18 +72,15 @@ fn rejection(response: client::Response) -> Error {
         .and_then(|error| error.get("detail").or_else(|| error.get("title")))
         .and_then(Value::as_str)
         .map_or_else(|| response.text().into_owned(), str::to_owned);
-    let refused = response.status() == 409 && !in_progress(&response);
+    let refused = response.status() == 409 && !in_progress(body.as_ref());
     let rejection = Rejection::new("Telnyx", "SMS", response, message);
 
     Error::new(500, if refused { rejection.refused() } else { rejection })
 }
 
 /// Whether a 409 from Telnyx says a request with the same idempotency key is still running,
-/// which a retry can wait out, rather than a messaging profile that can't send...
-fn in_progress(response: &client::Response) -> bool {
-    response.json::<Value>().is_ok_and(|body| {
-        body["errors"]
-            .as_array()
-            .is_some_and(|errors| errors.iter().any(|error| error["code"] == "10036"))
-    })
+/// which a retry can wait out, rather than a messaging profile that can't send.
+fn in_progress(body: Option<&Value>) -> bool {
+    body.and_then(|body| body["errors"].as_array())
+        .is_some_and(|errors| errors.iter().any(|error| error["code"] == "10036"))
 }

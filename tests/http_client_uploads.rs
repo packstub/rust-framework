@@ -2,9 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Json;
-use axum::body::Bytes;
 use axum::extract::Multipart;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{post, put};
 use laravel::Application;
@@ -15,7 +14,7 @@ use laravel::testing::MakesHttpRequests;
 use laravel::time::ToSpan;
 use serde_json::{Value, json};
 
-use crate::http_client::serve;
+use crate::http_client::{application, echo, serve};
 use crate::support::TempDir;
 
 async fn describe(mut form: Multipart) -> Json<Value> {
@@ -43,21 +42,11 @@ async fn describe(mut form: Multipart) -> Json<Value> {
     Json(json!({ "fields": fields, "files": files }))
 }
 
-async fn raw(headers: HeaderMap, body: Bytes) -> Json<Value> {
-    let header = |name: &str| headers.get(name).map(|value| value.to_str().unwrap().to_owned());
-
-    Json(json!({
-        "content_type": header("content-type"),
-        "content_length": header("content-length"),
-        "body": String::from_utf8_lossy(&body),
-    }))
-}
-
 async fn server() -> String {
     let attempts = Arc::new(AtomicUsize::new(0));
     let router = axum::Router::new()
         .route("/upload", post(describe))
-        .route("/raw", put(raw))
+        .route("/raw", put(echo))
         .route(
             "/flaky",
             post(move |form: Multipart| {
@@ -72,10 +61,6 @@ async fn server() -> String {
         );
 
     serve(router).await
-}
-
-fn application() -> Application {
-    Application::configure().replace_env(Env::default()).create()
 }
 
 #[tokio::test]

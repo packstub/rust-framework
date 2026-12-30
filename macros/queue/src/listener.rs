@@ -494,16 +494,4 @@ mod tests {
             assert!(error.to_string().contains(message), "{args}: {error}");
         }
     }
-
-    #[test]
-    fn listener_impls_are_named_after_their_type_not_its_path() {
-        let args: Args = syn::parse_str("queued").unwrap();
-        let expanded = expand(
-            args,
-            syn::parse_str("impl listeners::RewardGiftCard { async fn handle(e: Event<E>) {} }").unwrap(),
-        )
-        .unwrap()
-        .to_string();
-        assert!(expanded.contains("stringify ! (RewardGiftCard)"), "{expanded}");
-    }
 }

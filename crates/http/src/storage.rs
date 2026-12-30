@@ -16,8 +16,10 @@ pub mod web;
 
 use self::disk::{Backend, Store};
 pub use self::disk::{ByteStream, Contents, Disk, EntryStream, Metadata, ReadFile};
-pub use self::error::{InvalidPath, NotFound, TooLarge};
+pub use self::error::{DeleteFailed, InvalidPath, NotFound, TooLarge};
 use self::local::{Fake, Local};
+#[cfg(feature = "s3")]
+pub use self::s3::S3Bucket;
 pub use self::testing::{FakeDisk, fake};
 pub use self::web::{FileResponse, SignedRequest};
 use crate::{
@@ -26,6 +28,10 @@ use crate::{
     container::Inject,
     error::ErrorInternals as _,
 };
+/// The [aws-sdk-s3](https://docs.rs/aws-sdk-s3) crate, for building requests to send with an
+/// [`S3Bucket`]'s client. Needs the `s3` feature.
+#[cfg(feature = "s3")]
+pub use aws_sdk_s3;
 /// The contents of a file, as [`get`] and [`Disk::get`] return them. `Bytes` is a cheaply cloned,
 /// reference-counted byte buffer that dereferences to `[u8]`.
 pub use bytes::Bytes;
@@ -156,7 +162,7 @@ impl StorageManager {
                 require_http_urls("S3", [&config.endpoint, &config.public_url].into_iter().flatten())?;
                 #[cfg(feature = "s3")]
                 {
-                    Backend::Store(Store::S3(s3::S3::new(config.clone())))
+                    Backend::Store(Store::S3(s3::S3::new(config.clone())?))
                 }
                 #[cfg(not(feature = "s3"))]
                 {
@@ -316,6 +322,8 @@ default_disk_operation! {
     fn missing(path: &str) -> Result<bool>;
     /// Deletes a file from the default disk. See [`Disk::delete`].
     fn delete(path: &str) -> Result<()>;
+    /// Deletes several files from the default disk. See [`Disk::delete_many`].
+    fn delete_many(paths: impl IntoIterator<Item: AsRef<str>>) -> Result<()>;
     /// A file's size, MIME type, and modification time on the default disk. See [`Disk::metadata`].
     fn metadata(path: &str) -> Result<Metadata>;
     /// A file's size in bytes on the default disk. See [`Disk::size`].
@@ -347,6 +355,8 @@ default_disk_operation! {
     /// A signed request that uploads a file to the default disk until `expiration`. See
     /// [`Disk::temporary_upload_url`].
     fn temporary_upload_url(path: &str, expiration: impl Into<crate::time::Moment>) -> Result<SignedRequest>;
+    /// Requires a `Content-Type` header on the upload. See [`Disk::temporary_upload_url_with_type`].
+    fn temporary_upload_url_with_type(path: &str, expiration: impl Into<crate::time::Moment>, content_type: &str) -> Result<SignedRequest>;
 }
 
 /// Writes a stream to `path` on the default disk. See [`Disk::write_stream`].
@@ -428,6 +438,21 @@ pub fn download(path: &str) -> Result<FileResponse> {
 #[track_caller]
 pub fn response(path: &str) -> Result<FileResponse> {
     default_disk()?.response(path)
+}
+
+/// The filesystem path of `path` on the default disk, when it's a local disk. See
+/// [`Disk::path`].
+///
+/// # Errors
+///
+/// Fails when the default disk can't be resolved or the path is invalid.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+#[track_caller]
+pub fn path(path: &str) -> Result<Option<PathBuf>> {
+    default_disk()?.path(path)
 }
 
 /// Reads a JSON file of up to 8 MiB on the default disk as a `T`. See [`Disk::json`].

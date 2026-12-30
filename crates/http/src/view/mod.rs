@@ -10,12 +10,10 @@ mod jinja;
 pub mod reload;
 mod routes;
 
-use crate::session::SessionInternals as _;
 use std::borrow::Cow;
 use std::panic::Location;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::http::{IntoResponse, Response};
 #[cfg(feature = "minijinja")]
 pub use minijinja;
 use serde::Serialize;
@@ -32,10 +30,12 @@ pub use self::finder::{ViewError, ViewFile, ViewFinder, ViewSource};
 pub use self::jinja::MiniJinja;
 use crate::config::Config;
 use crate::context::{Context, Internals};
+use crate::error::ErrorInternals as _;
 use crate::error::Result;
 pub use crate::http::html::Html;
 use crate::http::response_headers::PendingHeaders;
-use crate::session::Session;
+use crate::http::{IntoResponse, Response};
+use crate::session::{Session, SessionInternals as _};
 
 /// A view to render with some data, returned from a handler or rendered with
 /// [`View::render`].
@@ -66,6 +66,8 @@ pub fn view(name: impl Into<String>, data: impl IntoViewData) -> View {
         name: name.into(),
         data: data.into_view_data(),
         markup: Vec::new(),
+        #[cfg(feature = "minijinja")]
+        values: Vec::new(),
         old_input: None,
         block: None,
         status: None,
@@ -83,7 +85,7 @@ pub fn view(name: impl Into<String>, data: impl IntoViewData) -> View {
 #[track_caller]
 pub fn exists(name: &str) -> bool {
     Context::expect("laravel::view::exists()")
-        .part::<crate::view::Views>()
+        .part::<Views>()
         .finder
         .find(name)
         .is_ok()
@@ -100,6 +102,8 @@ pub struct View {
     name: String,
     pub(crate) data: ViewData,
     markup: Vec<(String, Html)>,
+    #[cfg(feature = "minijinja")]
+    values: Vec<(String, minijinja::Value)>,
     old_input: Option<Map<String, Value>>,
     block: Option<String>,
     status: Option<http::StatusCode>,
@@ -139,8 +143,50 @@ impl View {
     /// ```
     pub fn with_html(mut self, name: impl Into<String>, markup: Html) -> Self {
         let name = name.into();
+        #[cfg(feature = "minijinja")]
+        self.values.retain(|(existing, _)| *existing != name);
         self.markup.retain(|(existing, _)| *existing != name);
         self.markup.push((name, markup));
+        self
+    }
+
+    /// Gives a `MiniJinja` template a value as it is, without serializing it to JSON, such as an
+    /// object whose methods the template calls. The value replaces any data or markup with the
+    /// same name, and layouts and includes see it too.
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # use laravel::view::minijinja::value::{Object, Value};
+    /// # use laravel::view::{View, view};
+    /// #[derive(Debug)]
+    /// struct Entry {
+    ///     slug: String,
+    /// }
+    ///
+    /// impl Object for Entry {
+    ///     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+    ///         match key.as_str()? {
+    ///             "url" => Some(Value::from(format!("/blog/{}", self.slug))),
+    ///             _ => None,
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// async fn show() -> View {
+    ///     let entry = Entry { slug: "hello".into() };
+    ///
+    ///     view("entries.show", ()).with_value("entry", Value::from_object(entry))
+    /// }
+    /// ```
+    ///
+    /// Only the `MiniJinja` engine reads these values. They aren't part of the view's
+    /// [`data`](Self::data), so test assertions on view data don't see them.
+    #[cfg(feature = "minijinja")]
+    pub fn with_value(mut self, name: impl Into<String>, value: minijinja::Value) -> Self {
+        let name = name.into();
+        self.markup.retain(|(existing, _)| *existing != name);
+        self.values.retain(|(existing, _)| *existing != name);
+        self.values.push((name, value));
         self
     }
 
@@ -208,7 +254,7 @@ impl View {
         request: &Map<String, Value>,
         session: Option<&Session>,
     ) -> Result<Html> {
-        let views = context.part::<crate::view::Views>();
+        let views = context.part::<Views>();
         let data = self.data.values()?;
         let (file, engine) = views.find(&self.name)?;
 
@@ -220,6 +266,8 @@ impl View {
             request,
             data,
             markup: &self.markup,
+            #[cfg(feature = "minijinja")]
+            values: &self.values,
             old_input: self.old_input.as_ref(),
             block: self.block.as_deref(),
             format,
@@ -559,6 +607,12 @@ pub fn csp_nonce() -> Option<String> {
     nonce_in(&context)
 }
 
+/// The nonce set for the current request, or `None` outside the application, such as when an error
+/// page is rendered after the request's task ended.
+pub(crate) fn current_csp_nonce() -> Option<String> {
+    Context::current().and_then(|context| nonce_in(&context))
+}
+
 fn nonce_in(context: &Context) -> Option<String> {
     context
         .local::<CspNonce>()
@@ -659,7 +713,9 @@ pub fn js(value: impl Serialize) -> Result<Html> {
 }
 
 pub(crate) fn assets(config: &Config) -> ::vite::Vite {
-    ::vite::Vite::with_public_dir(config.app.public_path("")).watch(config.app.debug)
+    ::vite::Vite::with_public_dir(config.app.public_path(""))
+        .asset_url(config.app.asset_url.as_deref().unwrap_or_default())
+        .watch(config.app.debug)
 }
 
 fn assets_for(context: &Context, nonce: Option<&str>) -> ::vite::Vite {

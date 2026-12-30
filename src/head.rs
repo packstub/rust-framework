@@ -42,9 +42,11 @@
 //! 5. On an error page, the status reason as the title.
 //! 6. On an error page, the application's error metadata.
 
+pub(crate) use laravel_http::head::AssertableHeadInternals;
+#[cfg(feature = "inertia")]
+pub(crate) use laravel_http::head::HeadConfigInternals;
 #[doc(inline)]
 pub use laravel_http::head::{
     AssertableHead, Feed, Head, HeadConfig, Icon, ImagePreview, ImageType, Link, Media, Meta, OgAudio, OgImage, OgType,
     OgVideo, Paginated, Preload, Robots, TwitterCard, TwitterImage, merge, render, schema,
 };
-pub(crate) use laravel_http::head::{AssertableHeadInternals, HeadConfigInternals};

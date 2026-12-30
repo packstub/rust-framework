@@ -1,5 +1,7 @@
 //! Model queries in shapes that combine several queries, on each database.
 
+use std::sync::{Arc, Mutex};
+
 use crate::support::on_each_database;
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
@@ -238,6 +240,15 @@ async fn scopes_and_negated_column_helpers_filter_models_and_tables(app: Applica
         })
         .await?;
 
+        let search = Some(String::from("i"));
+        let matches = Release::query()
+            .filter(Release::name.contains_if_some(&search))
+            .filter(Release::plays.eq_if_some(Some(80)))
+            .filter(Release::published_at.eq_if_some(None::<String>))
+            .pluck(Release::name)
+            .await?;
+        assert_eq!(matches, ["Hit"]);
+
         let names: Vec<String> = Release::query()
             .filter(Release::published_at.is_not_null())
             .filter(Release::id.is_not_in([quiet.id, hit.id]))
@@ -268,4 +279,109 @@ on_each_database! {
     grouped_model_queries_check_existence => "laravel_model_grouped_exists",
     unions_of_model_queries_order_by_typed_columns => "laravel_model_union_orders",
     scopes_and_negated_column_helpers_filter_models_and_tables => "laravel_model_scopes",
+    models_read_rows_after_a_column_is_added => "laravel_model_added_column",
+}
+
+/// A migration that adds a column while the application runs, as in a rolling deploy, doesn't
+/// break the model queries the connection already prepared: a model selects its own columns, so
+/// the prepared statements return the same columns as before.
+async fn models_read_rows_after_a_column_is_added(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        let ids = create_songs().await?;
+        let titles = || Song::query().order_by(Song::id).pluck(Song::title);
+        assert_eq!(titles().await?, ["One", "Two", "Three", "Four"]);
+        assert_eq!(Song::find(ids[1]).await?.map(|song| song.plays), Some(50));
+
+        db::default_connection()?
+            .schema()
+            .alter("songs", |table| {
+                table.string("genre").nullable();
+            })
+            .await?;
+
+        assert_eq!(titles().await?, ["One", "Two", "Three", "Four"]);
+        assert_eq!(Song::find(ids[1]).await?.map(|song| song.plays), Some(50));
+        let song = create!(Song {
+            title: "Five",
+            plays: 1
+        })
+        .await?;
+        assert_eq!(
+            Song::find(song.id).await?.map(|song| song.title),
+            Some("Five".to_owned())
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// A `select *` that a PostgreSQL connection prepared before a column was added prepares again,
+/// instead of failing with "cached plan must not change result type".
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn tables_read_rows_after_a_column_is_added() -> laravel::Result<()> {
+    #[derive(db::FromRow)]
+    struct Track {
+        title: String,
+    }
+
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let mut connection = crate::support::fresh_database(&url, "laravel_table_added_column").await?;
+    connection.max_connections = 1;
+    app(connection)
+        .scope(async || {
+            create_songs().await?;
+            let titles = async || -> laravel::Result<Vec<String>> {
+                let tracks: Vec<Track> = db::table("songs")
+                    .filter(db::col("plays").gt(0))
+                    .order_by("id")
+                    .get()
+                    .await?;
+                Ok(tracks.into_iter().map(|track| track.title).collect())
+            };
+            assert_eq!(titles().await?, ["One", "Two", "Four"]);
+
+            db::default_connection()?
+                .schema()
+                .alter("songs", |table| {
+                    table.string("genre").nullable();
+                })
+                .await?;
+
+            assert_eq!(titles().await?, ["One", "Two", "Four"]);
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn listeners_receive_the_line_that_ran_a_model_query() -> laravel::Result<()> {
+    app(ConnectionConfig::new("sqlite::memory:"))
+        .scope(async || {
+            create_songs().await?;
+            let locations = Arc::new(Mutex::new(Vec::new()));
+            db::listen({
+                let locations = Arc::clone(&locations);
+                move |query| {
+                    locations
+                        .lock()
+                        .unwrap()
+                        .push((query.location.file(), query.location.line()));
+                }
+            });
+
+            let first_line = line!() + 1;
+            Song::query().get().await?;
+            Song::query().first().await?;
+            Song::query().find(1).await?;
+            Song::query().filter(Song::title.eq("One")).sole().await?;
+
+            let expected: Vec<_> = (first_line..first_line + 4).map(|line| (file!(), line)).collect();
+            assert_eq!(*locations.lock().unwrap(), expected);
+            Ok(())
+        })
+        .await
 }

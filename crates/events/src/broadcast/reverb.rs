@@ -9,20 +9,17 @@ use crate::http::client::{self, Client};
 
 static CLIENT: LazyLock<Client> = LazyLock::new(Client::for_provider);
 
+/// The body of a Reverb `POST /apps/{app_id}/events` request.
 #[derive(Serialize)]
 pub struct Event<'a> {
-    #[doc(hidden)]
     pub name: &'a str,
-    #[doc(hidden)]
     pub channels: &'a [String],
-    #[doc(hidden)]
     pub data: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[doc(hidden)]
     pub socket_id: Option<&'a str>,
 }
 
-impl<'a> std::fmt::Debug for Event<'a> {
+impl std::fmt::Debug for Event<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("Event").finish_non_exhaustive()
     }
@@ -57,8 +54,8 @@ pub async fn publish(settings: &Reverb, message: &super::Message) -> crate::Resu
     Ok(())
 }
 
-/// The error, with the HTTP client's error as its source, which says why without the signed
-/// query string and lets a queued broadcast tell a refusal from an outage...
+// Keeps the HTTP client's error as the source, so a queued broadcast tells a refusal from an...
+// outage, while the message leaves out the signed query string...
 fn failed(error: client::Error, reason: impl std::fmt::Display + Send + Sync + 'static) -> crate::Error {
     use crate::error::ErrorInternals as _;
 

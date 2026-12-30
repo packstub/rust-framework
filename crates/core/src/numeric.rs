@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use std::str::FromStr;
 
-use bigdecimal::{BigDecimal, ToPrimitive as _, Zero as _};
+use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive as _, Zero as _};
 use serde::de::{self, Deserialize, Deserializer, Visitor};
 use serde::ser::{Serialize, Serializer};
 
@@ -57,17 +57,8 @@ impl ParseDecimalError {
 /// Returns [`ParseDecimalError`] when the text is malformed, exceeds [`MAX_DECIMAL_DIGITS`], or
 /// has an exponent outside `-MAX_DECIMAL_EXPONENT..=MAX_DECIMAL_EXPONENT`.
 pub fn validate_decimal_text(text: &str) -> Result<(), ParseDecimalError> {
-    if text.is_empty() {
-        return Err(ParseDecimalError::invalid());
-    }
-
     let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
-        None => (unsigned, None),
-    };
-
-    if let Some(exponent) = exponent {
+    let mantissa = if let Some((mantissa, exponent)) = unsigned.split_once(['e', 'E']) {
         let exp_digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
         if exp_digits.is_empty() || !exp_digits.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(ParseDecimalError::invalid());
@@ -78,18 +69,12 @@ pub fn validate_decimal_text(text: &str) -> Result<(), ParseDecimalError> {
         if !(-MAX_DECIMAL_EXPONENT..=MAX_DECIMAL_EXPONENT).contains(&parsed) {
             return Err(ParseDecimalError::exponent_out_of_range());
         }
-    }
-
-    let (integer, fraction) = match mantissa.split_once('.') {
-        Some((integer, fraction)) => {
-            if fraction.contains('.') {
-                return Err(ParseDecimalError::invalid());
-            }
-            (integer, fraction)
-        }
-        None => (mantissa, ""),
+        mantissa
+    } else {
+        unsigned
     };
 
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     if (integer.is_empty() && fraction.is_empty())
         || !integer.bytes().all(|byte| byte.is_ascii_digit())
         || !fraction.bytes().all(|byte| byte.is_ascii_digit())
@@ -159,10 +144,11 @@ impl DecimalInternals for Decimal {
 }
 
 impl Decimal {
-    /// Returns a decimal rounded to `round_digits` fractional digits (half-even).
+    /// Returns a decimal rounded to `round_digits` fractional digits, with halves rounded away
+    /// from zero (2.5 → 3, -2.5 → -3).
     #[must_use]
     pub fn round(&self, round_digits: i64) -> Self {
-        Self(self.0.round(round_digits))
+        Self(self.0.with_scale_round(round_digits, RoundingMode::HalfUp))
     }
 
     /// Returns a decimal rescaled to `new_scale` fractional digits.
@@ -240,10 +226,9 @@ impl Hash for Decimal {
 
 impl fmt::Display for Decimal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // BigDecimal switches to an exponent past a few leading or trailing zeros (`0.0000001` is
-        // `1E-7`), so write plain digits whenever they would parse back as a `Decimal`...
+        // BigDecimal writes `0.0000001` as `1E-7`, so write plain digits whenever they parse back as a `Decimal`...
         if formatter.precision().is_some()
-            || self.0.is_zero()
+            || (self.0.is_zero() && self.0.fractional_digit_count() <= 0)
             || plain_digit_count(&self.0) > MAX_DECIMAL_DIGITS as u128
         {
             return self.0.fmt(formatter);
@@ -323,7 +308,7 @@ impl<'de> Deserialize<'de> for Decimal {
             }
 
             fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                // Parse the shortest text that round-trips, so JSON `19.99` isn't the float's binary expansion.
+                // Parse the shortest text that round-trips, so JSON `19.99` isn't the float's binary expansion...
                 value.to_string().parse().map_err(de::Error::custom)
             }
         }
@@ -358,31 +343,26 @@ impl From<usize> for Decimal {
     }
 }
 
-impl TryFrom<f32> for Decimal {
-    type Error = ParseDecimalError;
+macro_rules! from_float {
+    ($($kind:ty),+ $(,)?) => {
+        $(
+            impl TryFrom<$kind> for Decimal {
+                type Error = ParseDecimalError;
 
-    fn try_from(value: f32) -> Result<Self, Self::Error> {
-        if !value.is_finite() {
-            return Err(ParseDecimalError::non_finite());
-        }
-        BigDecimal::try_from(value)
-            .map(Self)
-            .map_err(|_| ParseDecimalError::invalid())
-    }
+                fn try_from(value: $kind) -> Result<Self, Self::Error> {
+                    if !value.is_finite() {
+                        return Err(ParseDecimalError::non_finite());
+                    }
+                    BigDecimal::try_from(value)
+                        .map(Self)
+                        .map_err(|_| ParseDecimalError::invalid())
+                }
+            }
+        )+
+    };
 }
 
-impl TryFrom<f64> for Decimal {
-    type Error = ParseDecimalError;
-
-    fn try_from(value: f64) -> Result<Self, Self::Error> {
-        if !value.is_finite() {
-            return Err(ParseDecimalError::non_finite());
-        }
-        BigDecimal::try_from(value)
-            .map(Self)
-            .map_err(|_| ParseDecimalError::invalid())
-    }
-}
+from_float!(f32, f64);
 
 macro_rules! impl_binary_op {
     ($trait:ident, $method:ident, $assign_trait:ident, $assign_method:ident) => {
@@ -481,6 +461,27 @@ mod tests {
     }
 
     #[test]
+    fn round_rounds_halves_away_from_zero() {
+        let cases = [
+            ("2.5", 0, "3"),
+            ("-2.5", 0, "-3"),
+            ("3.5", 0, "4"),
+            ("1.005", 2, "1.01"),
+            ("1.004", 2, "1.00"),
+            ("19.995", 2, "20.00"),
+        ];
+
+        for (value, digits, expected) in cases {
+            let rounded = value.parse::<Decimal>().unwrap().round(digits);
+            assert_eq!(
+                rounded,
+                expected.parse::<Decimal>().unwrap(),
+                "{value} rounded to {digits} digits"
+            );
+        }
+    }
+
+    #[test]
     fn hash_matches_equality_and_handles_extreme_scales_without_oom() {
         let a: Decimal = "10".parse().unwrap();
         let b: Decimal = "10.000".parse().unwrap();
@@ -532,7 +533,7 @@ mod tests {
             ("-5e-7", "-0.0000005"),
             ("1e20", "100000000000000000000"),
             ("0e500", "0"),
-            ("-0.000", "0"),
+            ("-0.000", "0.000"),
             ("19.99", "19.99"),
         ] {
             let value: Decimal = text.parse().unwrap();
@@ -558,6 +559,47 @@ mod tests {
         assert_eq!(long.to_string().parse::<Decimal>().unwrap(), long);
         let extreme = Decimal::from_bigdecimal(BigDecimal::new(1.into(), i64::MAX));
         assert_eq!(extreme.to_string(), "1E-9223372036854775807");
+    }
+
+    #[test]
+    fn zero_keeps_its_scale_like_non_zero_values() {
+        for (text, expected) in [
+            ("0.00", "0.00"),
+            ("0.0", "0.0"),
+            ("-0.00", "0.00"),
+            ("+0.00", "0.00"),
+            (".00", "0.00"),
+            ("0", "0"),
+            ("-0", "0"),
+            ("0e-3", "0.000"),
+            ("0e500", "0"),
+            ("0.000000000000000000000000000000", "0.000000000000000000000000000000"),
+        ] {
+            let value: Decimal = text.parse().unwrap();
+            assert_eq!(value.to_string(), expected, "{text}");
+            assert_eq!(
+                serde_json::to_string(&value).unwrap(),
+                format!("\"{expected}\""),
+                "{text}"
+            );
+            assert_eq!(expected.parse::<Decimal>().unwrap(), value, "{text}");
+        }
+
+        let price: Decimal = "3.00".parse().unwrap();
+        assert_eq!((&price - &price).to_string(), "0.00");
+        assert_eq!((&price * Decimal::from(0)).to_string(), "0.00");
+        assert_eq!(Decimal::default().to_string(), "0");
+        assert_eq!(Decimal::from(0).with_scale(2).to_string(), "0.00");
+        assert_eq!("0.004".parse::<Decimal>().unwrap().round(2).to_string(), "0.00");
+
+        let zero: Decimal = "0.00".parse().unwrap();
+        assert_eq!(format!("{zero:>6}"), "  0.00");
+        assert_eq!(format!("{zero:+}"), "+0.00");
+        assert_eq!(format!("{zero:.1}"), "0.0");
+        assert_eq!(format!("{zero:.3}"), "0.000");
+
+        let unbounded = Decimal::from_bigdecimal(BigDecimal::new(0.into(), 5000));
+        assert_eq!(unbounded.to_string(), "0");
     }
 
     #[test]

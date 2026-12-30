@@ -12,9 +12,7 @@ use crate::html::{decode, start_tag};
 
 /// The plain text version of an email's HTML.
 pub(super) fn from_html(html: &str) -> String {
-    let mut writer = Writer::default();
-    writer.children(&parse(html));
-    writer.finish()
+    blocks(&parse(html)).join("\n\n")
 }
 
 enum Node {
@@ -142,7 +140,7 @@ fn skip_contents<'a>(html: &'a str, name: &str) -> &'a str {
         .unwrap_or("")
 }
 
-const BLOCKS: [&str; 22] = [
+const BLOCKS: [&str; 26] = [
     "address",
     "article",
     "aside",
@@ -162,9 +160,13 @@ const BLOCKS: [&str; 22] = [
     "nav",
     "p",
     "section",
+    "table",
     "tbody",
     "td",
+    "tfoot",
     "th",
+    "thead",
+    "tr",
 ];
 
 /// Writes elements as text: finished blocks, and the inline text of the block being written.
@@ -228,11 +230,6 @@ impl Writer {
                 }
             }
             "table" if element.attribute("role") != Some("presentation") => self.table(element),
-            "table" | "tr" | "thead" | "tfoot" => {
-                self.flush();
-                self.children(&element.children);
-                self.flush();
-            }
             name if BLOCKS.contains(&name) => {
                 self.flush();
                 self.children(&element.children);
@@ -315,11 +312,6 @@ impl Writer {
             self.blocks.push(text.to_owned());
         }
         self.line.clear();
-    }
-
-    fn finish(mut self) -> String {
-        self.flush();
-        self.blocks.join("\n\n")
     }
 }
 

@@ -94,6 +94,20 @@ pub(crate) fn arguments<'a>(
     Ok(arguments)
 }
 
+pub(crate) fn method_arguments(
+    signature: &Signature,
+    provided: &[Provided],
+    owner: &TokenStream,
+    misplaced: &str,
+) -> syn::Result<Arguments> {
+    let types = signature.inputs.iter().skip(1).map(|argument| match argument {
+        FnArg::Typed(argument) => &*argument.ty,
+        FnArg::Receiver(_) => unreachable!("only the first argument can be a receiver"),
+    });
+
+    arguments(&signature.ident, types, provided, owner, misplaced)
+}
+
 /// Call `callee` with `first`, then the rest of the method's arguments, and convert its result.
 pub(crate) fn call(
     callee: TokenStream,
@@ -103,13 +117,9 @@ pub(crate) fn call(
     owner: TokenStream,
     misplaced: &str,
 ) -> syn::Result<TokenStream> {
-    let types = signature.inputs.iter().skip(1).map(|argument| match argument {
-        FnArg::Typed(argument) => &*argument.ty,
-        FnArg::Receiver(_) => unreachable!("only the first argument can be a receiver"),
-    });
-    let Arguments { resolve, values, .. } = arguments(&signature.ident, types, provided, &owner, misplaced)?;
+    let Arguments { resolve, values, .. } = method_arguments(signature, provided, &owner, misplaced)?;
     let result = quote_spanned! {syntax::output_span(signature)=>
-        ::laravel::queue::JobResult::into_result(__laravel_output)
+        ::laravel::queue::JobResult::__into_result(__laravel_output)
     };
 
     Ok(quote! {

@@ -17,10 +17,10 @@ use tower::Service;
 use tracing::{Instrument, Span};
 
 use super::telemetry::REQUEST_TARGET;
-use crate::context::{App, Context, InContext, Internals, RequestState};
+use crate::context::{App, Context, CutOff, InContext, Internals, LazyOrigin, RequestState};
 use crate::errors::{Handled, ResponseBoundary};
 use crate::http::middleware::TrustProxies;
-use crate::http::request::lazy_origin;
+use crate::http::request::{client_ip, lazy_origin};
 use crate::http::request_id::{self, RequestIdInternals};
 use crate::http::{ChainLayer, RequestId, call_next};
 use crate::session::Flash;
@@ -29,6 +29,8 @@ pub(super) struct Kernel {
     pub(super) app: Arc<App>,
     pub(super) proxies: TrustProxies,
     pub(super) health: Option<String>,
+    #[cfg(feature = "opentelemetry")]
+    pub(super) continue_incoming_traces: bool,
 }
 
 /// Wrap the router in the kernel. The kernel's parts (and the fast global middleware chain when
@@ -46,7 +48,7 @@ pub(super) fn wrap(
         tower::ServiceBuilder::new()
             .layer(KernelLayer(kernel))
             .layer(boundary)
-            // Enforce LimitBody and LimitUploads for framework input and Axum extractors, not Axum's default limit.
+            // Enforce LimitBody and LimitUploads for framework input and Axum extractors, not Axum's default limit...
             .layer(DisableDefaultBodyLimitLayer)
             .layer(boot)
             .option_layer(global_chain)
@@ -146,7 +148,7 @@ struct BootService<S> {
 
 enum BootFuture<F> {
     Ready(F),
-    Booting(futures_util::future::BoxFuture<'static, Result<Response, Infallible>>),
+    Booting(BoxFuture<'static, Result<Response, Infallible>>),
 }
 
 impl<F> Future for BootFuture<F>
@@ -156,7 +158,7 @@ where
     type Output = Result<Response, Infallible>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: we never move the inner future out of `self`; both variants are structurally pinned.
+        // SAFETY: we never move the inner future out of `self`; both variants are structurally pinned...
         match unsafe { self.get_unchecked_mut() } {
             Self::Ready(fut) => unsafe { Pin::new_unchecked(fut) }.poll(cx),
             Self::Booting(fut) => fut.as_mut().poll(cx),
@@ -197,7 +199,7 @@ where
 /// The request's span, context, and log line, around everything else.
 ///
 /// The fast path (no trailing-slash check, no active request span or access log, not `/up` or
-/// live-reload) runs without allocating a `BoxFuture`.
+/// live-reload) runs without allocating a `BoxFuture` unless a handler registers an `on_finish` callback.
 #[derive(Clone)]
 struct KernelLayer(Arc<Kernel>);
 
@@ -222,6 +224,7 @@ struct KernelService<S> {
 struct ScopedFuture<F> {
     context: Context,
     fut: ManuallyDrop<F>,
+    finish_handed_off: bool,
 }
 
 impl<F> ScopedFuture<F> {
@@ -229,6 +232,7 @@ impl<F> ScopedFuture<F> {
         Self {
             context,
             fut: ManuallyDrop::new(fut),
+            finish_handed_off: false,
         }
     }
 }
@@ -237,7 +241,7 @@ impl<F: Future> Future for ScopedFuture<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: `fut` is structurally pinned and never moved out of `self`.
+        // SAFETY: `fut` is structurally pinned and never moved out of `self`...
         let this = unsafe { self.get_unchecked_mut() };
         let fut = unsafe { Pin::new_unchecked(&mut *this.fut) };
         this.context.clone().sync_scope(|| fut.poll(cx))
@@ -246,10 +250,13 @@ impl<F: Future> Future for ScopedFuture<F> {
 
 impl<F> Drop for ScopedFuture<F> {
     fn drop(&mut self) {
-        // SAFETY: `fut` is dropped once here and never accessed again.
+        // SAFETY: `fut` is dropped once here and never accessed again...
         self.context
             .clone()
             .sync_scope(|| unsafe { ManuallyDrop::drop(&mut self.fut) });
+        if !self.finish_handed_off {
+            self.context.close_finish();
+        }
     }
 }
 
@@ -258,7 +265,7 @@ enum KernelFuture<F> {
     Fast {
         fut: ScopedFuture<F>,
         id: Option<RequestId>,
-        cut_off: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+        cut_off: CutOff,
     },
     Slow(BoxFuture<'static, Result<Response, Infallible>>),
 }
@@ -269,51 +276,50 @@ where
 {
     type Output = Result<Response, Infallible>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: `fut` is structurally pinned and never moved out of `self`.
-        match unsafe { self.get_unchecked_mut() } {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `fut` is structurally pinned and never moved out of `self`...
+        match unsafe { self.as_mut().get_unchecked_mut() } {
             Self::Immediate(response) => Poll::Ready(Ok(response.take().expect("KernelFuture polled after Ready"))),
             Self::Fast { fut, id, cut_off } => {
-                if fut.context.is_cut_off() {
-                    return Poll::Ready(Ok(cut_off_response(id.take().expect("id taken once"))));
-                }
-                if let Some(cut_off) = cut_off.as_mut()
-                    && cut_off.as_mut().poll(cx).is_ready()
-                {
-                    return Poll::Ready(Ok(cut_off_response(id.take().expect("id taken once"))));
+                let mut id = || id.take().expect("id taken once");
+                if cut_off.is_ready(&fut.context, cx) {
+                    fut.context.close_finish();
+                    return Poll::Ready(Ok(with_request_id(stopped(), id())));
                 }
 
-                // SAFETY: `fut` is structurally pinned inside `self`.
+                // SAFETY: `fut` is structurally pinned inside `self`...
                 match unsafe { Pin::new_unchecked(&mut *fut) }.poll(cx) {
                     Poll::Ready(Ok(response)) => {
-                        let context = fut.context.clone();
+                        let context = &fut.context;
                         let mut response = response.map(|body| InContext::wrap(body, context.clone(), Span::none()));
-                        let id = id.take().expect("id taken once");
-                        response
-                            .headers_mut()
-                            .entry(request_id::HEADER_NAME)
-                            .or_insert_with(|| id.into_header_value());
+                        warn_of_dropped_flash(&mut response, context, &Span::none());
 
-                        if response.extensions_mut().remove::<Flash>().is_some() {
-                            context.sync_scope(|| {
-                                tracing::warn!(
-                                    target: REQUEST_TARGET,
-                                    "data flashed with a redirect was dropped, since the route has no session; \
-                                     flash data needs the `web` middleware group"
-                                );
-                            });
+                        if let Some(finish) = context.finish() {
+                            let context = context.clone();
+                            let id = id();
+                            fut.finish_handed_off = true;
+                            self.set(Self::Slow(Box::pin(async move {
+                                let response = race_cut_off(&context, async {
+                                    finish.await;
+                                    response
+                                })
+                                .await
+                                .unwrap_or_else(stopped);
+                                Ok(with_request_id(response, id))
+                            })));
+                            return self.poll(cx);
                         }
 
-                        Poll::Ready(Ok(response))
+                        Poll::Ready(Ok(with_request_id(response, id())))
                     }
                     Poll::Ready(Err(never)) => match never {},
                     Poll::Pending => {
-                        let context = &fut.context;
-                        let cut_off = cut_off.get_or_insert_with(|| Box::pin(context.cutting_off()));
-                        if cut_off.as_mut().poll(cx).is_ready() {
-                            return Poll::Ready(Ok(cut_off_response(id.take().expect("id taken once"))));
+                        if cut_off.watch(&fut.context, cx) {
+                            fut.context.close_finish();
+                            Poll::Ready(Ok(with_request_id(stopped(), id())))
+                        } else {
+                            Poll::Pending
                         }
-                        Poll::Pending
                     }
                 }
             }
@@ -322,18 +328,45 @@ where
     }
 }
 
-fn cut_off_response(id: RequestId) -> Response {
-    let mut response = (
+/// The response to a request that the server cut off while it stopped.
+fn stopped() -> Response {
+    (
         StatusCode::SERVICE_UNAVAILABLE,
         [(header::CONNECTION, "close")],
         "The server stopped before the request finished.",
     )
-        .into_response();
+        .into_response()
+}
+
+fn with_request_id(mut response: Response, id: RequestId) -> Response {
     response
         .headers_mut()
         .entry(request_id::HEADER_NAME)
         .or_insert_with(|| id.into_header_value());
+
     response
+}
+
+fn warn_of_dropped_flash(response: &mut Response, context: &Context, span: &Span) {
+    if response.extensions_mut().remove::<Flash>().is_some() {
+        let _entered = span.enter();
+        context.clone().sync_scope(|| {
+            tracing::warn!(
+                target: REQUEST_TARGET,
+                "data flashed with a redirect was dropped, since the route has no session; \
+                 flash data needs the `web` middleware group"
+            );
+        });
+    }
+}
+
+impl<S: Clone> KernelService<S> {
+    /// The inner service and the kernel, for a boxed future that outlives this call.
+    fn detach(&mut self) -> (S, Arc<Kernel>) {
+        let ready = self.inner.clone();
+
+        (std::mem::replace(&mut self.inner, ready), Arc::clone(&self.kernel))
+    }
 }
 
 impl<S> Service<axum::extract::Request> for KernelService<S>
@@ -354,93 +387,99 @@ where
 
         let path = request.uri().path();
         if path.len() > 1 && path.ends_with('/') {
-            let ready = self.inner.clone();
-            let inner = std::mem::replace(&mut self.inner, ready);
-            let kernel = Arc::clone(&self.kernel);
+            let (inner, kernel) = self.detach();
             return KernelFuture::Slow(Box::pin(async move { Ok(handle(request, inner, kernel).await) }));
         }
 
         let id = RequestId::of(request.headers());
+        let handling = self.kernel.handling(&request);
 
-        let is_health_check = (request.method() == Method::GET || request.method() == Method::HEAD)
-            && self.kernel.health.as_deref() == Some(request.uri().path());
-
-        // Outside local development, the platform's access logs already record each request.
-        // Check the subscriber's max level instead of `tracing::enabled!`, which leaks per-layer
-        // filter state into the next span or event (tokio-rs/tracing#2519).
-        let is_reload_stream = !is_health_check
-            && self.kernel.app.config.app.debug
-            && request.method() == Method::GET
-            && request.uri().path() == crate::view::reload::PATH;
-        let quiet = is_health_check || is_reload_stream || !self.kernel.app.config.app.env.is_local();
-        let max_level = tracing::level_filters::LevelFilter::current();
-        let log_request = if quiet {
-            max_level >= tracing::Level::DEBUG
-        } else {
-            max_level >= tracing::Level::INFO
-        };
-
-        if is_health_check
-            && !log_request
+        if handling.health_check
+            && !handling.log
             && self.kernel.app.part::<super::Boot>().is_ready()
             && request.extensions().get::<RecordRoot>().is_none()
         {
-            let mut response = Html(HEALTHY).into_response();
-            response
-                .headers_mut()
-                .entry(request_id::HEADER_NAME)
-                .or_insert_with(|| id.into_header_value());
-            return KernelFuture::Immediate(Some(response));
+            return KernelFuture::Immediate(Some(with_request_id(Html(HEALTHY).into_response(), id)));
         }
 
-        if is_health_check || is_reload_stream || log_request {
-            let ready = self.inner.clone();
-            let inner = std::mem::replace(&mut self.inner, ready);
-            let kernel = Arc::clone(&self.kernel);
+        if handling.health_check || handling.reload_stream || handling.log {
+            let (inner, kernel) = self.detach();
             return KernelFuture::Slow(Box::pin(async move {
-                Ok(handle_resolved(
-                    request,
-                    inner,
-                    kernel,
-                    id,
-                    is_health_check,
-                    is_reload_stream,
-                    quiet,
-                    log_request,
-                )
-                .await)
+                Ok(handle_classified(request, inner, kernel, id, handling).await)
             }));
         }
 
         let origin = lazy_origin(request.headers(), request.uri());
-        let span = request_span(&mut request, &id, origin.scheme_str());
+        let span = self.kernel.request_span(&mut request, &id, origin.scheme_str());
         if !span.is_disabled() {
-            let ready = self.inner.clone();
-            let inner = std::mem::replace(&mut self.inner, ready);
-            let kernel = Arc::clone(&self.kernel);
+            let (inner, kernel) = self.detach();
             return KernelFuture::Slow(Box::pin(async move {
-                Ok(handle_with_span(request, inner, kernel, id, origin, span, quiet, false).await)
+                Ok(respond(request, inner, kernel, id, origin, span, handling).await)
             }));
         }
 
-        if let Some(RecordRoot(recorded)) = request.extensions().get::<RecordRoot>() {
-            let _ = recorded.set(origin.as_str().to_owned());
-        }
-
-        let context = Context::new(
-            Arc::clone(&self.kernel.app),
-            Some(RequestState::new(&request, origin).with_id(id.as_header_value())),
-        );
+        let context = self.kernel.context(&request, origin, &id);
         if context.is_cut_off() {
-            return KernelFuture::Immediate(Some(cut_off_response(id)));
+            return KernelFuture::Immediate(Some(with_request_id(stopped(), id)));
         }
 
         let fut = context.clone().sync_scope(|| self.inner.call(request));
         KernelFuture::Fast {
             fut: ScopedFuture::new(context, fut),
             id: Some(id),
-            cut_off: None,
+            cut_off: CutOff::default(),
         }
+    }
+}
+
+/// What the kernel does around a request besides running it.
+#[derive(Clone, Copy)]
+struct Handling {
+    health_check: bool,
+    reload_stream: bool,
+    /// Whether the request's line is a debug line instead of an info line.
+    quiet: bool,
+    log: bool,
+}
+
+impl Kernel {
+    fn handling(&self, request: &axum::extract::Request) -> Handling {
+        let (method, path) = (request.method(), request.uri().path());
+        let health_check = (method == Method::GET || method == Method::HEAD) && self.health.as_deref() == Some(path);
+        let reload_stream =
+            !health_check && self.app.config.app.debug && method == Method::GET && path == crate::view::reload::PATH;
+
+        // Outside local development, the platform's access logs already record each request...
+        // Check the subscriber's max level instead of `tracing::enabled!`, which leaks per-layer...
+        // filter state into the next span or event (tokio-rs/tracing#2519)...
+        let quiet = health_check || reload_stream || !self.app.config.app.env.is_local();
+        let level = if quiet {
+            tracing::Level::DEBUG
+        } else {
+            tracing::Level::INFO
+        };
+
+        Handling {
+            health_check,
+            reload_stream,
+            quiet,
+            log: tracing::level_filters::LevelFilter::current() >= level,
+        }
+    }
+
+    fn context(&self, request: &axum::extract::Request, origin: LazyOrigin, id: &RequestId) -> Context {
+        if let Some(RecordRoot(recorded)) = request.extensions().get::<RecordRoot>() {
+            let _ = recorded.set(origin.as_str().to_owned());
+        }
+
+        Context::new(
+            Arc::clone(&self.app),
+            Some(
+                RequestState::new(request, origin)
+                    .with_id(id.as_header_value())
+                    .with_client_ip(client_ip(request.extensions())),
+            ),
+        )
     }
 }
 
@@ -452,48 +491,17 @@ where
     trim_trailing_slashes(&mut request, &kernel.app.config).await;
 
     let id = RequestId::of(request.headers());
+    let handling = kernel.handling(&request);
 
-    let is_health_check = (request.method() == Method::GET || request.method() == Method::HEAD)
-        && kernel.health.as_deref() == Some(request.uri().path());
-
-    let is_reload_stream = !is_health_check
-        && kernel.app.config.app.debug
-        && request.method() == Method::GET
-        && request.uri().path() == crate::view::reload::PATH;
-    let quiet = is_health_check || is_reload_stream || !kernel.app.config.app.env.is_local();
-    let max_level = tracing::level_filters::LevelFilter::current();
-    let log_request = if quiet {
-        max_level >= tracing::Level::DEBUG
-    } else {
-        max_level >= tracing::Level::INFO
-    };
-
-    handle_resolved(
-        request,
-        next,
-        kernel,
-        id,
-        is_health_check,
-        is_reload_stream,
-        quiet,
-        log_request,
-    )
-    .await
+    handle_classified(request, next, kernel, id, handling).await
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal slow-path helper shared with KernelService"
-)]
-async fn handle_resolved<S>(
+async fn handle_classified<S>(
     mut request: axum::extract::Request,
     next: S,
     kernel: Arc<Kernel>,
     id: RequestId,
-    is_health_check: bool,
-    is_reload_stream: bool,
-    quiet: bool,
-    log_request: bool,
+    handling: Handling,
 ) -> Response
 where
     S: Service<axum::extract::Request, Response = Response, Error = Infallible> + Send + 'static,
@@ -501,141 +509,65 @@ where
 {
     let origin = lazy_origin(request.headers(), request.uri());
 
-    // Load balancers poll the health check, and the reload stream stays open, so neither is worth a span.
-    // Built-in log channels read request metadata from `Context` lazily on log events, so when no
-    // OpenTelemetry or custom layer listens for `request` spans, `request_span` returns `Span::none()`.
-    let span = if is_health_check || is_reload_stream {
+    // Load balancers poll the health check, and the reload stream stays open, so neither is worth a span...
+    // Built-in log channels read request metadata from `Context` lazily on log events, so when no...
+    // OpenTelemetry or custom layer listens for `request` spans, `request_span` returns `Span::none()`...
+    let span = if handling.health_check || handling.reload_stream {
         Span::none()
     } else {
-        request_span(&mut request, &id, origin.scheme_str())
+        kernel.request_span(&mut request, &id, origin.scheme_str())
     };
 
-    if is_health_check || is_reload_stream {
-        return handle_special(request, kernel, id, origin, span, is_health_check, quiet, log_request).await;
-    }
-
-    handle_with_span(request, next, kernel, id, origin, span, quiet, log_request).await
+    respond(request, next, kernel, id, origin, span, handling).await
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal slow-path helper for health and reload endpoints"
-)]
-async fn handle_special(
-    request: axum::extract::Request,
-    kernel: Arc<Kernel>,
-    id: RequestId,
-    origin: crate::context::LazyOrigin,
-    span: Span,
-    is_health_check: bool,
-    quiet: bool,
-    log_request: bool,
-) -> Response {
-    if let Some(RecordRoot(recorded)) = request.extensions().get::<RecordRoot>() {
-        let _ = recorded.set(origin.as_str().to_owned());
-    }
-
-    let context = Context::new(
-        Arc::clone(&kernel.app),
-        Some(RequestState::new(&request, origin).with_id(id.as_header_value())),
-    );
-
-    let line = log_request.then(|| RequestLine {
-        context: context.clone(),
-        span: span.clone(),
-        started: Some(Instant::now()),
-        quiet,
-        status: CLIENT_CLOSED_REQUEST,
-    });
-
-    let response = if is_health_check {
-        health(&kernel.app).await
-    } else {
-        crate::view::reload::stream(&context).map(|body| InContext::wrap(body, context.clone(), span.clone()))
-    };
-
-    finish_slow_response(response, context, id, &span, false, line)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal slow-path helper shared with KernelService"
-)]
-async fn handle_with_span<S>(
+/// Runs the request, or answers the health check or the reload stream, then finishes the response
+/// with the request's ID, its span's status, and its line.
+async fn respond<S>(
     request: axum::extract::Request,
     next: S,
     kernel: Arc<Kernel>,
     id: RequestId,
-    origin: crate::context::LazyOrigin,
+    origin: LazyOrigin,
     span: Span,
-    quiet: bool,
-    log_request: bool,
+    handling: Handling,
 ) -> Response
 where
     S: Service<axum::extract::Request, Response = Response, Error = Infallible> + Send + 'static,
     S::Future: Send,
 {
+    let is_head = *request.method() == Method::HEAD;
     let has_span = !span.is_disabled();
-
-    if let Some(RecordRoot(recorded)) = request.extensions().get::<RecordRoot>() {
-        let _ = recorded.set(origin.as_str().to_owned());
-    }
-
-    let context = Context::new(
-        Arc::clone(&kernel.app),
-        Some(RequestState::new(&request, origin).with_id(id.as_header_value())),
-    );
-
-    let line = (has_span || log_request).then(|| RequestLine {
+    let context = kernel.context(&request, origin, &id);
+    let line = (has_span || handling.log).then(|| RequestLine {
         context: context.clone(),
         span: span.clone(),
-        started: log_request.then(Instant::now),
-        quiet,
+        started: handling.log.then(Instant::now),
+        quiet: handling.quiet,
         status: CLIENT_CLOSED_REQUEST,
     });
 
-    let scoped = context.clone().scope(call_next(next, request));
-    let response = if has_span {
-        race_cut_off(&context, scoped.instrument(span.clone())).await
+    let mut response = if handling.health_check {
+        health(&kernel.app).await
+    } else if handling.reload_stream {
+        crate::view::reload::stream(&context).map(|body| InContext::wrap(body, context.clone(), Span::none()))
     } else {
-        race_cut_off(&context, scoped).await
+        let scoped = context.clone().run_work(call_next(next, request));
+        let response = if has_span {
+            race_cut_off(&context, scoped.instrument(span.clone())).await
+        } else {
+            race_cut_off(&context, scoped).await
+        };
+        match response {
+            Some(response) => response.map(|body| InContext::wrap(body, context.clone(), span.clone())),
+            None => {
+                context.close_finish();
+                stopped()
+            }
+        }
     };
-    let response = match response {
-        Some(response) => response.map(|body| InContext::wrap(body, context.clone(), span.clone())),
-        None => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CONNECTION, "close")],
-            "The server stopped before the request finished.",
-        )
-            .into_response(),
-    };
 
-    finish_slow_response(response, context, id, &span, has_span, line)
-}
-
-fn finish_slow_response(
-    mut response: Response,
-    context: Context,
-    id: RequestId,
-    span: &Span,
-    has_span: bool,
-    mut line: Option<RequestLine>,
-) -> Response {
-    response
-        .headers_mut()
-        .entry(request_id::HEADER_NAME)
-        .or_insert_with(|| id.into_header_value());
-
-    if response.extensions_mut().remove::<Flash>().is_some() {
-        let _entered = has_span.then(|| span.enter());
-        context.sync_scope(|| {
-            tracing::warn!(
-                target: REQUEST_TARGET,
-                "data flashed with a redirect was dropped, since the route has no session; \
-                 flash data needs the `web` middleware group"
-            );
-        });
-    }
+    warn_of_dropped_flash(&mut response, &context, &span);
 
     let status = response.status().as_u16();
     if has_span {
@@ -643,21 +575,39 @@ fn finish_slow_response(
         span.record("http.response.status_code", i64::from(status));
         if response.status().is_server_error() {
             match response.extensions().get::<Handled>() {
-                Some(handled) => super::telemetry::fail(span, &*handled.error),
-                None => super::telemetry::fail(span, &super::telemetry::Summary::server_status(response.status())),
+                Some(handled) => super::telemetry::fail(&span, &*handled.error),
+                None => super::telemetry::fail(&span, &super::telemetry::Summary::server_status(response.status())),
             }
         }
     }
 
-    let Some(mut line) = line.take() else {
+    let response = with_request_id(response, id);
+    let Some(mut line) = line else {
         return response;
     };
 
-    // The server drops the body of a response that can't have one unread...
-    if matches!(status, 100..=199 | 204 | 304) {
+    // The server drops a body unread once it has sent the body's length, so it never polls the body...
+    // of a `HEAD` response, an empty one, or one whose status can't have a body...
+    let unsent = response.body().size_hint().exact().or_else(|| {
+        response
+            .headers()
+            .get(header::CONTENT_LENGTH)?
+            .to_str()
+            .ok()?
+            .parse()
+            .ok()
+    });
+    if is_head || unsent == Some(0) || matches!(status, 100..=199 | 204 | 304) {
         line.status = status;
     }
-    response.map(|body| Body::new(Logged { body, line, status }))
+    response.map(|body| {
+        Body::new(Logged {
+            body,
+            line,
+            status,
+            unsent,
+        })
+    })
 }
 
 /// Race `fut` against the shutdown cut-off without subscribing to the shutdown watch channel
@@ -667,62 +617,63 @@ where
     F: Future<Output = Response>,
 {
     tokio::pin!(fut);
-    let mut cut_off: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
+    let mut cut_off = CutOff::default();
 
     std::future::poll_fn(|cx| {
-        if context.is_cut_off() {
-            return Poll::Ready(None);
-        }
-        if let Some(cut_off) = cut_off.as_mut()
-            && cut_off.as_mut().poll(cx).is_ready()
-        {
+        if cut_off.is_ready(context, cx) {
             return Poll::Ready(None);
         }
         match fut.as_mut().poll(cx) {
             Poll::Ready(response) => Poll::Ready(Some(response)),
             Poll::Pending => {
-                let cut_off = cut_off.get_or_insert_with(|| Box::pin(context.cutting_off()));
-                if cut_off.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(None);
+                if cut_off.watch(context, cx) {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
                 }
-                Poll::Pending
             }
         }
     })
     .await
 }
 
-/// The request's span, which its handler, its log lines, and its OpenTelemetry trace run in.
-fn request_span(request: &mut axum::extract::Request, id: &RequestId, scheme: &str) -> Span {
-    let method = request.method().as_str();
-    let path = request.uri().path();
-    let otel_method = super::telemetry::http_method(method);
-    let span = tracing::info_span!(
-        target: REQUEST_TARGET,
-        "request",
-        id = id.as_str(),
-        method = method,
-        path = path,
-        route = tracing::field::Empty,
-        otel.name = otel_method.name,
-        otel.kind = "server",
-        otel.status_code = tracing::field::Empty,
-        http.request.method = otel_method.attribute,
-        http.request.method_original = otel_method.original,
-        http.route = tracing::field::Empty,
-        http.response.status_code = tracing::field::Empty,
-        url.path = path,
-        url.scheme = scheme,
-    );
-    if !span.is_disabled() {
-        #[cfg(feature = "opentelemetry")]
-        super::telemetry::continue_trace(&span, request.headers());
-        request
-            .extensions_mut()
-            .insert(super::telemetry::RequestSpan(span.clone()));
-    }
+impl Kernel {
+    /// The request's span, which its handler, its log lines, and its OpenTelemetry trace run in.
+    fn request_span(&self, request: &mut axum::extract::Request, id: &RequestId, scheme: &str) -> Span {
+        let method = request.method().as_str();
+        let path = request.uri().path();
+        let otel_method = super::telemetry::http_method(method);
+        let span = tracing::info_span!(
+            target: REQUEST_TARGET,
+            "request",
+            id = id.as_str(),
+            method = method,
+            path = path,
+            route = tracing::field::Empty,
+            otel.name = otel_method.name,
+            otel.kind = "server",
+            sentry.name = otel_method.name,
+            sentry.op = "http.server",
+            otel.status_code = tracing::field::Empty,
+            http.request.method = otel_method.attribute,
+            http.request.method_original = otel_method.original,
+            http.route = tracing::field::Empty,
+            http.response.status_code = tracing::field::Empty,
+            url.path = path,
+            url.scheme = scheme,
+        );
+        if !span.is_disabled() {
+            #[cfg(feature = "opentelemetry")]
+            if self.continue_incoming_traces {
+                super::telemetry::continue_trace(&span, request.headers());
+            }
+            request
+                .extensions_mut()
+                .insert(super::telemetry::RequestSpan(span.clone()));
+        }
 
-    span
+        span
+    }
 }
 
 /// `499`, nginx's status for a client that closed the connection before the response was sent.
@@ -746,7 +697,7 @@ impl Drop for RequestLine {
             let duration_ms = crate::foundation::telemetry::duration_ms(elapsed);
             let status = self.status;
             let _entered = (!self.span.is_disabled()).then(|| self.span.enter());
-            // In the request's context, so the line carries its request metadata, values, and Laravel
+            // In the request's context, so the line carries its request metadata, values, and Laravel...
             // Cloud's request ID. The macros format the elapsed time only when a channel takes the line...
             self.context.clone().sync_scope(|| {
                 let request = self.context.request();
@@ -771,20 +722,21 @@ impl Drop for RequestLine {
                 }
             });
         }
-        // End the OpenTelemetry span now so detached `task::background` work holding a parent
-        // handle doesn't inflate the HTTP request span's duration.
+        // End the OpenTelemetry span now so detached `task::background` work holding a parent...
+        // handle doesn't inflate the HTTP request span's duration...
         if !self.span.is_disabled() {
             super::telemetry::end_now(&self.span);
         }
     }
 }
 
-/// A response's body that writes the request's line once the body ends. A body that fails ends the
-/// response on the server's side, so its line keeps the response's status.
+/// A response's body that writes the request's line once the body ends or has yielded its length. A
+/// body that fails ends the response on the server's side, so its line keeps the response's status.
 struct Logged {
     body: Body,
     line: RequestLine,
     status: u16,
+    unsent: Option<u64>,
 }
 
 impl HttpBody for Logged {
@@ -794,8 +746,17 @@ impl HttpBody for Logged {
     fn poll_frame(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.body).poll_frame(cx);
-        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
-            this.line.status = this.status;
+        match &polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(unsent), Some(data)) = (&mut this.unsent, frame.data_ref()) {
+                    *unsent = unsent.saturating_sub(data.len() as u64);
+                    if *unsent == 0 {
+                        this.line.status = this.status;
+                    }
+                }
+            }
+            Poll::Ready(_) => this.line.status = this.status,
+            Poll::Pending => {}
         }
         polled
     }
@@ -811,8 +772,8 @@ impl HttpBody for Logged {
 
 impl Drop for Logged {
     fn drop(&mut self) {
-        // The server stops polling a body that reports its end, such as an empty one or the last
-        // frame of one with a known length.
+        // The server stops polling a body that reports its end, such as an empty one or the last...
+        // frame of one with a known length...
         if self.body.is_end_stream() {
             self.line.status = self.status;
         }
@@ -879,16 +840,14 @@ const UNHEALTHY: &str = r#"<!DOCTYPE html><html lang="en"><head><meta charset="u
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use tokio::sync::Notify;
-
     use std::pin::Pin;
+    use std::sync::Arc;
     use std::task::{self, Poll};
+    use std::time::Duration;
 
     use axum::body::{Body, Bytes};
     use http_body::{Body as HttpBody, Frame, SizeHint};
+    use tokio::sync::Notify;
 
     use crate::Application;
     use crate::context::Context;

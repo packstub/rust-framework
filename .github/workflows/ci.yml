@@ -52,6 +52,9 @@ jobs:
       - name: Check with --no-default-features
         run: cargo check --no-default-features --all-targets
 
+      - name: Check that `database` without a driver names the driver features
+        run: cargo check --no-default-features --features database --lib 2>&1 | grep -F 'enable a database driver feature'
+
   unit-and-doctests:
     name: Unit & doctests
     runs-on: ubuntu-latest
@@ -75,7 +78,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:18-alpine
+        image: pgvector/pgvector:pg18
         env:
           POSTGRES_PASSWORD: password
           POSTGRES_DB: laravel
@@ -141,6 +144,9 @@ jobs:
       - name: Test attribute suite
         run: cargo test --all-features --test testing_attribute
 
+      - name: Test AI suite
+        run: cargo test --all-features --test ai
+
   test-database:
     name: Tests (Database)
     runs-on: ubuntu-latest
@@ -193,7 +199,7 @@ jobs:
       # The schema dump tests run each database's command-line client, and
       # pg_dump must be at least as new as the PostgreSQL 18 server.
       - name: Install database clients
-        run: sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y && sudo apt-get install -y postgresql-client-18 sqlite3 mysql-client
+        run: sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y && sudo apt-get install -y --no-upgrade postgresql-client-18 sqlite3 mysql-client
 
       - uses: Swatinem/rust-cache@v2
         with:

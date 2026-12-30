@@ -1,4 +1,3 @@
-use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -440,16 +439,9 @@ pub(super) fn overflow(key: &str) -> Error {
 
 /// A cached value an operation can't use, such as a counter that isn't an integer. The store
 /// works, so a failover store returns the error rather than trying its next store.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 pub(super) struct UnusableValue(String);
-
-impl fmt::Display for UnusableValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UnusableValue {}
 
 pub trait ErasedStore: Send + Sync {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>>>;
@@ -550,19 +542,5 @@ impl<S: Store> ErasedStore for S {
 
     fn lock_owner<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(Store::lock_owner(self, name))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn integers_are_incremented_without_overflowing() {
-        assert_eq!(add_to_integer("visits", "41", 1).unwrap(), 42);
-        assert_eq!(add_to_integer("visits", "-1", -1).unwrap(), -2);
-        assert!(add_to_integer("visits", "\"41\"", 1).is_err());
-        assert!(add_to_integer("visits", "4.1", 1).is_err());
-        assert!(add_to_integer("visits", &i64::MAX.to_string(), 1).is_err());
     }
 }

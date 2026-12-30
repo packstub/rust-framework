@@ -12,6 +12,7 @@
     - [Linking existing accounts](#linking-existing-accounts)
     - [When the user cancels](#when-the-user-cancels)
     - [Access scopes and optional parameters](#access-scopes-and-optional-parameters)
+    - [Dynamic client credentials](#dynamic-client-credentials)
 - [Retrieving user details](#retrieving-user-details)
     - [Restricting logins to your organization](#restricting-logins-to-your-organization)
 - [Adding providers](#adding-providers)
@@ -41,7 +42,7 @@ MICROSOFT_CLIENT_ID=
 MICROSOFT_CLIENT_SECRET=
 ```
 
-When you create the application, the console also asks for a callback URL. That's where the provider sends the user after they approve your application. Laravel expects `/auth/{provider}/callback` on your application's URL, such as `https://example.com/auth/google/callback`. For local development, register `http://localhost:8000/auth/google/callback` too.
+When you create the application, the console also asks for a callback URL. That's where the provider sends the user after they approve your application. Laravel expects `/auth/{provider}/callback` on your application's URL (for example, `https://example.com/auth/google/callback`). For local development, register `http://localhost:8000/auth/google/callback` too.
 
 To use another callback URL, set `GOOGLE_REDIRECT_URI`, `GITHUB_REDIRECT_URI`, or `MICROSOFT_REDIRECT_URI` to the URL you registered with the provider, and give your [callback route](#routing) the same path. A path on its own is relative to your application's URL:
 
@@ -88,9 +89,9 @@ Your `users` table needs `provider` and `provider_id` columns to store each user
 
 ```rust
 // database/migrations/2026_11_06_120000_add_social_login_to_users_table.rs
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .alter("users", |table| {
             table.string("password").nullable().change();
@@ -103,7 +104,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 }
 ```
 
-Then add the fields to your `User` model, and make its password an `Option`. A `Provider` field stores the provider's name, such as `google` or `github`:
+Then add the fields to your `User` model, and make its password an `Option`. A `Provider` field stores the provider's name, like `google` or `github`:
 
 ```rust
 // src/models/user.rs
@@ -220,11 +221,11 @@ async fn find_or_create_user(profile: &social::User) -> laravel::Result<Option<U
         return Ok(linked);
     }
 
-    let Some(email) = profile.verified_email() else {
+    let Some(email) = profile.verified_email().map(str::to_lowercase) else {
         return Ok(None);
     };
 
-    if let Some(mut user) = User::first_where(User::email.eq(email)).await? {
+    if let Some(mut user) = User::first_where(User::email.eq(&email)).await? {
         if user.email_verified_at.is_none() {
             update!(user { password: None, email_verified_at: laravel::now() }).await?;
         }
@@ -237,8 +238,8 @@ async fn find_or_create_user(profile: &social::User) -> laravel::Result<Option<U
     }
 
     let user = create!(User {
-        name: profile.name.as_deref().unwrap_or(email),
-        email,
+        name: profile.name.as_deref().unwrap_or(&email),
+        email: &email,
         email_verified_at: laravel::now(),
         provider: &profile.provider,
         provider_id: &profile.id,
@@ -277,12 +278,12 @@ let profile = match social::user(provider).await {
 };
 ```
 
-Propagate the remaining errors with `?`. `Error::InvalidState` returns a `403` when the callback state does not match a login started in this session, such as reopening an old callback URL. `Error::Provider` returns a `502` when the provider returns an error or an untrusted response, and Laravel logs the details automatically.
+Propagate the remaining errors with `?`. `Error::InvalidState` returns a `403` when the callback state does not match a login started in this session (for instance, reopening an old callback URL). `Error::Provider` returns a `502` when the provider returns an error or an untrusted response, and Laravel logs the details automatically.
 
 <a name="access-scopes-and-optional-parameters"></a>
 ### Access scopes and optional parameters
 
-Each provider asks for the user's profile and email address by default. To ask for more, such as access to the user's GitHub repositories, start with `social::provider` and add scopes before redirecting. The scopes add to the defaults:
+Each provider asks for the user's profile and email address by default. To ask for more, like access to the user's GitHub repositories, start with `social::provider` and add scopes before redirecting. The scopes add to the defaults:
 
 ```rust
 use laravel::auth::social::{self, Provider};
@@ -301,6 +302,35 @@ social::provider(Provider::GOOGLE).with([("prompt", "select_account")]).redirect
 
 Social login sets `state`, `scope`, `redirect_uri`, and a few other parameters itself, and `with` panics if you pass one of them. Use `scopes` to ask for scopes.
 
+<a name="dynamic-client-credentials"></a>
+### Dynamic client credentials
+
+By default, Laravel reads each provider's OAuth credentials from your `.env` file. If your application needs to load credentials dynamically at runtime (for example, in a multi-tenant app where each team stores its own OAuth client in the database), you may pass a `Credentials` struct to the `client` method on both the redirect and callback:
+
+```rust
+use laravel::auth::social::{self, Provider};
+use laravel::config::social::Credentials;
+
+let credentials = Credentials {
+    client_id: team.google_client_id.clone(),
+    client_secret: team.google_client_secret.clone(),
+    redirect: Some(format!("/auth/google/callback?team={}", team.id)),
+};
+
+// Redirect...
+social::provider(Provider::GOOGLE)
+    .client(credentials)
+    .redirect()
+
+// Callback...
+let profile = social::provider(Provider::GOOGLE)
+    .client(credentials)
+    .user()
+    .await?;
+```
+
+When using `client`, Laravel ignores the provider's environment variables, so you may leave them unset. Make sure each callback URL you supply is registered with your OAuth provider.
+
 <a name="retrieving-user-details"></a>
 ## Retrieving user details
 
@@ -311,7 +341,7 @@ Social login sets `state`, `scope`, `redirect_uri`, and a few other parameters i
 | `provider` | `Provider` | The provider the user signed in with |
 | `id` | `String` | The user's stable provider ID |
 | `name` | `Option<String>` | The user's full name |
-| `nickname` | `Option<String>` | The user's username, such as their GitHub username (`None` for Google and Microsoft) |
+| `nickname` | `Option<String>` | The user's username, like their GitHub username (`None` for Google and Microsoft) |
 | `email` | `Option<Email>` | The email address (`email.address`) and whether the provider verified it (`email.verified`) |
 | `avatar` | `Option<String>` | The user's avatar URL (`None` for Microsoft) |
 | `token` | `Token` | The OAuth access token for calling the provider's API on the user's behalf |
@@ -373,7 +403,7 @@ You may also pass `("hd", "example.com")` to [`with`](#access-scopes-and-optiona
 <a name="adding-providers"></a>
 ## Adding providers
 
-If your users sign in through a service Laravel doesn't include out of the box, such as GitLab, Okta, or Keycloak, you may register your own OAuth 2.0 provider under any name you choose. Once registered, `social::redirect`, `social::user`, and `social::fake` accept that name alongside `google`, so the routes, callback handler, and tests on this page work without changes. Register `/auth/gitlab/callback` as the provider's callback URL, as you would for Google.
+If your users sign in through a service Laravel doesn't include out of the box (GitLab, Okta, Keycloak, and so on), you may register your own OAuth 2.0 provider under any name you choose. Once registered, `social::redirect`, `social::user`, and `social::fake` accept that name alongside `google`, so the routes, callback handler, and tests on this page work without changes. Register `/auth/gitlab/callback` as the provider's callback URL, as you would for Google.
 
 Laravel handles OAuth state, PKCE, session verification, and token exchange for custom providers automatically.
 
@@ -406,7 +436,7 @@ impl Driver for GitLab {
 }
 ```
 
-`tokens.user_info` fetches the profile from an OpenID Connect user info endpoint, which GitLab, Okta, Keycloak, and Auth0 all provide. It maps `sub` to `id`, `preferred_username` to `nickname`, `picture` to `avatar`, and `name`, `email`, and `email_verified` to the fields of the same name, while keeping every claim in `raw` so you may read extras such as GitLab's `groups`. Include the `openid` scope in `scopes` so the provider returns these standard claims.
+`tokens.user_info` fetches the profile from an OpenID Connect user info endpoint, which GitLab, Okta, Keycloak, and Auth0 all provide. It maps `sub` to `id`, `preferred_username` to `nickname`, `picture` to `avatar`, and `name`, `email`, and `email_verified` to the fields of the same name, while keeping every claim in `raw` so you may read extra claims like GitLab's `groups`. Include the `openid` scope in `scopes` so the provider returns these standard claims.
 
 Give the server's address a [configuration section](configuration.md#your-own-config-sections) of its own, next to your other services, so each environment may set it in `.env`:
 
@@ -544,7 +574,7 @@ async fn people_can_sign_up_with_google(app: Application) {
 }
 ```
 
-A fake user's `raw` is `null`, so code that reads it, such as the [`hd` check](#restricting-logins-to-your-organization), finds no claims and refuses the user. Give the fake user the claims the provider would send with `raw`:
+A fake user's `raw` is `null`, so code that reads it (like the [`hd` check](#restricting-logins-to-your-organization)) finds no claims and refuses the user. Give the fake user the claims the provider would send with `raw`:
 
 ```rust
 let _social = social::fake().with(
@@ -563,4 +593,4 @@ let _social = social::fake().denied(Provider::MICROSOFT);
 app.get("/auth/microsoft/callback").await.assert_redirect_to("/login");
 ```
 
-`social::fake()` also accepts the names of any [providers you add](#adding-providers), such as `.with("gitlab", social::User::fake("1234"))`.
+`social::fake()` also accepts the names of any [providers you add](#adding-providers): `.with("gitlab", social::User::fake("1234"))`.

@@ -38,10 +38,14 @@ impl Tag {
             .map(|(_, value)| value.as_str())
     }
 
+    fn meta_name(&self) -> Option<&str> {
+        self.attribute("name").or_else(|| self.attribute("property"))
+    }
+
     fn is(&self, key: &str) -> bool {
         let named = match self.name.as_str() {
             "title" => key == "title",
-            "meta" => self.attribute("name").or_else(|| self.attribute("property")) == Some(key),
+            "meta" => self.meta_name() == Some(key),
             "link" => self.attribute("rel") == Some(key),
             _ => false,
         };
@@ -85,7 +89,7 @@ impl AssertableHead {
     pub fn meta(self, name: &str, content: &str) -> Self {
         let found = self
             .named("meta")
-            .filter(|tag| tag.attribute("name").or_else(|| tag.attribute("property")) == Some(name))
+            .filter(|tag| tag.meta_name() == Some(name))
             .any(|tag| tag.attribute("content") == Some(content));
         assert!(
             found,

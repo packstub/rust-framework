@@ -1,16 +1,17 @@
-use crate::container::ContainerInternals as _;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use jiff::Timestamp;
+use sha2::{Digest as _, Sha256};
 
 use super::{Store, add_to_integer};
 use crate::config::cache::DatabaseStore as DatabaseStoreConfig;
-use crate::container::Container;
-use crate::db::{AnyConnection, Builder, DatabaseManager, Driver, Values, col, values};
-use crate::error::Result;
+use crate::container::{Container, ContainerInternals as _};
+use crate::db::{Builder, Connection, DatabaseError, DatabaseManager, Driver, ErrorKind, Values, col, values};
+use crate::error::{Error, Result};
 
 pub(super) struct DatabaseStore {
     database: Arc<DatabaseManager>,
@@ -26,6 +27,7 @@ pub(super) struct DatabaseStore {
 }
 
 const PRUNE_BATCH: u64 = 1000;
+const MAX_KEY_LENGTH: usize = 255;
 
 /// Create the database store for the cache manager, which sits below the database.
 pub(super) fn create(services: &Container, config: &DatabaseStoreConfig) -> Result<Arc<dyn super::ErasedStore>> {
@@ -60,7 +62,7 @@ impl DatabaseStore {
         }))
     }
 
-    fn connection(&self) -> Result<AnyConnection> {
+    fn connection(&self) -> Result<Connection> {
         self.connection.as_ref().map_or_else(
             || self.database.default_connection(),
             |name| self.database.connection(name),
@@ -70,7 +72,7 @@ impl DatabaseStore {
     /// Locks stay outside any open transaction, so other connections see a lock while it's held. On
     /// SQLite, which allows one writer, a lock outside would wait for a transaction that has written, so
     /// it joins the transaction there. Other processes can't write until the transaction ends anyway.
-    fn lock_connection(&self) -> Result<AnyConnection> {
+    fn lock_connection(&self) -> Result<Connection> {
         let connection = self
             .lock_connection
             .as_ref()
@@ -142,12 +144,15 @@ impl DatabaseStore {
     }
 
     /// Delete expired rows in batches, until a batch comes back short, so no statement holds
-    /// the table for long. Each batch deletes the keys it found only if they're still expired...
+    /// the table for long. Each batch deletes the keys it found only if they're still expired.
     async fn prune_expired(&self) -> Result<()> {
         for table in [self.values()?, self.locks()?] {
             loop {
                 let expired = table.clone().filter(col("expiration").le(now()));
                 let keys: Vec<String> = expired.clone().limit(PRUNE_BATCH).pluck("key").await?;
+                if keys.is_empty() {
+                    break;
+                }
                 expired.filter(col("key").is_in(&keys)).delete().await?;
                 if keys.len() < PRUNE_BATCH as usize {
                     break;
@@ -161,13 +166,12 @@ impl DatabaseStore {
 
 impl Store for DatabaseStore {
     async fn get(&self, key: &str) -> Result<Option<String>> {
-        let values = self.values()?.filter(col("key").eq(key));
+        let key = storage_key(key);
+        let values = self.values()?.filter(col("key").eq(key.as_ref()));
         let row = values
             .clone()
             .select(["value", "expiration"])
-            .into_query()
-            .retry_on_lost_connection()
-            .select_one_as::<(String, Timestamp)>()
+            .first::<(String, Timestamp)>()
             .await?;
         let Some((value, expiration)) = row else {
             return Ok(None);
@@ -188,24 +192,26 @@ impl Store for DatabaseStore {
 
     async fn add(&self, key: &str, value: String, ttl: Duration) -> Result<bool> {
         self.prune_when_due();
+        let key = storage_key(key);
         let values = self.values()?;
 
         values
             .clone()
-            .filter(col("key").eq(key) & col("expiration").le(now()))
+            .filter(col("key").eq(key.as_ref()) & col("expiration").le(now()))
             .delete()
             .await?;
         let inserted = values
-            .insert_or_ignore(values! { key: key, value: value, expiration: self.value_expiration(ttl)? })
+            .insert_or_ignore(values! { key: key.as_ref(), value: value, expiration: self.value_expiration(ttl)? })
             .await?;
 
         Ok(inserted > 0)
     }
 
     async fn increment(&self, key: &str, by: i64) -> Result<Option<i64>> {
-        let values = self.values()?.filter(col("key").eq(key));
+        let stored = storage_key(key);
+        let values = self.values()?.filter(col("key").eq(stored.as_ref()));
         loop {
-            // A locking read sees the latest committed value inside a transaction, where a snapshot read
+            // A locking read sees the latest committed value inside a transaction, where a snapshot read...
             // would keep returning the value the update below no longer matches...
             let row = values
                 .clone()
@@ -237,7 +243,8 @@ impl Store for DatabaseStore {
     }
 
     async fn forget(&self, key: &str) -> Result<bool> {
-        let values = self.values()?.filter(col("key").eq(key));
+        let key = storage_key(key);
+        let values = self.values()?.filter(col("key").eq(key.as_ref()));
         let now = now();
         let removed = values.clone().filter(col("expiration").gt(now)).delete().await?;
         if removed > 0 {
@@ -260,9 +267,10 @@ impl Store for DatabaseStore {
             return self.add(key, new, ttl).await;
         };
 
+        let key = storage_key(key);
         let swapped = self
             .values()?
-            .filter(col("key").eq(key) & col("value").eq(current) & col("expiration").gt(now()))
+            .filter(col("key").eq(key.as_ref()) & col("value").eq(current) & col("expiration").gt(now()))
             .update(values! { value: new, expiration: self.value_expiration(ttl)? })
             .await?;
 
@@ -270,9 +278,10 @@ impl Store for DatabaseStore {
     }
 
     async fn touch(&self, key: &str, ttl: Duration) -> Result<bool> {
+        let key = storage_key(key);
         let touched = self
             .values()?
-            .filter(col("key").eq(key) & col("expiration").gt(now()))
+            .filter(col("key").eq(key.as_ref()) & col("expiration").gt(now()))
             .update(values! { expiration: self.value_expiration(ttl)? })
             .await?;
 
@@ -284,13 +293,13 @@ impl Store for DatabaseStore {
             return Ok(Vec::new());
         }
 
+        let storage_keys: Vec<Cow<'_, str>> = keys.iter().map(|key| storage_key(key)).collect();
+        let lookup: Vec<&str> = storage_keys.iter().map(Cow::as_ref).collect();
         let rows = self
             .values()?
             .select(["key", "value", "expiration"])
-            .filter(col("key").is_in(keys))
-            .into_query()
-            .retry_on_lost_connection()
-            .select_as::<(String, String, Timestamp)>()
+            .filter(col("key").is_in(&lookup))
+            .get::<(String, String, Timestamp)>()
             .await?;
         let now = now();
         let found: HashMap<String, String> = rows
@@ -299,22 +308,19 @@ impl Store for DatabaseStore {
             .map(|(key, value, _)| (key, value))
             .collect();
 
-        Ok(keys.iter().map(|key| found.get(key).cloned()).collect())
+        Ok(storage_keys
+            .iter()
+            .map(|key| found.get(key.as_ref()).cloned())
+            .collect())
     }
 
     async fn put_many(&self, values: Vec<(String, String)>, ttl: Duration) -> Result<()> {
         self.prune_when_due();
         // One statement can't change a row twice, so a repeated key keeps its last value...
-        let mut unique: Vec<(String, String)> = Vec::with_capacity(values.len());
-        let mut positions = HashMap::new();
-        for (key, value) in values {
-            if let Some(&position) = positions.get(&key) {
-                unique[position] = (key, value);
-            } else {
-                positions.insert(key.clone(), unique.len());
-                unique.push((key, value));
-            }
-        }
+        let unique: BTreeMap<String, String> = values
+            .into_iter()
+            .map(|(key, value)| (storage_key(&key).into_owned(), value))
+            .collect();
 
         let expiration = self.value_expiration(ttl)?;
         let rows: Vec<Values> = unique
@@ -333,26 +339,27 @@ impl Store for DatabaseStore {
 
     async fn acquire_lock(&self, name: &str, owner: &str, ttl: Duration) -> Result<bool> {
         self.prune_when_due();
+        let key = storage_key(name);
         let locks = self.locks()?;
         let expiration = self.lock_expiration(ttl)?;
-        let inserted = locks
-            .insert_or_ignore(values! { key: name, owner: owner, expiration: expiration })
-            .await?;
+        let claim = values! { key: key.as_ref(), owner: owner, expiration: expiration };
+        if claimed(locks.insert_or_ignore(claim).await)? {
+            return Ok(true);
+        }
 
-        let acquired = inserted > 0
-            || locks
-                .filter(col("key").eq(name) & col("expiration").le(now()))
+        claimed(
+            locks
+                .filter(col("key").eq(key.as_ref()) & col("expiration").le(now()))
                 .update(values! { owner: owner, expiration: expiration })
-                .await?
-                > 0;
-
-        Ok(acquired)
+                .await,
+        )
     }
 
     async fn release_lock(&self, name: &str, owner: &str) -> Result<bool> {
+        let key = storage_key(name);
         let released = self
             .locks()?
-            .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(now()))
+            .filter(col("key").eq(key.as_ref()) & col("owner").eq(owner) & col("expiration").gt(now()))
             .delete()
             .await?;
 
@@ -360,15 +367,17 @@ impl Store for DatabaseStore {
     }
 
     async fn force_release_lock(&self, name: &str) -> Result<()> {
-        self.locks()?.filter(col("key").eq(name)).delete().await?;
+        let key = storage_key(name);
+        self.locks()?.filter(col("key").eq(key.as_ref())).delete().await?;
 
         Ok(())
     }
 
     async fn refresh_lock(&self, name: &str, owner: &str, ttl: Duration) -> Result<bool> {
+        let key = storage_key(name);
         let refreshed = self
             .locks()?
-            .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(now()))
+            .filter(col("key").eq(key.as_ref()) & col("owner").eq(owner) & col("expiration").gt(now()))
             .update(values! { expiration: self.lock_expiration(ttl)? })
             .await?;
 
@@ -376,12 +385,38 @@ impl Store for DatabaseStore {
     }
 
     async fn lock_owner(&self, name: &str) -> Result<Option<String>> {
+        let key = storage_key(name);
         self.locks()?
-            .filter(col("key").eq(name) & col("expiration").gt(now()))
+            .filter(col("key").eq(key.as_ref()) & col("expiration").gt(now()))
             .use_write_connection()
             .value("owner")
             .await
     }
+}
+
+/// Keeps keys within the `VARCHAR(255)` column limit by hashing longer keys with SHA-256.
+fn storage_key(key: &str) -> Cow<'_, str> {
+    if key.len() <= MAX_KEY_LENGTH || key.chars().count() <= MAX_KEY_LENGTH {
+        return Cow::Borrowed(key);
+    }
+
+    Cow::Owned(format!("sha256:{}", hex::encode(Sha256::digest(key.as_bytes()))))
+}
+
+/// Whether a statement claimed a lock. MySQL can cancel a claim to break a deadlock between claims
+/// racing for a released lock, and a canceled claim lost that race.
+fn claimed(changed: Result<u64>) -> Result<bool> {
+    match changed {
+        Err(error) if is_deadlock(&error) => Ok(false),
+        changed => Ok(changed? > 0),
+    }
+}
+
+fn is_deadlock(error: &Error) -> bool {
+    error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+        .is_some_and(|server| server.kind == ErrorKind::Deadlock)
 }
 
 fn now() -> Timestamp {

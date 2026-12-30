@@ -5,19 +5,21 @@ use std::sync::Mutex;
 
 use laravel::auth::VerificationEmail;
 use laravel::auth::{
-    self, Auth, Authenticatable, Authenticate, Authenticated, EmailVerification, MustVerifyEmail, RememberToken,
-    UserProvider,
+    self, Auth, Authenticatable, Authenticate, Authenticated, EmailVerification, MustVerifyEmail, Passwords,
+    RememberToken, UserProvider,
 };
 use laravel::config::database::ConnectionConfig;
 use laravel::container::Inject;
 use laravel::event::Event;
+use laravel::foundation::ApplicationBuilder;
 use laravel::hash::{Password, PasswordHash};
 use laravel::mail::{self, Address};
 use laravel::model::{self, Updated, create, model, update};
+use laravel::rate_limit::Limit;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
-use laravel::validation::{Valid, Validate, ValidatesRequest};
+use laravel::validation::{Valid, Validate};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -47,6 +49,7 @@ impl From<&User> for Address {
 struct Updates(Mutex<Vec<Vec<&'static str>>>);
 
 #[derive(Deserialize, Validate)]
+#[validate(anyone)]
 struct Login {
     #[validate(required)]
     email: String,
@@ -56,22 +59,11 @@ struct Login {
     remember: bool,
 }
 
-impl ValidatesRequest for Login {
-    async fn authorize(_: &Request) -> laravel::Result<bool> {
-        Ok(true)
-    }
-}
-
 #[derive(Deserialize, Validate)]
+#[validate(anyone)]
 struct UpdatePassword {
     #[validate(required)]
     password: Password,
-}
-
-impl ValidatesRequest for UpdatePassword {
-    async fn authorize(_: &Request) -> laravel::Result<bool> {
-        Ok(true)
-    }
 }
 
 #[auth::page(login)]
@@ -124,7 +116,7 @@ async fn verify_email(verification: EmailVerification<User>) -> laravel::Result<
     Ok(format!("Verified {}", user.has_verified_email()))
 }
 
-fn app() -> Application {
+fn sqlite_app() -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_config(|config, _| {
@@ -133,6 +125,10 @@ fn app() -> Application {
             config.database.default = "app".into();
             config.database.add_connection("app", connection);
         })
+}
+
+fn app() -> Application {
+    sqlite_app()
         .with_services(|app| {
             app.instance(Updates::default());
         })
@@ -367,30 +363,15 @@ struct MemberLogin {
 }
 
 async fn member_login(auth: Auth<Member>, Valid(form): Valid<MemberLogin>) -> laravel::Result<String> {
-    let member = auth.attempt(&form.username, &form.password).await?;
+    let member = auth
+        .attempt(&form.username, &form.password)
+        .throttle(Limit::per_minute(1))
+        .await?;
 
     Ok(member.email)
 }
 
-#[tokio::test]
-async fn the_field_marked_username_finds_users_by_its_column() -> laravel::Result<()> {
-    let app = Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_config(|config, _| {
-            let mut connection = ConnectionConfig::new("sqlite::memory:");
-            connection.max_connections = 1;
-            config.database.default = "app".into();
-            config.database.add_connection("app", connection);
-        })
-        .with_auth(|auth, _| {
-            auth.session::<model::Users<Member>>();
-        })
-        .with_routing(|routing, _| {
-            routing.web(|route| {
-                route.post("/login", member_login);
-            });
-        })
-        .create();
+async fn seed_member(app: &Application) -> laravel::Result<()> {
     app.scope(async || {
         laravel::db::default_connection()?
             .schema()
@@ -408,19 +389,150 @@ async fn the_field_marked_username_finds_users_by_its_column() -> laravel::Resul
             password: "secret-password",
         })
         .await?;
-        Ok::<_, laravel::Error>(())
+        Ok(())
     })
-    .await?;
+    .await
+}
+
+#[tokio::test]
+async fn the_field_marked_username_finds_users_by_its_column() -> laravel::Result<()> {
+    let app = sqlite_app()
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<Member>>();
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.post("/login", member_login);
+            });
+        })
+        .create();
+    seed_member(&app).await?;
 
     app.post("/login")
         .form(json!({ "username": "taylor", "password": "secret-password" }))
         .await
         .assert_ok()
         .assert_see("taylor@laravel.com");
+
+    app.freeze_time();
     app.post("/login")
         .form(json!({ "username": "taylor@laravel.com", "password": "secret-password" }))
         .await
         .assert_invalid_messages(&[("username", "These credentials do not match our records.")]);
+    app.post("/login")
+        .form(json!({ "username": "taylor@laravel.com", "password": "secret-password" }))
+        .await
+        .assert_invalid_messages(&[("username", "Too many login attempts. Please try again in 60 seconds.")]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn password_resets_find_username_models_by_email() -> laravel::Result<()> {
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct Forgot {
+        #[validate(required)]
+        email: String,
+    }
+
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct Reset {
+        #[validate(required)]
+        email: String,
+        #[validate(required)]
+        token: String,
+        #[validate(required)]
+        password: Password,
+    }
+
+    let token_slot = std::sync::Arc::new(Mutex::new(String::new()));
+    let captured = std::sync::Arc::clone(&token_slot);
+    let app = sqlite_app()
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<Member>>();
+        })
+        .with_routing(move |routing, _| {
+            let captured = std::sync::Arc::clone(&captured);
+            routing.web(move |route| {
+                route.post("/login", member_login);
+                route.post(
+                    "/forgot",
+                    move |passwords: Passwords<Member>, Valid(form): Valid<Forgot>| {
+                        let captured = std::sync::Arc::clone(&captured);
+                        async move {
+                            passwords
+                                .send_reset_link_with(&form.email, async |_, token| {
+                                    *captured.lock().unwrap() = token;
+                                    Ok(())
+                                })
+                                .await?;
+                            Ok::<_, laravel::Error>("sent")
+                        }
+                    },
+                );
+                route.post(
+                    "/reset",
+                    |passwords: Passwords<Member>, Valid(form): Valid<Reset>| async move {
+                        let member = passwords.reset(&form.email, &form.token, &form.password).await?;
+                        Ok::<_, laravel::Error>(member.username)
+                    },
+                );
+            });
+        })
+        .create();
+    seed_member(&app).await?;
+
+    app.post("/forgot")
+        .form(json!({ "email": "taylor@laravel.com" }))
+        .await
+        .assert_ok();
+    let token = token_slot.lock().unwrap().clone();
+    assert!(!token.is_empty());
+
+    app.post("/reset")
+        .form(json!({
+            "email": "taylor@laravel.com",
+            "token": token,
+            "password": "new-secret-password",
+        }))
+        .await
+        .assert_ok()
+        .assert_see("taylor");
+
+    app.post("/login")
+        .form(json!({ "username": "taylor", "password": "new-secret-password" }))
+        .await
+        .assert_ok()
+        .assert_see("taylor@laravel.com");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn custom_username_provider_without_find_by_email_fails_loudly() -> laravel::Result<()> {
+    let app = sqlite_app()
+        .with_services(|app| {
+            app.instance(Members);
+        })
+        .with_auth(|auth, _| {
+            auth.session::<Members>();
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.post("/forgot", |passwords: Passwords<Member>| async move {
+                    passwords
+                        .send_reset_link_with("taylor@laravel.com", async |_, _| Ok(()))
+                        .await?;
+                    Ok::<_, laravel::Error>("sent")
+                });
+            });
+        })
+        .create();
+    seed_member(&app).await?;
+
+    app.post("/forgot").await.assert_server_error();
 
     Ok(())
 }
@@ -464,14 +576,7 @@ async fn me(member: Authenticated<Member>) -> String {
 
 #[tokio::test]
 async fn remember_tokens_stored_with_update_log_users_back_in() -> laravel::Result<()> {
-    let app = Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_config(|config, _| {
-            let mut connection = ConnectionConfig::new("sqlite::memory:");
-            connection.max_connections = 1;
-            config.database.default = "app".into();
-            config.database.add_connection("app", connection);
-        })
+    let app = sqlite_app()
         .with_services(|app| {
             app.instance(Members);
         })
@@ -487,26 +592,7 @@ async fn remember_tokens_stored_with_update_log_users_back_in() -> laravel::Resu
             });
         })
         .create();
-    app.scope(async || {
-        laravel::db::default_connection()?
-            .schema()
-            .create("members", |table| {
-                table.id();
-                table.string("user_name");
-                table.string("email");
-                table.string("password");
-                table.remember_token();
-            })
-            .await?;
-        create!(Member {
-            username: "taylor",
-            email: "taylor@laravel.com",
-            password: "secret-password",
-        })
-        .await?;
-        Ok::<_, laravel::Error>(())
-    })
-    .await?;
+    seed_member(&app).await?;
 
     let response = app
         .post("/login")
@@ -561,14 +647,7 @@ async fn account_login(auth: Auth<Account>, Valid(form): Valid<Login>) -> larave
 
 #[tokio::test]
 async fn unique_skips_the_users_row_by_the_models_key_column() -> laravel::Result<()> {
-    let app = Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_config(|config, _| {
-            let mut connection = ConnectionConfig::new("sqlite::memory:");
-            connection.max_connections = 1;
-            config.database.default = "app".into();
-            config.database.add_connection("app", connection);
-        })
+    let app = sqlite_app()
         .with_auth(|auth, _| {
             auth.session::<model::Users<Account>>();
         })

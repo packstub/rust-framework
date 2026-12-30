@@ -244,25 +244,23 @@ async fn semantic_and_hybrid_searches_rank_by_meaning(app: Application, batches:
             "How I make carbonara"
         );
 
-        let hybrid =
-            async |query: laravel::search::Query<Memo>| Ok::<_, laravel::Error>(titles(&query.get().await?).join(", "));
-        // The text matches only the spaghetti's body, and both rankings place it.
+        // The text matches only the spaghetti's body, and both rankings place it...
         assert_eq!(
-            hybrid(Memo::search("pasta").hybrid()).await?,
+            search(Memo::search("pasta").hybrid()).await?,
             "Spaghetti for dessert, How I make carbonara"
         );
-        // Each is first in one ranking and second in the other, so the newest key wins the tie. The
-        // carbonara is only 0.5 similar to `dessert`, so it comes last.
+        // Each is first in one ranking and second in the other, so the newest key wins the tie. The...
+        // carbonara is only 0.5 similar to `dessert`, so it comes last...
         assert_eq!(
-            hybrid(Memo::search("dessert").hybrid()).await?,
+            search(Memo::search("dessert").hybrid()).await?,
             "Spaghetti for dessert, Chocolate cake, How I make carbonara"
         );
         assert_eq!(
-            hybrid(Memo::search("dessert").hybrid().weights(1.0, 2.0)).await?,
+            search(Memo::search("dessert").hybrid().weights(1.0, 2.0)).await?,
             "Chocolate cake, Spaghetti for dessert, How I make carbonara"
         );
         assert_eq!(
-            hybrid(
+            search(
                 Memo::search("dessert")
                     .hybrid()
                     .when_some(Some(2.0), |search, semantic| search.weights(1.0, semantic))
@@ -271,11 +269,11 @@ async fn semantic_and_hybrid_searches_rank_by_meaning(app: Application, batches:
             "Chocolate cake, Spaghetti for dessert, How I make carbonara"
         );
         assert_eq!(
-            hybrid(Memo::search("dessert").hybrid().weights(2.0, 1.0)).await?,
+            search(Memo::search("dessert").hybrid().weights(2.0, 1.0)).await?,
             "Spaghetti for dessert, Chocolate cake, How I make carbonara"
         );
         assert_eq!(
-            hybrid(Memo::search("pasta").hybrid().limit(1)).await?,
+            search(Memo::search("pasta").hybrid().limit(1)).await?,
             "Spaghetti for dessert"
         );
         assert_eq!(Memo::search("pasta").hybrid().keys().await?, [notes[2].id, notes[0].id]);
@@ -330,13 +328,13 @@ async fn semantic_and_hybrid_searches_rank_by_meaning(app: Application, batches:
         assert_eq!(taken(&batches), [["Chocolate carbonara\n\nGuanciale and eggs."]]);
         assert_eq!(stored(carbonara.id).await?, Some(vec![1.0, 1.0, 0.0, 1.0].into()));
 
-        // Blank text asks the embedder for nothing, and clears the stored embedding, so a
-        // semantic search no longer finds the memo.
+        // Blank text asks the embedder for nothing, and clears the stored embedding, so a...
+        // semantic search no longer finds the memo...
         update!(carbonara { title: " ", body: "" }).await?;
         assert!(taken(&batches).is_empty());
         assert_eq!(stored(carbonara.id).await?, None);
 
-        // A muted write keeps the stored embedding; `search::sync` embeds the rows it's given.
+        // A muted write keeps the stored embedding; `search::sync` embeds the rows it's given...
         let mut cake = notes[1].clone();
         search::without_syncing(async || update!(cake { title: "Travel cake" }).await).await?;
         assert_eq!(stored(cake.id).await?, Some(vec![0.0, 4.0, 0.0, 1.0].into()));
@@ -353,7 +351,7 @@ async fn semantic_and_hybrid_searches_rank_by_meaning(app: Application, batches:
     })
     .await?;
 
-    // An import embeds every row again, except the carbonara, whose text is blank.
+    // An import embeds every row again, except the carbonara, whose text is blank...
     app.command("search:import Memo")
         .await
         .assert_successful()
@@ -368,7 +366,7 @@ async fn semantic_and_hybrid_searches_rank_by_meaning(app: Application, batches:
 
         assert_eq!(taken(&batches), [["spaghetti"]], "the search embeds its terms");
 
-        // `needs_reindex` decides which updates sync, even when `embedding_input` returns `Some`.
+        // `needs_reindex` decides which updates sync, even when `embedding_input` returns `Some`...
         let mut titled = TitledMemo::find(notes[3].id).await?.expect("the memo exists");
         update!(titled {
             body: "A trip by train."
@@ -513,6 +511,7 @@ async fn the_discard_engine_never_calls_the_embedder() -> laravel::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "ai"))]
 #[tokio::test]
 async fn embedding_needs_an_embedder() -> laravel::Result<()> {
     let (app, _batches) = app(sqlite(), false);
@@ -531,9 +530,43 @@ async fn embedding_needs_an_embedder() -> laravel::Result<()> {
 
         assert_eq!(
             search::sync(&note).await.unwrap_err().to_string(),
-            "a sync of `Memo` needs embeddings, and the application has no embedder; register one with \
-             `app.search().embed_with(..)` that calls your embedding provider"
+            "a sync of `Memo` needs embeddings, and the application has no embedder; enable the `ai` feature on \
+             `laravel-rust` or register one with `app.search().embed_with(..)`"
         );
+
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(feature = "ai")]
+#[tokio::test]
+async fn embedding_falls_back_to_ai_sdk_with_model_dimensions() -> laravel::Result<()> {
+    let (app, _batches) = app(sqlite(), false);
+    app.scope(async || {
+        create_tables().await?;
+        let fake = laravel::ai::fake_embeddings();
+        let note = search::without_syncing(async || {
+            create!(Memo {
+                title: "Pasta",
+                body: "Carbonara",
+                category: "dinner",
+                views: 0,
+            })
+            .await
+        })
+        .await?;
+
+        let err = search::sync(&note).await.unwrap_err();
+        assert!(
+            err.to_string().contains("vectors run only on PostgreSQL"),
+            "unexpected error: {err}"
+        );
+
+        fake.assert_generated(|req| {
+            req.contains("Pasta") && req.dimensions == Some(4) && req.purpose == laravel::ai::EmbeddingPurpose::Document
+        });
+        fake.assert_generated_times(1);
 
         Ok(())
     })

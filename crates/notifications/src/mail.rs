@@ -13,6 +13,7 @@ mod recipients;
 pub mod resend;
 #[cfg(feature = "ses")]
 mod ses;
+mod subject;
 mod text;
 mod transport;
 
@@ -29,14 +30,16 @@ pub use self::address::{Address, Recipients};
 pub use self::attachment::Attachment;
 #[doc(hidden)]
 pub use self::drivers::Factories;
-pub use self::drivers::{Drivers, MailerDefinition};
+pub use self::drivers::{Drivers, DriversInternals, MailerDefinition};
 pub use self::email::{Email, SentMessage, TransportOption};
 pub use self::fake::{MailFake, QueuedEmail, SentEmail, fake};
 pub use self::message::{Body, Mailable, Message};
 
 pub(crate) use self::fake::Built;
 pub use self::pending::{PendingMail, PendingQueue, PendingSend};
-pub(crate) use self::pending::{Rendered, queue_placement};
+pub(crate) use self::pending::{Rendered, queue_placement, queue_retries};
+#[doc(hidden)]
+pub use self::subject::__subject;
 pub use self::transport::Transport;
 /// Derive [`Mailable`] for a struct whose fields are its view's data.
 ///
@@ -72,7 +75,8 @@ pub use self::transport::Transport;
 /// | --- | --- | --- |
 /// | `view = "mail.shipped"` | The view | `mail.` and the struct's name in kebab case |
 /// | `text = "mail.shipped-text"` | A view for the text body. Without `view`, the message has no HTML body | Text generated from the view |
-/// | `subject = "Order #{order_id}"` | The subject. Each `{field}` placeholder shows that field with `Display`, and accepts format specs such as `{total:.2}`. It names a field of the struct itself, not a path such as `{order.id}` | The struct's name as words, such as `Order Shipped` |
+/// | `subject = "Order #{order_id}"` | The subject. Each `{field}` placeholder shows that field with `Display`, and accepts format specs such as `{total:.2}`. It names a field of the struct itself, not a path such as `{order.id}`. A translation's key is the subject as written, with its placeholders | The struct's name as words, such as `Order Shipped` |
+/// | `subject = Self::subject` | The subject, from a function that takes `&self` and returns a `String` or `&str`. It runs in the email's language, so it may translate the subject itself | |
 ///
 /// These options go on a field:
 ///
@@ -122,6 +126,24 @@ pub fn to(recipients: impl Recipients) -> PendingMail {
 /// ```
 pub fn mailer(name: impl Into<String>) -> PendingMail {
     PendingMail::new().mailer(name)
+}
+
+/// Start an email in this language, for a mailable that sets its own recipients.
+///
+/// It works as [`PendingMail::locale`] does.
+///
+/// ```no_run
+/// use laravel::mail::{self, Message};
+/// use laravel::view::{data, view};
+///
+/// # async fn example() -> laravel::Result<()> {
+/// let message = Message::new().to("taylor@laravel.com").view(view("mail.welcome", data! {}));
+///
+/// mail::locale("es").queue(message).await?;
+/// # Ok(()) }
+/// ```
+pub fn locale(locale: impl Into<String>) -> PendingMail {
+    PendingMail::new().locale(locale)
 }
 
 /// Send a mailable that sets its own recipients now, and wait for the provider.
@@ -190,7 +212,7 @@ pub fn render<M: Mailable>(mailable: M) -> Result<Email> {
     pending::render(&context, &mailable, message::Envelope::default())
 }
 
-/// Reject text that would break a header onto another line...
+/// Reject text that would break a header onto another line.
 fn check_line(value: &str, what: &str) -> Result<()> {
     if value.chars().any(|c| c.is_control() && c != '\t') {
         return Err(crate::error::fail(format!(
@@ -202,7 +224,7 @@ fn check_line(value: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Accept only the characters that both Resend and SES allow in tag names and values...
+/// Accept only the characters that both Resend and SES allow in tag names and values.
 fn check_token(value: &str, what: &str) -> Result<()> {
     let valid = !value.is_empty()
         && value.len() <= 256

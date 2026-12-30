@@ -139,12 +139,6 @@ impl OriginPattern {
         }
     }
 
-    #[doc(hidden)]
-    pub fn wildcard(origin: &str) -> Self {
-        let pattern = regex::escape(origin).replace(r"\*", ".*");
-        Self::new(&pattern)
-    }
-
     /// Returns whether the whole origin matches the pattern.
     #[must_use]
     pub fn matches(&self, origin: &str) -> bool {
@@ -184,15 +178,6 @@ mod tests {
         assert!(pattern.matches("https://app.example.com"));
         assert!(!pattern.matches("https://example.com.attacker.dev"));
         assert!(!pattern.matches("http://example.com"));
-    }
-
-    #[test]
-    fn wildcards_match_anything_else_exactly() {
-        let wildcard = OriginPattern::wildcard("https://*.example.com");
-
-        assert!(wildcard.matches("https://app.example.com"));
-        assert!(!wildcard.matches("https://appxexample.com"));
-        assert!(!wildcard.matches("https://app.example.com.attacker.dev"));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use laravel::config::Env;
 
 #[test]
 fn the_logger_exports_to_the_configured_otlp_endpoint() {
-    // SAFETY: nothing else runs yet, since this binary has one test and it hasn't started a thread.
+    // SAFETY: nothing else runs yet, since this binary has one test and it hasn't started a thread...
     unsafe {
         std::env::set_var("OTEL_SERVICE_NAME", "process-service");
         std::env::set_var("OTEL_RESOURCE_ATTRIBUTES", "process.only=leaked");

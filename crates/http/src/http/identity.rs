@@ -33,12 +33,9 @@ pub(crate) async fn check_password(request: &Request, password: &Password) -> Re
 }
 
 async fn identify(request: &Request) -> Result<Arc<dyn Identify>> {
-    let services = if let Some(services) = request.extension::<Services>() {
-        services.clone()
-    } else if let Some(context) = crate::context::Context::current() {
-        crate::context::Internals::services(&context).clone()
-    } else {
-        return Err(crate::error::fail("authentication needs the application's services"));
-    };
+    let services: Services = crate::context::from_request_or_context(&request.parts().extensions, |context| {
+        crate::context::Internals::services(context).clone()
+    })
+    .ok_or_else(|| crate::error::fail("authentication needs the application's services"))?;
     services.resolve::<dyn Identify>().await
 }

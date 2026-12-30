@@ -78,9 +78,12 @@ pub enum Plan {
     Pro,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, db::Json)]
+/// A JSON column that requests also fill and validate field by field.
+#[laravel::input]
+#[derive(Clone, Debug, PartialEq, Serialize, db::Json)]
 pub struct Address {
     city: String,
+    #[validate(min_length(2), max_length(2))]
     country: String,
 }
 
@@ -234,6 +237,90 @@ async fn create_table() -> laravel::Result<()> {
         .await?;
 
     Ok(())
+}
+
+#[tokio::test]
+async fn instance_update_applies_arithmetic_to_assigned_embedded_columns() -> laravel::Result<()> {
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, db::Embed)]
+    pub struct Dimensions {
+        pub width: i64,
+        pub height: i64,
+    }
+
+    #[model(table = "parcels")]
+    pub struct Parcel {
+        pub id: i64,
+        #[embed]
+        pub size: Dimensions,
+    }
+
+    #[derive(Fill)]
+    #[fills(Parcel)]
+    struct OptionalParcel {
+        size: laravel::validation::Sometimes<Dimensions>,
+    }
+
+    let app = Application::configure()
+        .replace_env(laravel::config::Env::from_iter([("DATABASE_URL", "sqlite::memory:")]))
+        .create();
+
+    app.scope(async || {
+        db::default_connection()?
+            .schema()
+            .create("parcels", |table| {
+                table.id();
+                table.big_integer("size_width");
+                table.big_integer("size_height");
+            })
+            .await?;
+
+        let mut parcel = create!(Parcel {
+            size: (Dimensions { width: 10, height: 11 })
+        })
+        .await?;
+        let mut stale = parcel.clone();
+
+        parcel
+            .update()
+            .size(Dimensions { width: 20, height: 30 })
+            .increment(Parcel::size.height, 5)
+            .await?;
+
+        assert_eq!(parcel.size, Dimensions { width: 20, height: 35 });
+        assert_eq!(parcel.fresh().await?.expect("the parcel").size, parcel.size);
+
+        parcel
+            .update()
+            .size(Dimensions { width: 25, height: 40 })
+            .decrement(Parcel::size.height, 3)
+            .await?;
+
+        assert_eq!(parcel.size, Dimensions { width: 25, height: 37 });
+        assert_eq!(parcel.fresh().await?.expect("the parcel").size, parcel.size);
+
+        // Without an explicit assignment, arithmetic stays database-relative...
+        stale.update().increment(Parcel::size.height, 2).await?;
+        assert_eq!(stale.size, Dimensions { width: 10, height: 13 });
+        assert_eq!(
+            parcel.fresh().await?.expect("the parcel").size,
+            Dimensions { width: 25, height: 39 }
+        );
+
+        let error = Parcel::create()
+            .fill(OptionalParcel {
+                size: laravel::validation::Sometimes::Missing,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "can't create a `Parcel` without `size_width` and `size_height`; the request left out the `Sometimes` \
+             field for `size_width` and `size_height`, so declare a field that a create needs without `Sometimes`"
+        );
+
+        Ok(())
+    })
+    .await
 }
 
 async fn columns_structs_write_each_column(app: Application) -> laravel::Result<()> {
@@ -636,6 +723,20 @@ async fn requests_validate_and_fill_columns_of_application_types(app: Applicatio
         .await
         .assert_unprocessable()
         .assert_json_path("errors", json!({ "email": ["The email field is invalid."] }));
+    app.post("/customers")
+        .json(json!({
+            "email": "abigail@laravel.com",
+            "balance": 0,
+            "locale": { "tag": "en_US" },
+            "plan": "free",
+            "address": { "city": "London", "country": "GBR" },
+        }))
+        .await
+        .assert_unprocessable()
+        .assert_json_path(
+            "errors",
+            json!({ "address.country": ["The address.country field must not be greater than 2 characters."] }),
+        );
 
     Ok(())
 }
@@ -671,8 +772,8 @@ async fn typed_columns_support_json_temporal_distinct_and_vector_helpers() -> la
         embedding: Option<db::Vector>,
     }
 
-    // Compile-time check that vector columns expose cosine_distance.
-    let _distance = SymDoc::embedding.cosine_distance(&[0.1, 0.2, 0.3]);
+    // SQLite doesn't execute vector distance, so verify the column helper compiles...
+    let _distance = SymDoc::embedding.cosine_distance([0.1, 0.2, 0.3]);
 
     let app = laravel::Application::configure()
         .replace_env(laravel::config::Env::from_iter([("DATABASE_URL", "sqlite::memory:")]))
@@ -761,7 +862,11 @@ async fn typed_columns_support_json_temporal_distinct_and_vector_helpers() -> la
             .await?;
         assert_eq!(by_date, vec!["Abigail"]);
 
-        let _time_expr = SymUser::created_at.time();
+        let by_time: Vec<String> = SymUser::query()
+            .filter(SymUser::created_at.time().eq("14:30:00"))
+            .pluck(SymUser::name)
+            .await?;
+        assert_eq!(by_time, vec!["Taylor"]);
 
         Ok(())
     })
@@ -812,7 +917,6 @@ async fn column_conditions_preserve_tenant_isolation_in_nested_groups(app: Appli
         let t3: laravel::time::Timestamp = "2025-12-31T23:00:00Z".parse()?;
 
         let seed = [
-            // Tenant 1 rows
             (
                 1,
                 "100% Alice",
@@ -857,7 +961,7 @@ async fn column_conditions_preserve_tenant_isolation_in_nested_groups(app: Appli
                 vec!["banned", "spam"],
                 t1,
             ),
-            // Tenant 2 "trap" rows matching every OR / negation branch — must NEVER leak into tenant 1 queries
+            // Tenant 2 rows match every OR and negation branch below to catch unparenthesized scopes...
             (
                 2,
                 "100% Eve",
@@ -908,8 +1012,6 @@ async fn column_conditions_preserve_tenant_isolation_in_nested_groups(app: Appli
                 .await?;
         }
 
-        // 1. Chained tenant filter followed by a wide OR group mixing multi-element json_contains,
-        //    nested JSON path is_null, is_distinct_from, and wildcard-escaped starts_with.
         let wide_or: Vec<String> = TenantUser::query()
             .filter(TenantUser::tenant_id.eq(1))
             .filter(
@@ -923,7 +1025,6 @@ async fn column_conditions_preserve_tenant_isolation_in_nested_groups(app: Appli
             .await?;
         assert_eq!(wide_or, vec!["100% Alice", "Bob_dev", "Carol_old"]);
 
-        // 2. Reversed order: OR group FIRST, tenant filter SECOND — ensures the first filter is parenthesized.
         let reversed: Vec<String> = TenantUser::query()
             .filter(
                 TenantUser::roles.json_contains(["admin", "editor"])
@@ -936,7 +1037,6 @@ async fn column_conditions_preserve_tenant_isolation_in_nested_groups(app: Appli
             .await?;
         assert_eq!(reversed, vec!["100% Alice", "Carol_old"]);
 
-        // 3. Negated compound group (De Morgan) + negated multi-element json_contains + negated starts_with.
         let negated: Vec<String> = TenantUser::query()
             .filter(TenantUser::tenant_id.eq(1))
             .filter(
@@ -948,8 +1048,6 @@ async fn column_conditions_preserve_tenant_isolation_in_nested_groups(app: Appli
             .await?;
         assert_eq!(negated, vec!["Bob_dev", "Carol_old"]);
 
-        // 4. Deeply nested alternating groups with temporal helpers, null-safe equality (!is_distinct_from),
-        //    json_has_key, json_length, and array-root path "[0]".
         let deeply_nested: Vec<String> = TenantUser::query()
             .filter(
                 TenantUser::tenant_id.eq(1)
@@ -968,7 +1066,6 @@ async fn column_conditions_preserve_tenant_isolation_in_nested_groups(app: Appli
             .await?;
         assert_eq!(deeply_nested, vec!["100% Alice", "Bob_dev", "Carol_old"]);
 
-        // 5. db::any / db::all with Option<Condition> (Some + None) and double negation !!is_distinct_from.
         let dynamic: Vec<String> = TenantUser::query()
             .filter(db::all([
                 Some(TenantUser::tenant_id.eq(1)),
@@ -990,7 +1087,6 @@ async fn column_conditions_preserve_tenant_isolation_in_nested_groups(app: Appli
             .await?;
         assert_eq!(dynamic, vec!["100% Alice", "Carol_old"]);
 
-        // 6. Multi-tenant DELETE with OR group first, tenant scope second — tenant 2 trap rows MUST remain untouched.
         let deleted = TenantUser::query()
             .filter(TenantUser::name.ends_with("_old") | TenantUser::roles.json_contains(["banned", "spam"]))
             .filter(TenantUser::tenant_id.eq(1))
@@ -1005,6 +1101,96 @@ async fn column_conditions_preserve_tenant_isolation_in_nested_groups(app: Appli
             .await?;
         assert_eq!(tenant2_remaining, vec!["100% Eve", "Mallory_dev", "Trent_old"]);
 
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn fill_structs_fill_json_columns_with_the_values_they_wrap() -> laravel::Result<()> {
+    use std::collections::BTreeMap;
+
+    #[model(table = "fill_json_kits")]
+    struct Kit {
+        id: i64,
+        tags: db::Json<Vec<String>>,
+        specs: db::Json<BTreeMap<String, String>>,
+        notes: Option<db::Json<Vec<String>>>,
+    }
+
+    // A form sends lists and maps as `Vec` and `BTreeMap`, which `each(..)` validates...
+    #[laravel::input(fills = Kit)]
+    #[validate(anyone)]
+    struct StoreKit {
+        #[validate(each(max_length(10)))]
+        tags: Vec<String>,
+        specs: BTreeMap<String, String>,
+        notes: Option<Vec<String>>,
+    }
+
+    let app = laravel::Application::configure()
+        .replace_env(laravel::config::Env::from_iter([("DATABASE_URL", "sqlite::memory:")]))
+        .create();
+
+    app.scope(async || -> laravel::Result<()> {
+        db::default_connection()?
+            .schema()
+            .create("fill_json_kits", |table| {
+                table.id();
+                table.json("tags");
+                table.json("specs");
+                table.json("notes").nullable();
+            })
+            .await?;
+
+        let input = StoreKit {
+            tags: vec!["rope".into(), "knot".into()],
+            specs: BTreeMap::from([("colour".to_owned(), "red".to_owned())]),
+            notes: Some(vec!["dry".into()]),
+        };
+        let kit = create!(Kit { ..input }).await?;
+        assert_eq!(kit.tags, db::Json(vec!["rope".to_owned(), "knot".to_owned()]));
+        assert_eq!(kit.specs.0.get("colour").map(String::as_str), Some("red"));
+        assert_eq!(kit.notes, Some(db::Json(vec!["dry".to_owned()])));
+
+        let mut kit = Kit::find(kit.id).await?.expect("the kit");
+        assert_eq!(kit.tags.0, ["rope", "knot"]);
+
+        kit.update()
+            .tags(vec!["chain".to_owned()])
+            .notes(vec!["wet".to_owned()])
+            .await?;
+        assert_eq!(kit.tags.0, ["chain"]);
+        assert_eq!(kit.notes, Some(db::Json(vec!["wet".to_owned()])));
+
+        let borrowed_tags = vec!["belay".to_owned()];
+        let borrowed_notes = Some(vec!["checked".to_owned()]);
+        kit.update().tags(&borrowed_tags).notes(&borrowed_tags).await?;
+        assert_eq!(kit.tags.0, ["belay"]);
+        assert_eq!(kit.notes, Some(db::Json(vec!["belay".to_owned()])));
+
+        kit.update().notes(borrowed_notes.as_ref()).await?;
+        assert_eq!(kit.notes, Some(db::Json(vec!["checked".to_owned()])));
+
+        kit.update().notes(None::<Vec<String>>).await?;
+        let kit = Kit::find(kit.id).await?.expect("the kit");
+        assert_eq!(kit.tags.0, ["belay"]);
+        assert_eq!(kit.notes, None);
+
+        let wrapped = db::Json(vec!["anchor".to_owned()]);
+        let mut kit = Kit::create()
+            .tags(db::Json(vec!["anchor".to_owned()]))
+            .specs(BTreeMap::new())
+            .notes(Some(&wrapped))
+            .await?;
+        assert_eq!(kit.tags.0, ["anchor"]);
+        assert_eq!(kit.notes, Some(db::Json(vec!["anchor".to_owned()])));
+
+        kit.update().tags(&wrapped).await?;
+        assert_eq!(kit.tags.0, ["anchor"]);
+
+        update!(kit { notes: None }).await?;
+        assert_eq!(kit.notes, None);
         Ok(())
     })
     .await

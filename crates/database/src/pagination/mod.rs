@@ -1,6 +1,5 @@
 //! Pagination. The `laravel::pagination` module of the `laravel-rust` package documents it.
 
-use std::borrow::Cow;
 #[cfg(feature = "database")]
 use std::fmt;
 #[cfg(feature = "database")]
@@ -63,6 +62,19 @@ pub struct SimplePaginator<T> {
 /// Databases take offsets and limits as signed 64-bit integers.
 #[cfg(feature = "database")]
 const MAX_ROWS: u64 = i64::MAX as u64;
+
+#[cfg(feature = "database")]
+fn limit_with_extra_row(per_page: u64) -> u64 {
+    per_page.saturating_add(1).min(MAX_ROWS)
+}
+
+#[cfg(feature = "database")]
+fn trim_page<T>(items: &mut Vec<T>, per_page: u64) -> bool {
+    let limit = usize::try_from(per_page).unwrap_or(usize::MAX);
+    let has_more = items.len() > limit;
+    items.truncate(limit);
+    has_more
+}
 
 /// Return the page that the current request asks for in its `page` query parameter, for building a
 /// [`Paginator`] yourself.
@@ -358,7 +370,7 @@ impl<T> Paginator<T> {
         let current = self.current_page();
         let mut links = vec![Link::Page {
             url: self.previous_page_url(),
-            label: Cow::Borrowed("&laquo; Previous"),
+            label: format!("&laquo; {}", crate::lang::translate("Previous")),
             page: (current > 1).then(|| current - 1),
             active: false,
         }];
@@ -368,14 +380,14 @@ impl<T> Paginator<T> {
             }
             links.extend(range.map(|page| Link::Page {
                 url: Some(self.url(page)),
-                label: Cow::Owned(page.to_string()),
+                label: page.to_string(),
                 page: Some(page),
                 active: page == current,
             }));
         }
         links.push(Link::Page {
             url: self.next_page_url(),
-            label: Cow::Borrowed("Next &raquo;"),
+            label: format!("{} &raquo;", crate::lang::translate("Next")),
             page: self.has_more_pages().then(|| current + 1),
             active: false,
         });
@@ -409,8 +421,7 @@ impl<T> SimplePaginator<T> {
     /// another page follows.
     #[cfg(feature = "database")]
     fn of(mut items: Vec<T>, pages: Pages) -> Self {
-        let has_more = items.len() as u64 > pages.per_page;
-        items.truncate(usize::try_from(pages.per_page).unwrap_or(usize::MAX));
+        let has_more = trim_page(&mut items, pages.per_page);
 
         Self { items, has_more, pages }
     }
@@ -502,7 +513,7 @@ impl<T> SimplePaginator<T> {
 enum Link {
     Page {
         url: Option<String>,
-        label: Cow<'static, str>,
+        label: String,
         page: Option<u64>,
         active: bool,
     },
@@ -759,10 +770,7 @@ where
         let pages = Pages::new(urls, requested.as_deref(), per_page);
         Box::pin(async move {
             // The page sets its own limit and offset, so the count leaves the query's out...
-            let mut counted = query.clone();
-            counted.select.limit = None;
-            counted.select.offset = None;
-            let total = counted.count().await?;
+            let total = query.clone().without_limit().without_offset().count().await?;
 
             let items = match pages.fetched_offset() {
                 Some(offset) if offset < total => {
@@ -795,7 +803,7 @@ where
             let Some(offset) = pages.fetched_offset() else {
                 return Ok(SimplePaginator::of(Vec::new(), pages));
             };
-            let limit = pages.per_page.saturating_add(1).min(MAX_ROWS);
+            let limit = limit_with_extra_row(pages.per_page);
             let items = fetch(query.offset(offset).limit(limit)).await?;
 
             Ok(SimplePaginator::of(items, pages))
@@ -838,7 +846,7 @@ where
         let pages = Pages::new(urls, requested.as_deref(), per_page);
         Box::pin(async move {
             let offset = pages.offset().min(MAX_ROWS);
-            let items = fetch(offset, pages.per_page.saturating_add(1).min(MAX_ROWS)).await?;
+            let items = fetch(offset, limit_with_extra_row(pages.per_page)).await?;
 
             Ok(SimplePaginator::of(items, pages))
         })

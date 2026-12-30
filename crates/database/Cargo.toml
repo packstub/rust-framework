@@ -17,10 +17,10 @@ name = "laravel"
 doc = false
 
 [features]
-database = ["dep:async-stream", "dep:sqlx", "dep:sqlx-core", "dep:fake", "dep:regex", "dep:tempfile", "laravel_core/database"]
-database-mysql = ["database", "dep:time", "sqlx/mysql", "laravel_core/database-mysql"]
-database-postgres = ["database", "dep:time", "sqlx/postgres", "laravel_core/database-postgres"]
-database-sqlite = ["database", "sqlx/sqlite", "laravel_core/database-sqlite"]
+database = ["dep:async-stream", "dep:fake", "dep:regex", "dep:tempfile", "laravel_core/database"]
+database-mysql = ["database", "dep:mysql_async", "laravel_core/database-mysql"]
+database-postgres = ["database", "dep:bytes", "dep:rustls", "dep:rustls-native-certs", "dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:tokio-rustls", "dep:webpki-roots", "laravel_core/database-postgres"]
+database-sqlite = ["database", "dep:rusqlite", "laravel_core/database-sqlite"]
 inertia = ["dep:inertia-laravel-rust", "laravel_core/inertia"]
 
 [dependencies]
@@ -31,6 +31,7 @@ anyhow.workspace = true
 async-stream = { workspace = true, optional = true }
 base64.workspace = true
 bigdecimal.workspace = true
+bytes = { workspace = true, optional = true }
 fake = { workspace = true, optional = true }
 futures-util.workspace = true
 getrandom.workspace = true
@@ -38,20 +39,25 @@ hex.workspace = true
 http.workspace = true
 inventory.workspace = true
 jiff.workspace = true
+mysql_async = { workspace = true, optional = true }
 percent-encoding.workspace = true
 regex = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded.workspace = true
-sqlx = { workspace = true, optional = true }
-sqlx-core = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
-time = { workspace = true, optional = true }
+tokio-postgres = { workspace = true, optional = true }
+tokio-postgres-rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 tracing.workspace = true
 url.workspace = true
 ulid.workspace = true
 uuid.workspace = true
+webpki-roots = { workspace = true, optional = true }
 
 # Native only, or with fewer features on wasm32 (Cloudflare Workers).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

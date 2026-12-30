@@ -37,7 +37,6 @@ jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-ulid.workspace = true
 uuid.workspace = true
 
 # crates.io's verification and docs.rs build this crate alone, so they need a driver too. `scripts/release` passes these

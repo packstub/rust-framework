@@ -19,7 +19,6 @@ impl States {
 
 #[derive(Debug, Default)]
 pub struct RoutingState {
-    #[doc(hidden)]
     pub modified: AtomicBool,
     pub force_write: AtomicBool,
     pub(crate) transactions: AtomicUsize,

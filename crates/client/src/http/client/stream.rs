@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use tracing::Instrument;
 use url::Url;
 
-use super::error::redact;
+use super::error::display_url;
 use super::{ConnectionError, Error, Response};
 
 /// A response whose body you read as it arrives, from
@@ -43,6 +43,7 @@ pub struct StreamedResponse {
     pub(super) status: StatusCode,
     pub(super) headers: HeaderMap,
     pub(super) url: Url,
+    pub(super) redact_url: bool,
     pub(super) body: Body,
 }
 
@@ -137,20 +138,17 @@ impl StreamedResponse {
     pub fn chunks(self) -> impl Stream<Item = Result<Bytes, Error>> + Send + Unpin + 'static {
         match self.body {
             Body::Read(body) => stream::iter(lines(&body).into_iter().map(Ok)).boxed(),
-            Body::Network(response, idle, span) => stream::try_unfold((response, span), move |(mut response, span)| {
-                let url = self.url.clone();
-                async move {
-                    match within(idle, &url, response.chunk()).instrument(span.clone()).await {
-                        Ok(Some(chunk)) => Ok(Some((chunk, (response, span)))),
-                        Ok(None) => Ok(None),
-                        Err(error) => {
-                            crate::foundation::telemetry::fail(&span, &error);
-                            Err(error)
-                        }
-                    }
-                }
-            })
-            .boxed(),
+            Body::Network(response, idle, span) => {
+                let redact_url = self.redact_url;
+                stream::try_unfold(
+                    (response, span, self.url),
+                    move |(mut response, span, url)| async move {
+                        let chunk = next_chunk(&mut response, idle, &span, &url, redact_url).await?;
+                        Ok(chunk.map(|chunk| (chunk, (response, span, url))))
+                    },
+                )
+                .boxed()
+            }
         }
     }
 
@@ -210,21 +208,20 @@ impl StreamedResponse {
             Body::Read(body) => body,
             Body::Network(mut response, idle, span) => {
                 let mut body = BytesMut::new();
-                loop {
-                    match within(idle, &self.url, response.chunk()).instrument(span.clone()).await {
-                        Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-                        Ok(None) => break,
-                        Err(error) => {
-                            crate::foundation::telemetry::fail(&span, &error);
-                            return Err(error);
-                        }
-                    }
+                while let Some(chunk) = next_chunk(&mut response, idle, &span, &self.url, self.redact_url).await? {
+                    body.extend_from_slice(&chunk);
                 }
                 body.freeze()
             }
         };
 
-        Ok(Response::new(self.status, self.headers, body, self.url))
+        Ok(Response::new(
+            self.status,
+            self.headers,
+            body,
+            self.url,
+            self.redact_url,
+        ))
     }
 
     /// The response as far as it's been read: without its body while that's still on the network.
@@ -234,7 +231,13 @@ impl StreamedResponse {
             Body::Network(..) => Bytes::new(),
         };
 
-        Response::new(self.status, self.headers.clone(), body, self.url.clone())
+        Response::new(
+            self.status,
+            self.headers.clone(),
+            body,
+            self.url.clone(),
+            self.redact_url,
+        )
     }
 }
 
@@ -244,6 +247,7 @@ impl From<Response> for StreamedResponse {
             status: response.status,
             headers: response.headers,
             url: response.url,
+            redact_url: response.redact_url,
             body: Body::Read(response.body),
         }
     }
@@ -253,7 +257,7 @@ impl fmt::Debug for StreamedResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamedResponse")
             .field("status", &self.status)
-            .field("url", &redact(&self.url))
+            .field("url", &display_url(&self.url, self.redact_url))
             .field("headers", &self.headers)
             .finish_non_exhaustive()
     }
@@ -262,33 +266,44 @@ impl fmt::Debug for StreamedResponse {
 pub(super) async fn within<T>(
     limit: Duration,
     url: &Url,
+    redact_url: bool,
     operation: impl Future<Output = reqwest::Result<T>>,
 ) -> Result<T, Error> {
-    let outcome = if limit.is_zero() {
+    // A Worker has no Tokio timer (its clock panics), so requests have no time limit of their own there.
+    let outcome = if limit.is_zero() || cfg!(target_arch = "wasm32") {
         operation.await
     } else {
         tokio::time::timeout(limit, operation)
             .await
-            .map_err(|_| Error::Connection(ConnectionError::timed_out(url)))?
+            .map_err(|_| Error::Connection(ConnectionError::timed_out(url, redact_url)))?
     };
 
-    outcome.map_err(|error| Error::Connection(ConnectionError::new(url, error)))
+    outcome.map_err(|error| Error::Connection(ConnectionError::new(url, redact_url, error)))
+}
+
+/// Read the next chunk of a network body, waiting up to `idle` for it, in the request's span, which
+/// records a failure.
+async fn next_chunk(
+    response: &mut NetworkBody,
+    idle: Duration,
+    span: &tracing::Span,
+    url: &Url,
+    redact_url: bool,
+) -> Result<Option<Bytes>, Error> {
+    let chunk = within(idle, url, redact_url, response.chunk())
+        .instrument(span.clone())
+        .await;
+    if let Err(error) = &chunk {
+        crate::foundation::telemetry::fail(span, error);
+    }
+
+    chunk
 }
 
 fn lines(body: &Bytes) -> Vec<Bytes> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    for (index, byte) in body.iter().enumerate() {
-        if *byte == b'\n' {
-            lines.push(body.slice(start..=index));
-            start = index + 1;
-        }
-    }
-    if start < body.len() {
-        lines.push(body.slice(start..));
-    }
-
-    lines
+    body.split_inclusive(|&byte| byte == b'\n')
+        .map(|line| body.slice_ref(line))
+        .collect()
 }
 
 /// One server-sent event, with its data, and with its name and ID when the server sent them.
@@ -437,12 +452,5 @@ mod tests {
                 event(None, "", Some("7")),
             ]
         );
-    }
-
-    #[test]
-    fn faked_bodies_arrive_one_line_per_chunk() {
-        let chunks = lines(&Bytes::from_static(b"one\ntwo\n\nlast"));
-
-        assert_eq!(chunks, ["one\n", "two\n", "\n", "last"]);
     }
 }

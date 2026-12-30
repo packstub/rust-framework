@@ -79,6 +79,20 @@ fn app(reported: Arc<Mutex<Vec<String>>>) -> WithDir {
                     });
                     Sse::new(events)
                 });
+                route.get("/channel", || async {
+                    EventStream::channel(async |sse| {
+                        let rendered = view("tasks", data! { task => "Channel" }).fragment("row").render()?;
+                        sse.send(Event::new("task", rendered)).await?;
+                        sse.send(Json(json!({ "step": 2 }))).await?;
+                        Ok(())
+                    })
+                });
+                route.get("/channel-error", || async {
+                    EventStream::channel(async |sse| {
+                        sse.send("first").await?;
+                        Err(laravel::abort_with(500, "stream exploded"))
+                    })
+                });
             });
         })
         .with_errors(move |errors, _| {
@@ -87,6 +101,13 @@ fn app(reported: Arc<Mutex<Vec<String>>>) -> WithDir {
         .create();
 
     WithDir::new(app, root)
+}
+
+fn get(uri: &str) -> http::Request<laravel::axum::body::Body> {
+    http::Request::get(uri)
+        .header("host", "localhost")
+        .body(laravel::axum::body::Body::empty())
+        .unwrap()
 }
 
 #[tokio::test]
@@ -112,7 +133,7 @@ async fn event_streams_send_named_events_with_rendered_views() {
 }
 
 #[tokio::test]
-async fn data_without_a_name_is_an_update_as_in_php_laravel() {
+async fn data_without_a_name_is_an_update() {
     assert_eq!(
         app(Arc::default()).get("/updates").await.text(),
         concat!(
@@ -161,38 +182,8 @@ async fn streamed_bodies_are_read_in_the_request_context() {
 
 #[tokio::test]
 async fn event_stream_channels_support_question_mark_context_and_stop_without_end_event_on_error() {
-    let reported = Arc::new(Mutex::new(Vec::<String>::new()));
-    let root = root();
-    let app = Application::configure()
-        .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
-        .with_config(|config, _| {
-            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
-        })
-        .with_routing(|routing, _| {
-            routing.web(|route: &mut Router| {
-                route.get("/channel", || async {
-                    EventStream::channel(async |sse| {
-                        let rendered = view("tasks", data! { task => "Channel" }).fragment("row").render()?;
-                        sse.send(Event::new("task", rendered)).await?;
-                        sse.send(Json(json!({ "step": 2 }))).await?;
-                        Ok(())
-                    })
-                });
-                route.get("/channel-error", || async {
-                    EventStream::channel(async |sse| {
-                        sse.send("first").await?;
-                        Err(laravel::abort_with(500, "stream exploded"))
-                    })
-                });
-            });
-        })
-        .with_errors({
-            let reported = Arc::clone(&reported);
-            move |errors, _| {
-                errors.report_all(move |error| reported.lock().unwrap().push(error.to_string()));
-            }
-        })
-        .create();
+    let reported = Arc::default();
+    let app = app(Arc::clone(&reported));
 
     let ok = app.get("/channel").await;
     ok.assert_ok()
@@ -213,4 +204,116 @@ async fn event_stream_channels_support_question_mark_context_and_stop_without_en
     let reported = reported.lock().unwrap();
     assert_eq!(reported.len(), 1, "{reported:?}");
     assert!(reported[0].contains("stream exploded"), "{reported:?}");
+}
+
+#[tokio::test]
+async fn event_stream_channels_stop_their_producer_when_the_client_disconnects() {
+    use tower::ServiceExt as _;
+
+    let reported = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (orders, _) = tokio::sync::broadcast::channel::<String>(16);
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+        })
+        .with_routing({
+            let orders = orders.clone();
+            move |routing, _| {
+                routing.web(|route: &mut Router| {
+                    route.get("/orders", move || {
+                        let mut placed = orders.subscribe();
+                        async move {
+                            EventStream::channel(async move |sse| {
+                                sse.send("listening").await?;
+                                while let Ok(order) = placed.recv().await {
+                                    sse.send(order).await?;
+                                }
+                                Ok(())
+                            })
+                        }
+                    });
+                });
+            }
+        })
+        .with_errors({
+            let reported = Arc::clone(&reported);
+            move |errors, _| {
+                errors.report_all(move |error| reported.lock().unwrap().push(error.to_string()));
+            }
+        })
+        .create();
+
+    for _ in 0..3 {
+        let response = app.clone().into_router().oneshot(get("/orders")).await.unwrap();
+        let mut body = response.into_body().into_data_stream();
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(&first[..], b"event: update\ndata: listening\n\n");
+        drop(body);
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while orders.receiver_count() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} producers still wait for an order", orders.receiver_count()));
+    assert!(reported.lock().unwrap().is_empty(), "a client leaving isn't a failure");
+}
+
+#[tokio::test]
+async fn event_stream_sender_closed_notifies_background_work_on_disconnect() {
+    use tower::ServiceExt as _;
+
+    let reported = Arc::new(Mutex::new(Vec::<String>::new()));
+    let finished = Arc::new(tokio::sync::Notify::new());
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+        })
+        .with_routing({
+            let finished = Arc::clone(&finished);
+            move |routing, _| {
+                routing.web(|route: &mut Router| {
+                    route.get("/chat", move || {
+                        let finished = Arc::clone(&finished);
+                        async move {
+                            EventStream::channel(async move |sse| {
+                                laravel::task::background(async move {
+                                    sse.send("started").await?;
+                                    tokio::select! {
+                                        biased;
+                                        () = sse.closed() => {}
+                                        () = std::future::pending::<()>() => {}
+                                    }
+                                    tokio::task::yield_now().await;
+                                    finished.notify_one();
+                                    Ok(())
+                                })
+                            })
+                        }
+                    });
+                });
+            }
+        })
+        .with_errors({
+            let reported = Arc::clone(&reported);
+            move |errors, _| {
+                errors.report_all(move |error| reported.lock().unwrap().push(error.to_string()));
+            }
+        })
+        .create();
+
+    let response = app.into_router().oneshot(get("/chat")).await.unwrap();
+    let mut body = response.into_body().into_data_stream();
+    let first = body.next().await.unwrap().unwrap();
+    assert_eq!(&first[..], b"event: update\ndata: started\n\n");
+    drop(body);
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), finished.notified())
+        .await
+        .expect("background task sees closed() and finishes async cleanup");
+    assert!(reported.lock().unwrap().is_empty(), "a client leaving isn't a failure");
 }

@@ -209,11 +209,9 @@ impl DatabaseStore {
     /// Returns a store that reads `DB_WORKFLOW_CONNECTION`. When the variable isn't set, the store
     /// uses the default connection.
     pub fn from_env(env: &Env) -> Self {
-        let store = Self::new();
-
         Self {
-            connection: env.get("DB_WORKFLOW_CONNECTION").or(store.connection),
-            ..store
+            connection: env.get("DB_WORKFLOW_CONNECTION"),
+            ..Self::new()
         }
     }
 

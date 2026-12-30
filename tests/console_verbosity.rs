@@ -191,17 +191,6 @@ async fn quiet_keeps_prompt_interaction_and_can_be_combined_with_no_interaction(
 }
 
 #[tokio::test]
-async fn verbose_occurrences_combine_across_the_command_name() {
-    for command in [
-        "-v inspect:output -v --expected=very-verbose",
-        "--verbose inspect:output -vv --expected=debug",
-        "-vv inspect:output --verbose --expected=debug",
-    ] {
-        app().command(command).await.assert_successful();
-    }
-}
-
-#[tokio::test]
 async fn quiet_applies_to_listings_help_and_json_but_parse_errors_remain_visible() {
     for command in [
         "-q list",

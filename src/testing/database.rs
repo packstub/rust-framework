@@ -7,9 +7,9 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::Application;
+use crate::db::AssertSqlSafe;
 use crate::db::identifier::{is_identifier_path, quote};
-use crate::db::sqlx::AssertSqlSafe;
-use crate::db::{AnyConnection, DatabaseManager, Driver};
+use crate::db::{Connection, DatabaseManager, Driver};
 use crate::model::Model;
 use crate::numeric::Decimal;
 
@@ -210,7 +210,6 @@ impl DatabaseAssertion {
         }
     }
 
-    /// An assertion on the row of `model`, found by its key.
     #[track_caller]
     fn of_model<M: Model>(
         application: &Application,
@@ -219,11 +218,10 @@ impl DatabaseAssertion {
     ) -> Self {
         let key = serde_json::to_value(M::META.key.get(model)).expect("a model's key serializes");
         let columns = Map::from_iter([(M::META.key.name().to_owned(), key)]);
-        let assertion = Self::new(application, M::META.table, expectation(columns));
-        match connection_of(model) {
-            Some(connection) => assertion.connection(connection),
-            None => assertion,
-        }
+        let mut assertion = Self::new(application, M::META.table, expectation(columns));
+        // Read the connection the model came from, or else its `#[model]` connection, matching model writes...
+        assertion.connection = model.__connection().name().or(M::META.connection).map(str::to_owned);
+        assertion
     }
 
     /// Read the table from the named connection instead of the default one.
@@ -257,7 +255,7 @@ impl DatabaseAssertion {
             }
             Expectation::Has(columns) => {
                 let mut found = self.rows(&connection, columns).await;
-                if !found.iter().any(|row| matching(row, columns) == columns.len()) {
+                if !found.iter().any(|row| matches_all(row, columns)) {
                     found.sort_by_key(|row| std::cmp::Reverse(matching(row, columns)));
                     self.fail(format_args!(
                         "expected {} to have a row matching {}, but {}",
@@ -269,10 +267,7 @@ impl DatabaseAssertion {
             }
             Expectation::Missing(columns) => {
                 let found = self.rows(&connection, columns).await;
-                let matches = found
-                    .iter()
-                    .filter(|row| matching(row, columns) == columns.len())
-                    .count();
+                let matches = found.iter().filter(|row| matches_all(row, columns)).count();
                 if matches > 0 {
                     self.fail(format_args!(
                         "expected {} to have no row matching {}, but it has {} matching",
@@ -285,7 +280,7 @@ impl DatabaseAssertion {
         }
     }
 
-    async fn count(&self, connection: &AnyConnection) -> u64 {
+    async fn count(&self, connection: &Connection) -> u64 {
         connection
             .table(self.table.as_str())
             .use_write_connection()
@@ -294,20 +289,21 @@ impl DatabaseAssertion {
             .unwrap_or_else(|error| self.unreadable(&error))
     }
 
-    async fn rows(&self, connection: &AnyConnection, columns: &Map<String, Value>) -> Vec<Row> {
+    async fn rows(&self, connection: &Connection, columns: &Map<String, Value>) -> Vec<Row> {
         // The builder can't cast a column to text, so this select stays SQL...
         let driver = connection.driver();
         let text = match driver {
             Driver::MySql | Driver::MariaDb => "CHAR",
             _ => "TEXT",
         };
-        let selected = match columns.is_empty() {
-            true => "1".to_owned(),
-            false => columns
+        let selected = if columns.is_empty() {
+            "1".to_owned()
+        } else {
+            columns
                 .keys()
                 .map(|column| format!("CAST({} AS {text})", quote(driver, column)))
                 .collect::<Vec<_>>()
-                .join(", "),
+                .join(", ")
         };
         let sql = format!("SELECT {selected} FROM {}", quote(driver, &self.table));
 
@@ -371,10 +367,8 @@ fn column_values(columns: impl Serialize) -> Map<String, Value> {
     columns
 }
 
-/// The connection that `model` was read from, or else the one its `#[model]` names. The model's
-/// own writes use the same connection.
-fn connection_of<M: Model>(model: &M) -> Option<String> {
-    model.__connection().name().or(M::META.connection).map(str::to_owned)
+fn matches_all(row: &[Option<String>], columns: &Map<String, Value>) -> bool {
+    matching(row, columns) == columns.len()
 }
 
 fn matching(row: &[Option<String>], columns: &Map<String, Value>) -> usize {

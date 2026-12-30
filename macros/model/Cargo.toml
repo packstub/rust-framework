@@ -18,7 +18,7 @@ proc-macro = true
 search = []
 
 [dependencies]
-pluralizer.workspace = true
+laravel_inflector.workspace = true
 laravel-rust-macro-support.workspace = true
 proc-macro2.workspace = true
 quote.workspace = true

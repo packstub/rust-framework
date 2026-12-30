@@ -43,6 +43,13 @@ pub trait Job: Queueable {
         MiddlewareGroup::new()
     }
 
+    /// The ID that separates unique dispatches of this job. By default, all dispatches of the
+    /// same job share one lock. Set `unique` or `unique_for` to enable it.
+    #[must_use]
+    fn unique_id(&self) -> String {
+        String::new()
+    }
+
     /// The ID that tells this job's debounced dispatches apart.
     ///
     /// Of the dispatches with the same ID, only the latest runs. The queue uses the ID only when
@@ -108,6 +115,8 @@ pub struct JobOptions {
     pub timeout: Option<ExactDuration>,
     /// How long after dispatch the job may still be retried, or `None` for no limit.
     pub retry_for: Option<ExactDuration>,
+    /// How long duplicate dispatches are suppressed, or `None` for ordinary jobs.
+    pub unique_for: Option<ExactDuration>,
     /// How long each dispatch waits before it may run, or `None` to not debounce the job.
     ///
     /// Of the waiting dispatches with the same [debounce ID](Job::debounce_id), only the latest
@@ -171,6 +180,21 @@ impl JobOptions {
     #[must_use]
     pub fn retry_for(mut self, lifetime: impl Into<ZonedDateTimeArithmetic>) -> Self {
         self.retry_for = Some(crate::clock::exact_duration(lifetime).into());
+        self
+    }
+
+    /// Ignore duplicate dispatches until the job finishes or fails for good. A lost job can
+    /// leave the lock held, so prefer [`unique_for`](Self::unique_for) to bound the wait.
+    #[must_use]
+    pub fn unique(mut self) -> Self {
+        self.unique_for = Some(Duration::MAX.into());
+        self
+    }
+
+    /// Ignore duplicate dispatches until the job finishes, fails for good, or this time passes.
+    #[must_use]
+    pub fn unique_for(mut self, lifetime: impl Into<ZonedDateTimeArithmetic>) -> Self {
+        self.unique_for = Some(crate::clock::exact_duration(lifetime).into());
         self
     }
 
@@ -248,15 +272,23 @@ pub struct ParseIdError(
 
 /// The error for a job that ran longer than its `timeout` and was stopped.
 ///
-/// The attempt counts as a failure, so the worker retries the job while it has tries left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// The attempt counts as a failure, so the worker retries the job while it has tries left. Its
+/// message names the job, so a report of the failure says which job ran too long.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub struct JobTimedOut {
+    job: String,
     after: Duration,
 }
 
 impl JobTimedOut {
-    pub(crate) const fn new(after: Duration) -> Self {
-        Self { after }
+    pub(crate) fn new(job: impl Into<String>, after: Duration) -> Self {
+        Self { job: job.into(), after }
+    }
+
+    /// The name of the job that ran too long, as the worker lists it.
+    #[must_use]
+    pub fn job(&self) -> &str {
+        &self.job
     }
 
     /// How long the attempt was allowed to run.
@@ -268,7 +300,7 @@ impl JobTimedOut {
 
 impl fmt::Display for JobTimedOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the job ran longer than its timeout of {}", self.after())
+        write!(f, "`{}` ran longer than its timeout of {}", self.job, self.after())
     }
 }
 
@@ -283,17 +315,17 @@ impl fmt::Display for JobTimedOut {
 pub trait JobResult: sealed::Result {
     /// Convert the method's return value into a `Result`.
     #[doc(hidden)]
-    fn into_result(self) -> Result<()>;
+    fn __into_result(self) -> Result<()>;
 }
 
 impl JobResult for () {
-    fn into_result(self) -> Result<()> {
+    fn __into_result(self) -> Result<()> {
         Ok(())
     }
 }
 
 impl JobResult for Result<()> {
-    fn into_result(self) -> Result<()> {
+    fn __into_result(self) -> Result<()> {
         self
     }
 }
@@ -313,7 +345,7 @@ type Failed = for<'a> fn(Value, &'a Error, &'a Attempt) -> BoxFuture<'a, Result<
 #[derive(Debug)]
 pub struct __Registration {
     name: &'static str,
-    pub(crate) type_name: fn() -> &'static str,
+    type_name: fn() -> &'static str,
     options: fn() -> JobOptions,
     run: Run,
     failed: Failed,
@@ -330,9 +362,7 @@ impl __Registration {
             failed: failed::<J>,
         }
     }
-}
 
-impl __Registration {
     pub(crate) fn find(name: &str) -> Result<&'static Self> {
         registry().get(name).copied().ok_or_else(|| {
             crate::error::fail(format!(
@@ -404,7 +434,7 @@ fn failed<'a, J: Job>(
     })
 }
 
-pub(crate) async fn restore<J: Job>(data: Value) -> Result<J> {
+async fn restore<J: Job>(data: Value) -> Result<J> {
     J::__restore(data)
         .await
         .map_err(|error| super::queueable::restore_error("job", J::NAME, error))

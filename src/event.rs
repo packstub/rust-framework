@@ -47,5 +47,6 @@ pub(crate) use laravel_events::event::*;
 pub use laravel_events::event::{__AtDispatch, __Queued, __Registration};
 #[doc(inline)]
 pub use laravel_events::event::{
-    Dispatcher, Event, EventFake, Listener, Queued, QueuedListener, dispatch, dispatch_background, fake, listener,
+    Dispatcher, Event, EventFake, Listener, Queued, QueuedListener, dispatch, dispatch_background, fake, has_listeners,
+    listener,
 };

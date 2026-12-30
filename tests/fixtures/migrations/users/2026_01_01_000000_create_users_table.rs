@@ -1,11 +1,11 @@
-use laravel::db::{AnyTransaction, Driver};
+use laravel::db::{AssertSqlSafe, Driver, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let id = match tx.driver() {
         Driver::Postgres => "id BIGSERIAL PRIMARY KEY",
         _ => "id INTEGER PRIMARY KEY",
     };
-    tx.query(laravel::db::sqlx::AssertSqlSafe(format!(
+    tx.query(AssertSqlSafe(format!(
         "CREATE TABLE users ({id}, email VARCHAR(255) NOT NULL)"
     )))
     .statement()

@@ -25,7 +25,7 @@
 //! app.get("/").await.assert_ok().assert_see("Welcome");
 //!
 //! app.post("/users")
-//!     .json(serde_json::json!({ "name": "Taylor" }))
+//!     .json(json!({ "name": "Taylor" }))
 //!     .await
 //!     .assert_redirect_to_route(users::show, 1);
 //! # }
@@ -37,7 +37,6 @@
 mod console;
 #[cfg(feature = "database")]
 mod database;
-use laravel_core::testing::fake_stack;
 mod json;
 pub mod prelude;
 mod queue;
@@ -48,12 +47,12 @@ mod workflow;
 pub use self::console::{MakesConsoleRequests, TestCommand, TestCommandResult};
 #[cfg(feature = "database")]
 pub use self::database::{DatabaseAssertion, InteractsWithDatabase};
-pub(crate) use self::fake_stack::{FakeGuard, FakeStack};
 pub use self::json::AssertableJson;
 pub use self::queue::{RunsJobs, TestCallback, TestJob, TestJobResult};
 pub use self::request::{MakesHttpRequests, TestRequest};
 pub use self::response::TestResponse;
 pub use self::workflow::{RunsWorkflows, TestRun, TestWorkflow};
+pub(crate) use laravel_core::testing::fake_stack::{FakeGuard, FakeStack};
 
 use std::future::Future;
 use std::sync::Arc;
@@ -118,11 +117,9 @@ impl Application {
     /// Panics when the new time is before 1970 or after 2554.
     #[track_caller]
     pub fn travel(&self, amount: impl Into<jiff::ZonedDateTimeArithmetic>) -> &Self {
-        let Ok(time) = crate::clock::utc(self.clock().now()).checked_add(amount) else {
-            panic!("tests can only travel to times between 1970 and 2554");
-        };
+        self.clock().travel(amount);
 
-        self.travel_to(time)
+        self
     }
 
     /// Move the application's time to `time`, and stop it there.

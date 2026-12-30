@@ -179,6 +179,13 @@ async fn formats_check_real_components_and_exact_submitted_text() {
         ("%F %j", "2024-02-29 060", true),
         ("%F %j", "2024-02-29 061", false),
         ("%Y-%m-%dT%H:%M:%S%:z", "2024-02-29T09:30:00+05:30", true),
+        ("%Y-%m-%dT%H:%M:%S%.fZ", "2024-02-29T09:30:00.120Z", true),
+        ("%Y-%m-%dT%H:%M:%S%.fZ", "2024-02-29T09:30:00.000Z", true),
+        ("%Y-%m-%dT%H:%M:%S%.fZ", "2024-02-29T09:30:00Z", true),
+        ("%Y-%m-%dT%H:%M:%S%.fZ", "2024-02-29T09:30:00.Z", false),
+        ("%H:%M:%S.%f", "12:00:00.500", true),
+        ("%H:%M:%S.%f", "12:00:00.5000000000", false),
+        ("%H:%M:%%f", "12:00:%f", true),
     ] {
         let rule = Rule::date_format([format]).unwrap();
         let actual = errors(Rules::new().field("date", [rule]), json!({"date": text})).await;

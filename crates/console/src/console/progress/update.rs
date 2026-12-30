@@ -3,8 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cliclack::Theme;
 
-use crate::console::color::Colors;
-use crate::console::theme::{ConsoleTheme, template_literal};
+use crate::console::theme::{self, ConsoleTheme, template_literal};
 
 /// A handle for changing the label and hint of the bar that
 /// [`Console::progress_each`](super::Console::progress_each) advances.
@@ -122,19 +121,12 @@ impl ProgressUpdate {
         };
 
         if !hint.is_empty() {
-            let hint = console::Style::new()
-                .dim()
-                .force_styling(Colors::stderr() != Colors::Plain)
-                .apply_to(hint)
-                .to_string();
+            let hint = theme::plain().dim().apply_to(hint).to_string();
             let hint = template_literal(&hint);
-            let hint = hint
-                .lines()
-                .map(|line| format!("  {line}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            template.push('\n');
-            template.push_str(&hint);
+            for line in hint.lines() {
+                template.push_str("\n  ");
+                template.push_str(line);
+            }
         }
 
         template
@@ -144,7 +136,7 @@ impl ProgressUpdate {
         self.state.presentation.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn advance(&self, amount: u64) {
+    pub(super) fn advance(&self, amount: u64) {
         if let Some(length) = self.state.length {
             let position = self.position().saturating_add(amount).min(length);
             self.state.position.store(position, Ordering::Relaxed);

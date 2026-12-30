@@ -1,0 +1,56 @@
+[package]
+name = "laravel-rust-ai"
+description = "Internal crate of Laravel for Rust: AI agents, text generation, tools, streaming, and providers. Depend on `laravel-rust` instead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+# Every crate of the framework is the `laravel` library, so type names, log targets, and the paths in compiler errors
+# read `laravel::…` wherever the code lives.
+[lib]
+name = "laravel"
+doc = false
+
+[features]
+inertia = ["laravel_core/inertia", "laravel_database/inertia", "laravel_http/inertia", "laravel_events/inertia"]
+database = ["laravel_core/database", "laravel_cache/database", "laravel_database/database", "laravel_http/database", "laravel_events/database"]
+database-sqlite = ["database", "laravel_core/database-sqlite", "laravel_cache/database-sqlite", "laravel_database/database-sqlite", "laravel_http/database-sqlite", "laravel_events/database-sqlite"]
+database-postgres = ["database", "laravel_core/database-postgres", "laravel_cache/database-postgres", "laravel_database/database-postgres", "laravel_http/database-postgres", "laravel_events/database-postgres"]
+database-mysql = ["database", "laravel_core/database-mysql", "laravel_cache/database-mysql", "laravel_database/database-mysql", "laravel_http/database-mysql", "laravel_events/database-mysql"]
+
+[dependencies]
+laravel_core.workspace = true
+laravel_cache.workspace = true
+laravel_client.workspace = true
+laravel_database.workspace = true
+laravel_http.workspace = true
+laravel_events.workspace = true
+laravel-rust-ai-macros.workspace = true
+
+base64.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+http.workspace = true
+jiff.workspace = true
+mime_guess.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+laravel_facade = { package = "laravel-rust", path = "../..", features = ["database-sqlite", "database-postgres", "database-mysql", "redis", "s3", "sqs", "ses", "opentelemetry", "ai"] }
+
+[lints]
+workspace = true

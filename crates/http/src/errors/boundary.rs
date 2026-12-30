@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use futures_util::future::BoxFuture;
-use http::{HeaderMap, HeaderName, StatusCode, header};
+use http::{HeaderName, StatusCode, header};
 use tower::{Layer, Service};
 
 use super::report::PendingError;
@@ -114,7 +114,7 @@ enum BoundaryState<F> {
         snapshot: Snapshot,
         handler: Arc<ErrorHandler>,
     },
-    Slow(BoxFuture<'static, Result<Response, Infallible>>),
+    Finishing(BoxFuture<'static, Result<Response, Infallible>>),
 }
 
 impl<F> Future for ResponseBoundaryFuture<F>
@@ -124,57 +124,53 @@ where
     type Output = Result<Response, Infallible>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: we never move `fut` out while in `Inner`; transitioning to `Slow` drops `Inner` in place.
+        // SAFETY: `fut` stays pinned in `Inner` until the transition to `Finishing` drops it in place...
         let this = unsafe { self.get_unchecked_mut() };
         loop {
             match &mut this.state {
                 BoundaryState::Inner { fut, snapshot, handler } => {
                     let polled = panic::catch_unwind_sync(|| unsafe { Pin::new_unchecked(fut) }.poll(cx));
-                    match polled {
+                    let response = match polled {
                         Ok(Poll::Pending) => return Poll::Pending,
-                        Ok(Poll::Ready(Ok(response))) => {
-                            let has_extensions = !response.extensions().is_empty();
-                            if !has_extensions
-                                || (response.extensions().get::<PendingError>().is_none()
-                                    && response.extensions().get::<PendingFile>().is_none()
-                                    && response
-                                        .extensions()
-                                        .get::<crate::storage::web::PendingStorage>()
-                                        .is_none())
-                            {
-                                #[cfg(feature = "inertia")]
-                                let mut response = response;
-                                #[cfg(feature = "inertia")]
-                                if has_extensions
-                                    && ::inertia::axum::is_render(&response)
-                                    && response.extensions().get::<RenderRequest>().is_none()
-                                {
-                                    response.extensions_mut().insert(RenderRequest(snapshot.take()));
-                                }
-
-                                return Poll::Ready(Ok(response));
-                            }
-
-                            let parts = snapshot.take();
-                            let handler = Arc::clone(handler);
-                            this.state = BoundaryState::Slow(Box::pin(finish_slow(response, parts, handler)));
-                        }
+                        Ok(Poll::Ready(Ok(response))) => response,
                         Ok(Poll::Ready(Err(never))) => match never {},
-                        Err(caught) => {
-                            let response = panic::into_error(&*caught).into_response();
-                            let parts = snapshot.take();
-                            let handler = Arc::clone(handler);
-                            this.state = BoundaryState::Slow(Box::pin(finish_slow(response, parts, handler)));
-                        }
+                        Err(ref caught) => panic::into_error(caught.as_ref()).into_response(),
+                    };
+
+                    let extensions = response.extensions();
+                    if extensions.is_empty() {
+                        return Poll::Ready(Ok(response));
                     }
+
+                    if extensions.get::<PendingError>().is_none()
+                        && extensions.get::<PendingFile>().is_none()
+                        && extensions.get::<crate::storage::web::PendingStorage>().is_none()
+                    {
+                        #[cfg(feature = "inertia")]
+                        let response = with_render_request(response, || snapshot.take());
+
+                        return Poll::Ready(Ok(response));
+                    }
+
+                    let finish = finish_response(response, snapshot.take(), Arc::clone(handler));
+                    this.state = BoundaryState::Finishing(Box::pin(finish));
                 }
-                BoundaryState::Slow(slow) => return slow.as_mut().poll(cx),
+                BoundaryState::Finishing(finish) => return finish.as_mut().poll(cx),
             }
         }
     }
 }
 
-async fn finish_slow(
+#[cfg(feature = "inertia")]
+fn with_render_request(mut response: Response, snapshot: impl FnOnce() -> Arc<http::request::Parts>) -> Response {
+    if ::inertia::axum::is_render(&response) && response.extensions().get::<RenderRequest>().is_none() {
+        response.extensions_mut().insert(RenderRequest(snapshot()));
+    }
+
+    response
+}
+
+async fn finish_response(
     response: Response,
     snapshot: Arc<http::request::Parts>,
     handler: Arc<ErrorHandler>,
@@ -183,9 +179,7 @@ async fn finish_slow(
 
     let Some(PendingError(error)) = response.extensions_mut().remove::<PendingError>() else {
         #[cfg(feature = "inertia")]
-        if ::inertia::axum::is_render(&response) && response.extensions().get::<RenderRequest>().is_none() {
-            response.extensions_mut().insert(RenderRequest(snapshot));
-        }
+        let response = with_render_request(response, || snapshot);
 
         return Ok(response);
     };
@@ -194,7 +188,7 @@ async fn finish_slow(
     // Renderers and responders are application code, and nothing outside this boundary catches their panics...
     let mut rendered = panic::catch_unwind_sync(|| handler.respond(error, &request))
         .unwrap_or_else(|panic| handler.render_panic(panic::into_error(&*panic), &request));
-    keep_headers(response.headers(), rendered.headers_mut());
+    append_missing(response.headers(), rendered.headers_mut(), &BODY_HEADERS);
 
     let mut rendered = serve_pending_file(rendered, &snapshot).await;
     if let Some(PendingError(failed)) = rendered.extensions_mut().remove::<PendingError>() {
@@ -234,13 +228,14 @@ where
         } else {
             let (parts, body) = request.into_parts();
             let owned = Arc::new(parts.clone());
-            if !self.reuse_outer {
-                crate::context::Context::with_current(|ctx| {
-                    if let Some(req) = ctx.request() {
-                        req.set_boundary_snapshot(Arc::clone(&owned));
+            crate::context::Context::with_current(|ctx| {
+                if let Some(req) = ctx.request() {
+                    if !self.reuse_outer && req.set_boundary_snapshot(Arc::clone(&owned)) {
+                        return;
                     }
-                });
-            }
+                    req.set_referer(parts.headers.get(header::REFERER).and_then(|value| value.to_str().ok()));
+                }
+            });
             (axum::extract::Request::from_parts(parts, body), Snapshot::Owned(owned))
         };
 
@@ -251,7 +246,7 @@ where
             Err(caught) => {
                 let response = panic::into_error(&*caught).into_response();
                 let parts = snapshot.take();
-                BoundaryState::Slow(Box::pin(finish_slow(response, parts, handler)))
+                BoundaryState::Finishing(Box::pin(finish_response(response, parts, handler)))
             }
         };
 
@@ -309,16 +304,12 @@ fn keep_handled(rendered: &Response, response: &mut Response) {
     }
 }
 
-const FRAMING_HEADERS: [HeaderName; 4] = [
+static BODY_HEADERS: [HeaderName; 5] = [
     header::CONTENT_LENGTH,
     header::CONTENT_ENCODING,
     header::CONTENT_RANGE,
     header::TRANSFER_ENCODING,
+    header::CONTENT_TYPE,
 ];
 
-fn keep_headers(placeholder: &HeaderMap, response: &mut HeaderMap) {
-    let mut body_headers = FRAMING_HEADERS.to_vec();
-    body_headers.push(header::CONTENT_TYPE);
-
-    append_missing(placeholder, response, &body_headers);
-}
+static FRAMING_HEADERS: &[HeaderName] = BODY_HEADERS.split_last().expect("non-empty").1;

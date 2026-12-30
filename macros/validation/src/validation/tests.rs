@@ -313,7 +313,15 @@ fn misuse_names_the_expected_syntax_or_the_intended_rule() {
             "name the field without quotes, as in `country` or `shipping.country`",
         ),
         (quote!(#[validate(same(a, b))]), "expected `same(other_field)`"),
-        (quote!(#[validate(one_of = "a")]), "expected `one_of(\"value\", ...)`"),
+        (
+            quote!(#[validate(one_of = "a")]),
+            "expected `one_of([value, ...])` or `one_of(CONSTANT)`",
+        ),
+        (
+            quote!(#[validate(one_of("a", "b"))]),
+            "expected `one_of([value, ...])` or `one_of(CONSTANT)`",
+        ),
+        (quote!(#[validate(contains("a"))]), "expected `contains([value, ...])`"),
         (quote!(#[validate(between(1))]), "expected `between(1, 10)`"),
         (
             quote!(#[validate(digits_between(2))]),
@@ -394,7 +402,15 @@ fn struct_level_misuse_names_the_struct_settings() {
         ),
         (
             quote!(#[validate(trusted)]),
-            "unknown struct setting `trusted`; the struct takes `form = \"...\"`, `anyone`, `authenticated`, or `authorize(...)`",
+            "unknown struct setting `trusted`; the struct takes `form = \"...\"`, `anyone`, `authenticated`, `authorize(...)`, or `rules = Self::rules`",
+        ),
+        (
+            quote!(#[validate(rules = Self::rules)]),
+            "`rules` needs `anyone`, `authenticated`, or `authorize(...)` to say who may submit the input",
+        ),
+        (
+            quote!(#[validate(anyone, rules = Self::rules, rules = Self::other)]),
+            "the input already declares a rules function",
         ),
         (quote!(#[validate(required)]), "validation rules belong on input fields"),
         (quote!(#[validate(nested)]), "validation rules belong on input fields"),
@@ -533,11 +549,11 @@ fn collection_membership_accepts_typed_values_and_rejects_empty_declarations() {
     assert!(
         expand(syn::parse_quote!(
             struct Input {
-                #[validate(contains("editor", "reviewer"), doesnt_contain("admin"))]
+                #[validate(contains(["editor", "reviewer"]), doesnt_contain(["admin"]))]
                 roles: Vec<String>,
-                #[validate(contains(1, -2, 1.0, true, serde_json::Value::Null,))]
+                #[validate(contains([1, -2, 1.0, true, serde_json::Value::Null,]))]
                 values: Vec<serde_json::Value>,
-                #[validate(each(contains("a").message("Missing a.")))]
+                #[validate(each(contains(["a"]).message("Missing a.")))]
                 groups: Vec<serde_json::Value>,
                 #[validate(contains::Custom)]
                 name: String,
@@ -551,7 +567,10 @@ fn collection_membership_accepts_typed_values_and_rejects_empty_declarations() {
         quote!(#[validate(contains)]),
         quote!(#[validate(doesnt_contain = "admin")]),
         quote!(#[validate(each(contains()))]),
-        quote!(#[validate(contains("a"), contains("b"))]),
+        quote!(#[validate(contains(["a"]), contains(["b"]))]),
+        quote!(#[validate(contains([]))]),
+        quote!(#[validate(not_one_of([]))]),
+        quote!(#[validate(doesnt_contain(["a"], ["b"]))]),
     ] {
         assert!(expand(syn::parse2(quote!(struct Input { #attribute value: Vec<String> })).unwrap()).is_err());
     }
@@ -702,7 +721,7 @@ fn rejects_rules_it_cannot_apply_reliably() {
         ),
         (
             quote!(#[validate(one_of())] value: String),
-            "expected `one_of(\"value\", ...)`",
+            "expected `one_of([value, ...])` or `one_of(CONSTANT)`",
         ),
         (
             quote!(#[validate(digits_between(4, 2))] value: String),
@@ -845,6 +864,26 @@ fn rejects_rules_it_cannot_apply_reliably() {
             "duplicate validation rule",
         ),
         (
+            quote!(#[validate(distinct)] email: Option<String>),
+            "`distinct` compares the items of a list, so it goes on the `Vec` or map field; to compare one field across the items, name it there, as in `distinct(email)`",
+        ),
+        (
+            quote!(#[validate(each(distinct))] ids: Vec<u64>),
+            "`distinct` compares the items of a list, so it goes on the `Vec` or map field; to compare one field across the items, name it there, as in `distinct(email)`",
+        ),
+        (
+            quote!(#[validate(distinct(email))] invitee: Invitee),
+            "`distinct(..)` compares a field of each item, so it requires a `Vec` or map field",
+        ),
+        (
+            quote!(#[validate(distinct(email, phone))] invitees: Vec<Invitee>),
+            "`distinct` compares one field; to compare several, repeat the rule, as in `distinct(email), distinct(phone)`",
+        ),
+        (
+            quote!(#[validate(distinct())] invitees: Vec<Invitee>),
+            "expected `distinct` or `distinct(item_field)`",
+        ),
+        (
             quote!(#[serde(skip)] #[validate(nested)] value: Item),
             "a skipped input field cannot have validation rules",
         ),
@@ -965,6 +1004,22 @@ fn transform_attributes_expand_and_reject_invalid_usage() {
             .unwrap_err()
             .to_string();
         assert_eq!(error, expected, "{field}");
+    }
+}
+
+#[test]
+fn distinct_combines_whole_items_with_several_fields_in_any_order() {
+    for rules in [
+        quote!(distinct, distinct(email), distinct(phone)),
+        quote!(distinct(email), distinct(phone), distinct),
+    ] {
+        expand(syn::parse_quote!(
+            struct Input {
+                #[validate(#rules)]
+                invitees: Vec<Invitee>,
+            }
+        ))
+        .unwrap();
     }
 }
 

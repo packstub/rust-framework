@@ -35,7 +35,7 @@ pub(super) async fn current_password(field: &Field<'_>) -> crate::Result<Option<
 ///     });
 /// ```
 ///
-/// A password that misses several requirements gets a message for each one, as in Laravel Classic.
+/// A password that misses several requirements gets a message for each one.
 /// To use other requirements for one field, pass them to the rule, as in
 /// `#[validate(password(min = 12, symbols))]`, or convert a `PasswordRule` into a
 /// [`Rule`](super::Rule) with `Rule::from`.
@@ -49,7 +49,7 @@ pub struct PasswordRule {
     symbols: bool,
 }
 
-/// At least 8 characters, Laravel Classic's default.
+/// At least 8 characters.
 impl Default for PasswordRule {
     fn default() -> Self {
         Self::min(8)
@@ -111,9 +111,9 @@ impl PasswordRule {
         super::Rule::from(self).message(message)
     }
 
-    /// The message of each requirement the field's value misses, in Laravel Classic's order.
+    /// The message of each requirement the field's value misses.
     pub(super) fn failures(&self, field: &Field<'_>) -> Vec<Message> {
-        // Laravel Classic's patterns, where `.` stops at a line break...
+        // `.` stops at a line break, so both cases must appear on one line...
         static MIXED_CASE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(\p{Ll}+.*\p{Lu})|(\p{Lu}+.*\p{Ll})").expect("valid pattern"));
         static LETTERS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\pL").expect("valid pattern"));

@@ -18,6 +18,7 @@ mod tests;
 mod tls;
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +41,41 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many activity lines may wait to be printed before the server drops new ones.
 const LOG_CAPACITY: usize = 1024;
+
+/// What the application puts in front of the server's routes, as their outermost layer. The
+/// `laravel` crate builds it from the middleware given to `with_reverb`.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct Front(Option<Arc<dyn Fn(Router) -> Router + Send + Sync>>);
+
+impl std::fmt::Debug for Front {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Front").field(&self.0.is_some()).finish()
+    }
+}
+
+impl Front {
+    pub fn new(wrap: impl Fn(Router) -> Router + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(wrap)))
+    }
+
+    /// Wraps `router`, or returns it as it is when the application puts nothing in front of it.
+    pub fn wrap(&self, router: Router) -> Router {
+        match &self.0 {
+            Some(wrap) => wrap(router),
+            None => router,
+        }
+    }
+}
+
+/// The current application's [`Front`], as `reverb:start` reads it, or an empty one outside an
+/// application.
+#[doc(hidden)]
+pub fn front() -> Front {
+    use crate::context::{Context, Internals as _};
+
+    Context::with_current(|context| context.part::<Front>().clone()).unwrap_or_default()
+}
 
 /// State that every request and connection shares.
 struct Shared {
@@ -73,6 +109,7 @@ impl Shared {
 async fn serve(
     listener: TcpListener,
     settings: &Reverb,
+    front: &Front,
     tls: Option<Arc<rustls::ServerConfig>>,
     log: Log,
     stop: impl Future<Output = ()> + Send + 'static,
@@ -87,7 +124,7 @@ async fn serve(
         writers: Arc::new(writers()),
     });
     let closing = Arc::clone(&shared);
-    let router = router(Arc::clone(&shared), settings);
+    let router = router(Arc::clone(&shared), settings, front).into_make_service_with_connect_info::<SocketAddr>();
     let stopped = async move {
         stop.await;
         closing.shutdown.send_replace(true);
@@ -102,7 +139,8 @@ async fn serve(
             axum::serve(listener, router).with_graceful_shutdown(stopped).await?;
         }
         Some(config) => {
-            let listener = tls::TlsListener::new(listener, config)?;
+            // Axum reads the client's address, for `request.ip()` in middleware, only through a tapped listener...
+            let listener = tls::TlsListener::new(listener, config)?.tap_io(|_| {});
             axum::serve(listener, router).with_graceful_shutdown(stopped).await?;
         }
     }
@@ -113,7 +151,8 @@ async fn serve(
     Ok(())
 }
 
-fn router(shared: Arc<Shared>, settings: &Reverb) -> Router {
+/// The server's routes, behind whatever the application puts in front of them.
+fn router(shared: Arc<Shared>, settings: &Reverb, front: &Front) -> Router {
     let routes = Router::new()
         .route("/app/{key}", get(connection::upgrade))
         .route("/apps/{app}/events", post(api::events))
@@ -130,10 +169,12 @@ fn router(shared: Arc<Shared>, settings: &Reverb) -> Router {
         .layer(DefaultBodyLimit::max(settings.max_request_size))
         .with_state(shared);
 
-    match settings.path.trim_matches('/') {
+    let router = match settings.path.trim_matches('/') {
         "" => routes,
         path => Router::new().nest(&format!("/{path}"), routes),
-    }
+    };
+
+    front.wrap(router)
 }
 
 /// Where the server reports what happens on its connections, when `--debug` asks for it.

@@ -55,9 +55,11 @@ pub(super) struct Decimal {
 
 impl Decimal {
     pub(super) fn from_value(value: Option<&InputValue>) -> Option<Self> {
-        match value? {
-            InputValue::String(text) => Self::parse(text),
-            InputValue::Number(number) => Self::parse(&number.to_string()),
+        use crate::http::input::InputKind;
+
+        match value?.kind() {
+            InputKind::String(text) => Self::parse(text),
+            InputKind::Number(number) => Self::parse(number.as_str()),
             _ => None,
         }
     }
@@ -188,30 +190,30 @@ impl Decimal {
 fn digits_mod(digits: &str, modulus: &BigUint) -> BigUint {
     if let Ok(modulus) = u64::try_from(modulus) {
         let modulus = u128::from(modulus);
-        let mut remainder = 0_u128;
-        for chunk in digits.as_bytes().chunks(18) {
-            let mut value = 0_u64;
-            let mut scale = 1_u64;
-            for &byte in chunk {
-                value = value * 10 + u64::from(byte - b'0');
-                scale *= 10;
-            }
-            remainder = (remainder * u128::from(scale) + u128::from(value)) % modulus;
-        }
+        let remainder = digits.as_bytes().chunks(18).fold(0_u128, |remainder, chunk| {
+            let (value, scale) = parse_digit_chunk(chunk);
+            (remainder * u128::from(scale) + u128::from(value)) % modulus
+        });
         return BigUint::from(remainder);
     }
 
-    let mut remainder = BigUint::default();
-    for chunk in digits.as_bytes().chunks(18) {
-        let mut value = 0_u64;
-        let mut scale = 1_u64;
-        for &byte in chunk {
-            value = value * 10 + u64::from(byte - b'0');
-            scale *= 10;
-        }
-        remainder = (remainder * scale + value) % modulus;
+    digits
+        .as_bytes()
+        .chunks(18)
+        .fold(BigUint::default(), |remainder, chunk| {
+            let (value, scale) = parse_digit_chunk(chunk);
+            (remainder * scale + value) % modulus
+        })
+}
+
+fn parse_digit_chunk(chunk: &[u8]) -> (u64, u64) {
+    let mut value = 0_u64;
+    let mut scale = 1_u64;
+    for &byte in chunk {
+        value = value * 10 + u64::from(byte - b'0');
+        scale *= 10;
     }
-    remainder
+    (value, scale)
 }
 
 fn parse_exponent(text: &str) -> Option<i64> {
@@ -234,9 +236,9 @@ pub(super) fn same_number(left: &InputNumber, right: &InputNumber) -> bool {
 
 pub(super) fn decimal(field: &Field<'_>, min: usize, max: Option<usize>) -> Option<Message> {
     // Check raw numeric text when submitted so trailing zeros (`12.00` on `f64`) are preserved...
-    let text = match field.value {
-        Some(InputValue::String(text)) => Some(Cow::Borrowed(text.as_str())),
-        Some(InputValue::Number(number)) => Some(Cow::Owned(number.to_string())),
+    let text = match field.value.map(InputValue::kind) {
+        Some(crate::http::input::InputKind::String(text)) => Some(Cow::Borrowed(text)),
+        Some(crate::http::input::InputKind::Number(number)) => Some(Cow::Borrowed(number.as_str())),
         Some(_) => None,
         None => field.decoded.numeric_or_text(),
     };
@@ -307,8 +309,8 @@ pub(super) fn compare(
         (!order.is_some_and(expected)).then(|| {
             let label = field.other_label(other);
             let display = match (number, reference) {
-                (Some(_), Some(InputValue::String(text))) => text.trim().to_owned(),
-                (Some(_), Some(value @ InputValue::Number(_))) => display_value(value),
+                (Some(_), Some(value)) if value.is_string() => value.as_str().unwrap_or_default().trim().to_owned(),
+                (Some(_), Some(value)) if value.is_number() => display_value(value),
                 (Some(_), None) => other_decoded.display_for_message(None),
                 _ => label.clone(),
             };

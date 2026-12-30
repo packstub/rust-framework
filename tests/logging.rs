@@ -8,9 +8,7 @@ use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
 use serde_json::Value;
 
-use crate::support::{self, TempDir};
-
-pub(crate) use support::Lines;
+use crate::support::{Lines, TempDir};
 
 fn app(env: Env) -> Application {
     Application::configure()
@@ -97,14 +95,37 @@ async fn requests_are_logged_once_their_response_is_sent_or_the_client_leaves() 
     use std::time::Duration;
 
     use laravel::http::sse::EventStream;
-    use laravel::http::{Download, Streamed};
+    use laravel::http::{Download, File, Streamed, header};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let (lines, _guard) = Lines::capture();
+    let large = "x".repeat(1024 * 1024);
+    let root = TempDir::with_files(
+        "logged-responses",
+        &[
+            ("public/robots.txt", "User-agent: *\n"),
+            ("public/empty.txt", ""),
+            ("public/large.txt", &large),
+            ("storage/app/export.csv", "id\n1\n"),
+        ],
+    );
+    let base = root.to_path_buf();
     let app = Application::configure()
         .replace_env(Env::from_iter([("APP_ENV", "local")]))
+        .with_config(move |config, _| config.app.base_path = base)
         .with_routing(|routing, _| {
             routing.routes(|route: &mut Router| {
+                route.get("/export", || async { File::download("storage/app/export.csv") });
+                route.get("/half", || async {
+                    (
+                        [(header::CONTENT_LENGTH, "100")],
+                        Streamed::channel(async |sender| {
+                            sender.send("first\n").await?;
+                            std::future::pending::<()>().await;
+                            Ok(())
+                        }),
+                    )
+                });
                 route.get("/report", || async {
                     Streamed::channel(async |sender| {
                         for part in ["one\n", "two\n", "three\n"] {
@@ -152,8 +173,8 @@ async fn requests_are_logged_once_their_response_is_sent_or_the_client_leaves() 
         .unwrap();
     let server = tokio::spawn(app.serve(address));
 
-    let line = async |path: &str| {
-        let prefix = format!("GET {path} ");
+    let line = async |request: &str| {
+        let prefix = format!("{request} ");
         for _ in 0..500 {
             if let Some(line) = lines.json().into_iter().find(|line| {
                 line["fields"]["message"]
@@ -164,26 +185,26 @@ async fn requests_are_logged_once_their_response_is_sent_or_the_client_leaves() 
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("no line for {path}: {:#?}", lines.json());
+        panic!("no line for {request}: {:#?}", lines.json());
     };
-    // Read the response's first bytes, if any, and leave.
-    let leave = async |path: &str| {
+    // Read the response's first bytes, if any, and leave...
+    let leave = async |request: &str| {
         let mut client = loop {
             match tokio::net::TcpStream::connect(address).await {
                 Ok(client) => break client,
                 Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
             }
         };
-        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let request = format!("{request} HTTP/1.1\r\nHost: localhost\r\n\r\n");
         client.write_all(request.as_bytes()).await.unwrap();
         let mut buffer = [0; 1024];
         let _ = tokio::time::timeout(Duration::from_millis(200), client.read(&mut buffer)).await;
     };
 
     let started = std::time::Instant::now();
-    let body = get_over_tcp(address, "/report").await;
+    let body = request_over_tcp(address, "GET /report").await;
     assert_eq!(body, "one\ntwo\nthree\n");
-    let report = line("/report").await;
+    let report = line("GET /report").await;
     assert_eq!(report["fields"]["status"], 200);
     let logged = report["fields"]["duration_ms"].as_f64().unwrap();
     assert!(
@@ -191,18 +212,28 @@ async fn requests_are_logged_once_their_response_is_sent_or_the_client_leaves() 
         "the line should time the whole stream: {report}"
     );
 
-    get_over_tcp(address, "/cached").await;
-    assert_eq!(line("/cached").await["fields"]["status"], 304);
+    for (request, status) in [
+        ("GET /cached", 304),
+        ("GET /robots.txt", 200),
+        ("GET /empty.txt", 200),
+        ("GET /large.txt", 200),
+        ("GET /export", 200),
+        ("HEAD /missing", 404),
+    ] {
+        request_over_tcp(address, request).await;
+        assert_eq!(line(request).await["fields"]["status"], status, "{request}");
+    }
 
-    for path in ["/stream", "/events", "/download", "/slow"] {
-        leave(path).await;
-        assert_eq!(line(path).await["fields"]["status"], 499, "{path}");
+    for request in ["GET /stream", "GET /events", "GET /download", "GET /slow", "GET /half"] {
+        leave(request).await;
+        assert_eq!(line(request).await["fields"]["status"], 499, "{request}");
     }
     server.abort();
 }
 
-/// The body of a `GET` to `path` over HTTP/1.0, which ends the response by closing the connection.
-async fn get_over_tcp(address: std::net::SocketAddr, path: &str) -> String {
+/// The body of the response to `request`, such as `GET /`, sent over HTTP/1.0, which ends the
+/// response by closing the connection.
+async fn request_over_tcp(address: std::net::SocketAddr, request: &str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut client = loop {
@@ -212,7 +243,7 @@ async fn get_over_tcp(address: std::net::SocketAddr, path: &str) -> String {
         }
     };
     client
-        .write_all(format!("GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n").as_bytes())
+        .write_all(format!("{request} HTTP/1.0\r\nHost: localhost\r\n\r\n").as_bytes())
         .await
         .unwrap();
     let mut response = String::new();
@@ -424,12 +455,19 @@ async fn commands_run_in_a_span_that_holds_their_lines_and_failures() {
     app.command("cache:clear missing-store").await.assert_exit_code(1);
 
     let spans = |line: &Value| line["spans"].clone();
-    let command = serde_json::json!([{ "name": "command", "command": "cache:clear", "otel.name": "cache:clear" }]);
+    let command = serde_json::json!([{ "name": "command", "command": "cache:clear", "otel.name": "cache:clear", "sentry.name": "cache:clear", "sentry.op": "console.command" }]);
     assert_eq!(
         spans(&lines.find("Cache flushed")),
         serde_json::json!([
-            { "name": "command", "command": "cache:clear", "otel.name": "cache:clear" },
-            { "name": "cache", "cache.store": "memory", "otel.kind": "client", "otel.name": "cache.flush" },
+            { "name": "command", "command": "cache:clear", "otel.name": "cache:clear", "sentry.name": "cache:clear", "sentry.op": "console.command" },
+            {
+                "name": "cache",
+                "cache.store": "memory",
+                "otel.kind": "client",
+                "otel.name": "cache.flush",
+                "sentry.name": "cache.flush",
+                "sentry.op": "cache.flush",
+            },
         ]),
     );
     assert_eq!(spans(&lines.find("cache store `missing-store` isn't defined")), command);
@@ -449,12 +487,26 @@ async fn commands_run_in_a_span_that_holds_their_lines_and_failures() {
             "name": "command",
             "command": "cache:clear",
             "otel.name": "cache:clear",
+            "sentry.name": "cache:clear",
+            "sentry.op": "console.command",
             "otel.status_code": "error",
             "process.exit.code": 1,
         }]),
         "the command span has its exit code once it's finished",
     );
     assert!(finished[0]["fields"]["duration_ms"].as_f64().is_some());
+}
+
+#[tokio::test]
+async fn request_spans_are_named_for_sentry_by_their_route() {
+    let (lines, _guard) = Lines::capture();
+
+    app(Env::default()).get("/users/42").await.assert_ok();
+
+    let request = &lines.find("looking up the user")["spans"][0];
+    assert_eq!(request["name"], "request", "{request}");
+    assert_eq!(request["sentry.name"], "GET /users/{user}", "{request}");
+    assert_eq!(request["sentry.op"], "http.server", "{request}");
 }
 
 #[test]

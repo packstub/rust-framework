@@ -7,9 +7,7 @@ use laravel::foundation::ServiceProvider;
 use laravel::http::Method;
 use laravel::testing::MakesHttpRequests;
 
-use crate::support;
-
-use support::TempDir;
+use crate::support::TempDir;
 
 struct PackageProvider;
 

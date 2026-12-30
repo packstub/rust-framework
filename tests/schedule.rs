@@ -65,8 +65,20 @@ async fn each_task_runs_in_a_span_inside_the_commands() {
     assert_eq!(
         lines.find("heartbeat")["spans"],
         serde_json::json!([
-            { "name": "command", "command": "schedule:run", "otel.name": "schedule:run" },
-            { "name": "scheduled_task", "task": "heartbeat", "otel.name": "heartbeat" },
+            {
+                "name": "command",
+                "command": "schedule:run",
+                "otel.name": "schedule:run",
+                "sentry.name": "schedule:run",
+                "sentry.op": "console.command",
+            },
+            {
+                "name": "scheduled_task",
+                "task": "heartbeat",
+                "otel.name": "heartbeat",
+                "sentry.name": "heartbeat",
+                "sentry.op": "schedule.task",
+            },
         ])
     );
 }
@@ -1471,6 +1483,14 @@ async fn sub_minute_tasks_start_immediately_repeat_in_order_and_reset_each_invoc
     assert_eq!(before.elapsed(), std::time::Duration::ZERO);
 }
 
+fn record_every_second(schedule: &mut Schedule, started: tokio::time::Instant) {
+    schedule
+        .call(move |records: Inject<Records>| async move {
+            records.push(format!("fast:{}", started.elapsed().as_secs()));
+        })
+        .every_second();
+}
+
 #[tokio::test(start_paused = true)]
 async fn slow_repeats_skip_missed_ticks_and_drain_hooks_without_admitting_after_the_deadline() {
     let started = tokio::time::Instant::now();
@@ -1498,11 +1518,7 @@ async fn slow_repeats_skip_missed_ticks_and_drain_hooks_without_admitting_after_
                 .after(move |_: Event<TaskResult>, records: Inject<Records>| async move {
                     records.push(format!("after:{}", started.elapsed().as_secs()));
                 });
-            schedule
-                .call(move |records: Inject<Records>| async move {
-                    records.push(format!("fast:{}", started.elapsed().as_secs()));
-                })
-                .every_second();
+            record_every_second(schedule, started);
         })
         .create();
     at(&app, "2026-10-05T12:00:50Z");
@@ -1662,11 +1678,7 @@ async fn concurrent_repeats_skip_occupied_ticks_through_hooks_and_drain_beyond_t
                         assert_eq!(finishing.fetch_sub(1, Ordering::SeqCst), 1);
                     }
                 });
-            schedule
-                .call(move |records: Inject<Records>| async move {
-                    records.push(format!("fast:{}", started.elapsed().as_secs()));
-                })
-                .every_second();
+            record_every_second(schedule, started);
         })
         .create();
     at(&app, "2026-10-05T12:00:53Z");
@@ -1704,11 +1716,7 @@ async fn slow_blocking_repeats_admit_later_due_definitions_before_starting_again
                 })
                 .every_second()
                 .blocking();
-            schedule
-                .call(move |records: Inject<Records>| async move {
-                    records.push(format!("fast:{}", started.elapsed().as_secs()));
-                })
-                .every_second();
+            record_every_second(schedule, started);
         })
         .create();
     at(&app, "2026-10-05T12:00:53Z");
@@ -1738,11 +1746,7 @@ async fn interrupts_stop_admitting_repeats_and_drain_active_attempts_through_hoo
                     let duration = result.duration.as_secs();
                     records.push(format!("hook:{}:{duration}", started.elapsed().as_secs()));
                 });
-            schedule
-                .call(move |records: Inject<Records>| async move {
-                    records.push(format!("fast:{}", started.elapsed().as_secs()));
-                })
-                .every_second();
+            record_every_second(schedule, started);
         })
         .create();
     at(&app, "2026-10-05T12:00:10Z");
@@ -2007,7 +2011,7 @@ async fn scheduled_jobs_dispatch_with_queue_and_connection_overrides() {
         })
         .create();
 
-    at(&app, "2026-10-05T08:00:00Z"); // Monday 08:00 UTC
+    at(&app, "2026-10-05T08:00:00Z");
 
     let queue = app.scope(async || laravel::queue::fake()).await;
     app.command("schedule:run").await.assert_successful();
@@ -2021,8 +2025,8 @@ async fn scheduled_jobs_dispatch_with_queue_and_connection_overrides() {
     queue.assert_pushed_times::<ScheduledDigest>(2);
 }
 
-#[tokio::test]
-async fn misplaced_job_options_stop_startup() {
+#[test]
+fn misplaced_job_options_stop_startup() {
     let bad_queue = configure()
         .with_schedule(|schedule, _| {
             schedule.call(|| async {}).on_queue("emails").daily();
@@ -2031,4 +2035,36 @@ async fn misplaced_job_options_stop_startup() {
         .unwrap_err()
         .to_string();
     assert!(bad_queue.contains("only supported for scheduled jobs"), "{bad_queue}");
+}
+
+#[test]
+fn running_a_large_scheduled_task_keeps_the_scheduler_off_the_stack() {
+    // A test thread's stack is 2 MiB, unless `RUST_MIN_STACK` raises it...
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = configure()
+                        .with_schedule(|schedule, _| {
+                            schedule
+                                .call(|| async {
+                                    let rows = std::hint::black_box([0_u8; 256 * 1024]);
+                                    tokio::task::yield_now().await;
+                                    assert_eq!(rows.len(), 256 * 1024);
+                                })
+                                .every_minute()
+                                .name("large");
+                        })
+                        .create();
+
+                    app.command("schedule:run").await.assert_successful();
+                });
+        })
+        .unwrap()
+        .join()
+        .expect("running a scheduled task shouldn't overflow the stack");
 }

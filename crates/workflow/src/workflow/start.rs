@@ -13,6 +13,7 @@ use crate::context::{Context, Internals};
 use crate::queue::__queueable::ModelRows;
 use crate::queue::{QueueManager, QueueManagerInternals as _};
 use crate::time::Moment;
+use crate::time::MomentInternals as _;
 
 /// A run that hasn't been saved yet, built by [`Workflow::start`](super::Workflow::start).
 ///
@@ -255,6 +256,32 @@ impl<W: Workflow, S> PendingStart<W, S> {
             Ok(None)
         })
         .await
+    }
+}
+
+/// Build a new run that starts now, with no attributes, for in-process workflow tests.
+#[must_use]
+pub fn starting_run(
+    workflow: String,
+    input: String,
+    context: &Context,
+    (connection, queue): (String, String),
+    tokens: Vec<String>,
+) -> NewRun {
+    let now = advance::now();
+    NewRun {
+        id: RunId::generate(),
+        workflow,
+        input,
+        context: encode_context(context).unwrap_or_default(),
+        connection,
+        queue,
+        created_at: now,
+        wake_at: now,
+        attributes: BTreeMap::new(),
+        unique: None,
+        purge: false,
+        tokens,
     }
 }
 

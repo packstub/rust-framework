@@ -304,6 +304,22 @@ fn definitions_that_cant_work_stop_the_application() {
 }
 
 #[tokio::test]
+async fn resource_parameters_keep_the_final_e_in_cache() {
+    let app = configure(|route| {
+        route.resource("caches", Resource::new().show(photos::show));
+    })
+    .create();
+
+    app.scope(async || {
+        assert_eq!(
+            laravel::url::route(photos::show, [("cache", "3")]).unwrap(),
+            "http://localhost/caches/3"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn parameters_can_be_renamed_by_the_modules_spelling() {
     let app = configure(|route| {
         resource!(http::handlers::blog_posts).parameters([("blog_posts", "post")]);

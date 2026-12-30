@@ -59,6 +59,12 @@ fn app_with(env: &[(&str, &str)], configure: impl FnOnce(&mut laravel::config::C
 
 const PRODUCTION: &[(&str, &str)] = &[("APP_ENV", "production"), ("APP_URL", "https://example.com")];
 
+const CLOUD_PRODUCTION: &[(&str, &str)] = &[
+    ("APP_ENV", "production"),
+    ("APP_URL", "https://example.com"),
+    ("LARAVEL_CLOUD", "1"),
+];
+
 #[tokio::test]
 async fn requests_for_the_apps_host_and_subdomains_are_trusted() {
     let app = app(PRODUCTION);
@@ -158,7 +164,7 @@ async fn options_requests_that_arent_preflights_reach_the_router() {
     app.request(laravel::http::Method::OPTIONS, "/api/users")
         .await
         .assert_ok()
-        .assert_header("allow", "GET,HEAD");
+        .assert_header("allow", "GET, HEAD");
 }
 
 #[tokio::test]
@@ -594,6 +600,7 @@ async fn configured_proxies_report_the_client() {
         .with_routing(|routing, _| {
             routing.api(|route: &mut Router| {
                 route.get("/ip", |request: Request| async move { request.ip().to_string() });
+                route.get("/network", |request: Request| async move { request.ip_network() });
             });
         })
         .with_middleware(|middleware, _| {
@@ -610,6 +617,57 @@ async fn configured_proxies_report_the_client() {
         .header("x-forwarded-for", "203.0.113.7")
         .await
         .assert_see("127.0.0.1");
+    app.get("/api/network")
+        .with_ip([10, 0, 0, 1])
+        .header("x-forwarded-for", "2001:db8:1:2:abcd::9")
+        .await
+        .assert_see("2001:db8:1:2::/64");
+}
+
+#[tokio::test]
+async fn only_the_listed_forwarded_headers_are_trusted() {
+    let app = Application::configure()
+        .replace_env([("APP_URL", "https://shop.example.com")].into_iter().collect())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.get("/client", |request: Request| async move {
+                    let forwarded_host = request.header("x-forwarded-host");
+                    format!("{} {} {forwarded_host:?}", request.ip(), request.origin())
+                });
+            });
+        })
+        .with_middleware(|middleware, _| {
+            middleware.trust_forwarded_headers(["X-Forwarded-For", "x-forwarded-proto"]);
+            middleware.trust_proxies(["*"]);
+        })
+        .create();
+
+    app.get("/api/client")
+        .header("host", "shop.example.com")
+        .header("x-forwarded-for", "203.0.113.7")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "evil.example.com")
+        .await
+        .assert_see("203.0.113.7 https://shop.example.com None");
+}
+
+#[tokio::test]
+async fn laravel_cloud_reports_the_client_its_proxy_saw() {
+    let app = Application::configure()
+        .replace_env([("LARAVEL_CLOUD", "1")].into_iter().collect())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.get("/ip", |request: Request| async move { request.ip().to_string() });
+            });
+        })
+        .create();
+
+    app.get("/api/ip")
+        .with_ip([10, 0, 0, 1])
+        .header("x-forwarded-for", "203.0.113.66, 198.51.100.7")
+        .await
+        .assert_see("198.51.100.7")
+        .assert_dont_see("203.0.113.66");
 }
 
 #[tokio::test]
@@ -645,10 +703,9 @@ async fn invalid_proxies_are_an_error_that_keeps_the_trusted_proxies() {
         .assert_see("192.168.0.1");
 }
 
-#[tokio::test]
-async fn configured_hosts_are_the_only_ones_trusted() {
-    let app = Application::configure()
-        .replace_env(PRODUCTION.iter().copied().collect())
+fn app_trusting_shop_test(env: &[(&str, &str)]) -> Application {
+    Application::configure()
+        .replace_env(env.iter().copied().collect())
         .with_routing(|routing, _| {
             routing.routes(|route: &mut Router| {
                 route.get("/", || async { "home" });
@@ -657,8 +714,42 @@ async fn configured_hosts_are_the_only_ones_trusted() {
         .with_middleware(|middleware, _| {
             middleware.trust_hosts(["shop.test"]);
         })
-        .create();
+        .create()
+}
+
+#[tokio::test]
+async fn configured_hosts_are_the_only_ones_trusted() {
+    let app = app_trusting_shop_test(PRODUCTION);
 
     app.get("/").header("host", "shop.test").await.assert_ok();
     app.get("/").header("host", "example.com").await.assert_status(400);
+}
+
+#[tokio::test]
+async fn laravel_cloud_trusts_every_host_it_routes_to_the_app() {
+    let app = app(CLOUD_PRODUCTION);
+
+    app.get("/").header("host", "other.test").await.assert_ok();
+    app.get("/")
+        .header("host", "other.test")
+        .header("x-forwarded-host", "")
+        .await
+        .assert_ok();
+}
+
+#[tokio::test]
+async fn laravel_cloud_checks_a_forwarded_host_against_the_app_url() {
+    let app = app(CLOUD_PRODUCTION);
+
+    app.get("/")
+        .header("x-forwarded-host", "evil.test")
+        .await
+        .assert_status(400);
+}
+
+#[tokio::test]
+async fn configured_hosts_are_the_only_ones_trusted_on_laravel_cloud() {
+    let app = app_trusting_shop_test(CLOUD_PRODUCTION);
+
+    app.get("/").header("host", "other.test").await.assert_status(400);
 }

@@ -1,5 +1,9 @@
 //! `laravel::inertia`, which the `laravel-rust` package documents.
 
+mod devtools;
+
+pub use devtools::Recorder as DevToolsRecorder;
+
 use std::any::{TypeId, type_name};
 use std::convert::Infallible;
 use std::fmt;
@@ -353,16 +357,28 @@ impl Inertia {
         self
     }
 
-    /// Redirect back to the previous page (the `Referer`), or `/`.
+    /// Redirect back to the previous page, the same page as
+    /// [`Redirect::back`](crate::http::Redirect::back).
+    ///
+    /// # Panics
+    ///
+    /// Panics outside an application context.
     #[must_use = "a redirect does nothing unless it's returned"]
+    #[track_caller]
     pub fn back(&self) -> HttpResponse {
-        self.0.back()
+        ::inertia::redirect(&crate::session::previous_url(&Context::expect("Inertia::back()")))
     }
 
     /// Share validation errors with the next page and redirect back.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside an application context.
     #[must_use = "a redirect does nothing unless it's returned"]
+    #[track_caller]
     pub fn back_with_errors(&self, errors: impl Into<ValidationErrors>) -> HttpResponse {
-        self.0.back_with_errors(errors)
+        self.0.with_errors(errors);
+        self.back()
     }
 
     /// Redirect to an external URL, or force a full page load. Inertia visits receive a
@@ -692,22 +708,18 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
     async fn handle(&self, request: Request, next: Next) -> Result<crate::http::Response> {
         let middleware = &self.0;
         let failure = Arc::default();
-
-        let layer = InertiaLayer::new(middleware.configure(config(middleware, &failure, &request)))
-            .session(|parts| parts.extensions.get::<crate::session::Session>().cloned());
+        let layer = layer(middleware, &failure, &request);
         let shared = middleware.share(&request).await?;
         let error_page = middleware.error_page().map(str::to_owned);
         let session = request.extension::<crate::session::Session>().cloned();
 
-        let handled = OnceLock::new();
-        let handled = &handled;
-        let flashed = OnceLock::new();
-        let flashed = &flashed;
+        let render_request = OnceLock::new();
+        let mut flashed = None;
 
         let response = layer
             .handle_with(
                 request.into_http(),
-                |mut request| async move {
+                async |mut request| {
                     let inertia = request
                         .extensions()
                         .get::<::inertia::Inertia>()
@@ -728,13 +740,11 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
 
                     let mut response = next.run(Request::from_http(request)).await;
                     if let Some(RenderRequest(parts)) = response.extensions_mut().remove::<RenderRequest>() {
-                        let _ = handled.set(parts);
+                        let _ = render_request.set(parts);
                     }
-                    // Inertia replaces some responses, such as a redirect to a fragment, so the session flashes the
-                    // redirect's data from the response Inertia sends...
-                    if let Some(flash) = response.extensions_mut().remove::<Flash>() {
-                        let _ = flashed.set(flash);
-                    }
+
+                    // Preserve flash data when Inertia replaces a response, such as a redirect to a fragment...
+                    flashed = response.extensions_mut().remove::<Flash>();
 
                     Ok::<_, Infallible>(response.into_http())
                 },
@@ -742,7 +752,7 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
                     let type_name = error.type_name();
                     let error = Error::from_boxed(error.into_inner(), type_name);
 
-                    render_prop_failure(&**middleware, error, handled.get())
+                    render_prop_failure(middleware.as_ref(), error, render_request.get().map(Arc::as_ref))
                 },
             )
             .await;
@@ -763,7 +773,7 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
         {
             session.reflash();
         }
-        if let Some(flash) = flashed.get().cloned() {
+        if let Some(flash) = flashed {
             response.extensions_mut().insert(flash);
         }
 
@@ -816,12 +826,12 @@ fn guard_head_prop<'a>(name: &str, kind: &str, mut keys: impl Iterator<Item = &'
 async fn render_prop_failure<M: Middleware>(
     middleware: &M,
     error: Error,
-    request: Option<&Arc<http::request::Parts>>,
+    request: Option<&Parts>,
 ) -> axum::response::Response {
     let (Some(context), Some(parts)) = (Context::current(), request) else {
         return error.into_response();
     };
-    let request = Request::from_http(http::Request::from_parts(Parts::clone(parts), Body::empty()));
+    let request = Request::from_http(http::Request::from_parts(parts.clone(), Body::empty()));
 
     // The failed render used up the shared props, so share them again for the error page...
     if middleware.error_page().is_some()
@@ -834,7 +844,7 @@ async fn render_prop_failure<M: Middleware>(
                     inertia.share(key, prop.rescue());
                 }
             }
-            Err(share_error) => crate::report(share_error),
+            Err(share_error) => crate::error::report_from_framework(share_error),
         }
         share_head(inertia, &context, true);
     }
@@ -845,11 +855,19 @@ async fn render_prop_failure<M: Middleware>(
 struct AppRootView<M> {
     middleware: Arc<M>,
     failure: Arc<Mutex<Option<Error>>>,
+    discovery: Option<String>,
 }
 
 impl<M: Middleware> ::inertia::RootView for AppRootView<M> {
     fn render(&self, view: &::inertia::View<'_>) -> String {
-        let rendered = root_head(view).and_then(|head| self.middleware.root_view(&RootPage { view, head: &head }));
+        let body = self.discovery.as_ref().map(|tag| format!("{}{tag}", view.body));
+        let rendered = root_head(view).and_then(|head| {
+            self.middleware.root_view(&RootPage {
+                view,
+                head: &head,
+                body: body.as_deref().unwrap_or(view.body),
+            })
+        });
 
         match rendered {
             Ok(html) => html.into_string(),
@@ -883,6 +901,7 @@ fn root_head(view: &::inertia::View<'_>) -> Result<String> {
 pub struct RootPage<'a> {
     view: &'a ::inertia::View<'a>,
     head: &'a str,
+    body: &'a str,
 }
 
 impl RootPage<'_> {
@@ -901,7 +920,7 @@ impl RootPage<'_> {
     /// The page's body: the page data and the element that the app mounts in. When SSR is on,
     /// the element holds the server-rendered markup.
     pub fn body(&self) -> Html {
-        Html::raw(self.view.body)
+        Html::raw(self.body)
     }
 
     /// Whether the page was server-side rendered.
@@ -964,30 +983,39 @@ fn error_pages(inertia: ::inertia::Inertia, component: String) -> ErrorPages {
     }))
 }
 
-fn config<T: Middleware>(middleware: &Arc<T>, failure: &Arc<Mutex<Option<Error>>>, request: &Request) -> Config {
+fn layer<M: Middleware>(middleware: &Arc<M>, failure: &Arc<Mutex<Option<Error>>>, request: &Request) -> InertiaLayer {
+    let capture = request.extension::<devtools::Capture>().cloned();
+    if let Some(capture) = &capture {
+        capture.mark(request);
+    }
+
     let settings = request.shared_config();
     let vite = crate::view::assets(&settings);
-
-    let config = Config::new().root_view(AppRootView {
+    let mut config = Config::new().root_view(AppRootView {
         middleware: Arc::clone(middleware),
         failure: Arc::clone(failure),
+        discovery: capture.as_ref().map(devtools::Capture::discovery),
     });
+    if let Some(capture) = capture {
+        config = config.observe_page(move |page| capture.page(page));
+    }
 
-    let config = match middleware.version() {
+    config = match middleware.version() {
         Some(version) => config.version(version),
         None => config.version_with(move || vite.manifest_hash().unwrap_or_default()),
     };
 
     if settings.inertia.ssr {
-        config.ssr(
+        config = config.ssr(
             HttpGateway::new()
                 .hot_file(settings.app.public_path("hot"))
                 .bundle(settings.app.base_path.join("bootstrap/ssr/app.js"))
                 .watch(settings.app.debug),
-        )
-    } else {
-        config
+        );
     }
+
+    InertiaLayer::new(middleware.configure(config))
+        .session(|parts| parts.extensions.get::<crate::session::Session>().cloned())
 }
 
 /// Inertia keeps its flash data and validation errors in the request's [`Session`](crate::session::Session).

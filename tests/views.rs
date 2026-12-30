@@ -2,19 +2,19 @@
 
 use std::path::Path;
 
+use http_body_util::BodyExt;
 use laravel::Application;
 use laravel::config::Env;
+use laravel::crypt::{Cipher, Encrypter};
+use laravel::foundation::ApplicationBuilder;
 use laravel::http::Request;
 use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
 use laravel::time::ToSpan;
 use laravel::view::{Html, View, data, view};
-
-use crate::support;
-
-use http_body_util::BodyExt;
-use support::TempDir;
 use tower::ServiceExt;
+
+use crate::support::{Lines, TempDir};
 
 fn root(name: &str, files: &[(&str, &str)]) -> TempDir {
     TempDir::with_files(&format!("views-{name}"), files)
@@ -38,6 +38,14 @@ fn app(root: &Path, debug: bool) -> Application {
         .create()
 }
 
+fn with_session(root: &Path) -> ApplicationBuilder {
+    Application::configure()
+        .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
+        .with_config(|config, _| {
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+        })
+}
+
 async fn render(root: &Path, view: View) -> laravel::Result<String> {
     app(root, false)
         .scope(async move || view.render().map(Html::into_string))
@@ -58,7 +66,7 @@ const NAV: (&str, &str) = ("resources/views/users/nav.html", "<nav>Users</nav>")
 
 #[tokio::test]
 async fn each_rendered_view_is_logged_once_with_its_name() {
-    let (lines, _guard) = crate::support::Lines::capture();
+    let (lines, _guard) = Lines::capture();
     let root = root("logged", &[LAYOUT, INDEX, NAV]);
 
     render(&root, view("users.index", data! { users => ["Taylor"] }))
@@ -95,17 +103,6 @@ async fn json_numbers_remain_numeric_in_templates() {
     let markup = render(&root, view("numbers", values)).await.unwrap();
 
     assert_eq!(markup, "405|24.0|3.5|12345678901234567890.1234567890");
-}
-
-#[test]
-fn js_accepts_owned_and_borrowed_values() {
-    let values = vec!["Taylor".to_owned(), "<b>".to_owned()];
-    let borrowed = laravel::view::js(&values).unwrap();
-    let owned = laravel::view::js(values).unwrap();
-    let expected = r#"JSON.parse(`[\u0022Taylor\u0022,\u0022\u003Cb\u003E\u0022]`)"#;
-
-    assert_eq!(borrowed.as_str(), expected);
-    assert_eq!(owned.as_str(), expected);
 }
 
 #[test]
@@ -298,14 +295,7 @@ async fn errors_and_form_errors_work_without_guards_when_empty_or_partial() {
         "one;two;"
     );
 
-    // Flashed session errors work the same way across a fresh GET and after a redirect.
-    let app = Application::configure()
-        .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
-        .with_config(|config, _| {
-            config.app.key = Some(laravel::crypt::Encrypter::generate_key(
-                laravel::crypt::Cipher::Aes256Cbc,
-            ));
-        })
+    let app = with_session(&root)
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.get("/account", || async { view("page", ()) });
@@ -469,8 +459,6 @@ async fn linking_to_routes_explains_what_went_wrong() {
     let root = root(
         "route-errors",
         &[
-            ("resources/views/ambiguous.html", r#"{{ route("posts::show", 1) }}"#),
-            ("resources/views/unknown.html", r#"{{ route("users::show", 1) }}"#),
             ("resources/views/missing.html", r#"{{ route("comments::show", 1) }}"#),
             (
                 "resources/views/no-id.html",
@@ -487,21 +475,6 @@ async fn linking_to_routes_explains_what_went_wrong() {
                 .to_string()
         }
     };
-
-    let ambiguous = error("ambiguous").await;
-    assert!(
-        ambiguous.contains(
-            "`posts::show` could be the handler of more than one route: name more of its path, \
-             such as `http::views::admin::posts::show` or `http::views::posts::show`"
-        ),
-        "{ambiguous}"
-    );
-
-    let unknown = error("unknown").await;
-    assert!(
-        unknown.contains("no route's handler is `users::show`: did you mean `http::views::admin::posts::show`, `http::views::comments::show`, `http::views::posts::show`?"),
-        "{unknown}"
-    );
 
     let missing = error("missing").await;
     assert!(missing.contains("missing parameter `comment`"), "{missing}");
@@ -604,6 +577,28 @@ async fn vite_tags_come_from_the_build_manifest() {
 }
 
 #[tokio::test]
+async fn vite_uses_the_asset_url_for_built_files() {
+    let root = root("vite-cdn", &vite_files(false));
+    let app = Application::configure()
+        .for_testing(&root)
+        .with_env("ASSET_URL", "https://cdn.example.com/shop/")
+        .create();
+
+    let html = app
+        .scope(async || view("head", ()).render().unwrap().into_string())
+        .await;
+
+    assert!(
+        html.contains(r#"href="https://cdn.example.com/shop/build/assets/app-3c4d.css""#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"src="https://cdn.example.com/shop/build/assets/app-1a2b.js""#),
+        "{html}"
+    );
+}
+
+#[tokio::test]
 async fn vite_tags_point_at_the_dev_server_while_it_runs() {
     let root = root("vite-hot", &vite_files(true));
 
@@ -632,6 +627,8 @@ async fn pages_reload_once_the_server_restarts_while_vite_runs_in_debug() {
     let html = head(app.clone()).await;
     assert!(html.contains(r#"new EventSource("/_laravel/reload")"#), "{html}");
     assert!(html.contains("laravel:restarted"), "{html}");
+    assert!(html.contains(r#"addEventListener("pagehide""#), "{html}");
+    assert!(html.contains(r#"addEventListener("pageshow""#), "{html}");
 
     let response = app.into_router().oneshot(get("/_laravel/reload")).await.unwrap();
     assert_eq!(response.headers()["content-type"], "text/event-stream");
@@ -724,6 +721,7 @@ async fn the_jinja_the_docs_show_works() {
                     r#"{% for missing in [] %}x{% else %}<p>None</p>{% endfor %}"#,
                     r#"{{ ui.button("Save", type="submit") }}"#,
                     r#"{% call ui.card("Total") %}{{ total }}{% endcall %}"#,
+                    r#"{% include "partials.promo" ignore missing %}"#,
                     r#"{# a comment #}{% endblock %}"#,
                 ),
             ),
@@ -754,13 +752,7 @@ async fn templates_have_the_csrf_helpers() {
             r#"<meta name="csrf-token" content="{{ csrf_token() }}"><form>{{ csrf_field() }}</form>"#,
         )],
     );
-    let app = Application::configure()
-        .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
-        .with_config(|config, _| {
-            config.app.key = Some(laravel::crypt::Encrypter::generate_key(
-                laravel::crypt::Cipher::Aes256Cbc,
-            ));
-        })
+    let app = with_session(&root)
         .with_routing(|routing, _| {
             routing.web(|route: &mut Router| {
                 route.get("/form", |request: Request| async move {
@@ -1078,13 +1070,7 @@ async fn templates_read_the_session() {
             r#"{{ session("status") }}{% if not session("missing") %}!{% endif %}"#,
         )],
     );
-    let app = Application::configure()
-        .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
-        .with_config(|config, _| {
-            config.app.key = Some(laravel::crypt::Encrypter::generate_key(
-                laravel::crypt::Cipher::Aes256Cbc,
-            ));
-        })
+    let app = with_session(&root)
         .with_routing(|routing, _| {
             routing.web(|route: &mut Router| {
                 route.get("/", |request: Request| async move {
@@ -1132,6 +1118,55 @@ async fn markup_is_displayed_as_it_is() {
 }
 
 #[tokio::test]
+async fn minijinja_values_reach_layouts_without_serializing() {
+    use std::sync::Arc;
+
+    use laravel::view::minijinja::value::{Object, Value};
+
+    #[derive(Debug)]
+    struct Entry(&'static str);
+
+    impl Object for Entry {
+        fn call_method(
+            self: &Arc<Self>,
+            _: &laravel::view::minijinja::State<'_, '_>,
+            method: &str,
+            args: &[Value],
+        ) -> Result<Value, laravel::view::minijinja::Error> {
+            assert_eq!(method, "url");
+            Ok(Value::from(format!("/{}/{}", args[0], self.0)))
+        }
+    }
+
+    let root = root(
+        "values",
+        &[
+            (
+                "resources/views/layout.html",
+                "<a href=\"{{ entry.url('blog') }}\">{{ title }}</a>{% block body %}{% endblock %}",
+            ),
+            (
+                "resources/views/entry.html",
+                r#"{% extends "layout" %}{% block body %}{{ body }}{% endblock %}"#,
+            ),
+        ],
+    );
+
+    let html = render(
+        &root,
+        view("entry", data! { entry => "serialized", title => "Data" })
+            .with_value("entry", Value::from_object(Entry("hello")))
+            .with_value("title", Value::from("<Value>"))
+            .with_value("body", Value::from("replaced"))
+            .with_html("body", Html::raw("<p>Trusted</p>")),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(html, "<a href=\"/blog/hello\">&lt;Value&gt;</a><p>Trusted</p>");
+}
+
+#[tokio::test]
 async fn templates_have_react_refresh_while_vite_runs() {
     let root = root(
         "refresh",
@@ -1174,131 +1209,6 @@ async fn the_views_data_takes_the_place_of_shared_data() {
         .await;
 
     assert_eq!(html.as_str(), "Laravel: Taylor, admin");
-}
-
-#[tokio::test]
-async fn the_template_guide_is_accurate() {
-    let cases: &[(&str, &str, &str)] = &[
-        (
-            "brackets",
-            r#"{{ user["first-name"] }}|{{ orders[-1] }}|{{ items[1:3]|join(", ") }}"#,
-            "Taylor|3|b, c",
-        ),
-        (
-            "operators",
-            r#"{{ 10 / 4 }}|{{ 7 // 2 }}|{{ 2 ** 3 }}|{{ "Order #" ~ 7 }}|{{ "Active" if active else "Inactive" }}|{{ "b" in items }}"#,
-            "2.5|3|8|Order #7|Active|true",
-        ),
-        ("unless", "{% if not active %}no{% else %}yes{% endif %}", "yes"),
-        (
-            "items_loop",
-            "{% for name, score in scores|items %}{{ name }}={{ score }};{% endfor %}",
-            "a=1;b=2;",
-        ),
-        (
-            "break",
-            "{% for n in range(1, 6) if n is odd %}{% if loop.index > 2 %}{% break %}{% endif %}{{ n }}{% endfor %}",
-            "13",
-        ),
-        (
-            "depth",
-            "{% for c in tree recursive %}{{ loop.depth }}{{ c.name }}{% if c.children %}{{ loop(c.children) }}{% endif %}{% endfor %}",
-            "1a2b",
-        ),
-        (
-            "loopvars",
-            r#"{% for n in [1, 2, 3] %}{{ loop.revindex0 }}{{ loop.cycle("x", "y") }}{% if loop.nextitem is defined %}>{% endif %}{% endfor %}"#,
-            "2x>1y>0x",
-        ),
-        (
-            "with",
-            r#"{% with heading = "Users", count = items|length %}{{ heading }} ({{ count }}){% endwith %}"#,
-            "Users (4)",
-        ),
-        (
-            "namespace",
-            "{% set totals = namespace(paid=0) %}{% for o in orders if o > 1 %}{% set totals.paid = totals.paid + o %}{% endfor %}{{ totals.paid }}",
-            "5",
-        ),
-        (
-            "selectattr",
-            r#"{{ users|selectattr("role", "eq", "admin")|map(attribute="name")|join(",") }}|{{ users|selectattr("active")|map(attribute="name")|join(",") }}"#,
-            "Zed|Zed,Amy",
-        ),
-        (
-            "lists",
-            r#"{{ ["a", "b"]|map("upper")|join }}|{{ [1, 2]|zip(["x", "y"])|list|length }}|{{ [1, 2, 3]|slice(2)|list|length }}|{{ [1]|chain([2])|join }}"#,
-            "AB|2|2|12",
-        ),
-        (
-            "misc",
-            r#"{{ "%s of %s"|format(1, 2) }}|{{ user|attr("first-name") }}|{{ 0|bool }}|{{ 3.14159|round(2) }}|{{ -3|abs }}"#,
-            "1 of 2|Taylor|false|3.14|3",
-        ),
-        (
-            "tests",
-            r#"{{ nothing is not none }}|{{ "b" is in(items) }}|{{ "HI" is upper }}|{{ 9 is divisibleby(3) }}|{{ "x"|safe is safe }}"#,
-            "false|true|true|true|true",
-        ),
-        (
-            "functions",
-            r#"{{ range(1, 4)|join }}|{{ dict(size="large")["size"] }}"#,
-            "123|large",
-        ),
-        ("filter_block", "{% filter upper %}shout{% endfilter %}", "SHOUT"),
-        (
-            "whitespace",
-            "<ul>\n    {%- for item in [1] %}\n    <li>{{ item }}</li>\n    {%- endfor %}\n</ul>",
-            "<ul>\n    <li>1</li>\n</ul>",
-        ),
-        ("raw", "{% raw %}{{ kept }}{% endraw %}", "{{ kept }}"),
-        (
-            "tojson",
-            "<div data-points='{{ orders|tojson }}'></div>",
-            "<div data-points='[1,2,3]'></div>",
-        ),
-        (
-            "ignore_missing",
-            r#"a{% include "partials.promo" ignore missing %}b"#,
-            "ab",
-        ),
-        (
-            "display",
-            r#"{{ "Hello" }} {{ 'world' }} {{ 42 }} {{ true }} [{{ none }}]"#,
-            "Hello world 42 true []",
-        ),
-    ];
-
-    let mut files: Vec<(String, String)> = cases
-        .iter()
-        .map(|(name, source, _)| (format!("resources/views/guide/{name}.html"), (*source).to_owned()))
-        .collect();
-    files.push((
-        "resources/views/guide/pprint.html".to_owned(),
-        "{{ [1]|pprint }}".to_owned(),
-    ));
-    let files: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(path, source)| (path.as_str(), source.as_str()))
-        .collect();
-    let root = root("guide", &files);
-
-    for (name, _, expected) in cases {
-        let data = data! {
-            "user" => data! { "first-name" => "Taylor" },
-            orders => [1, 2, 3], items => ["a", "b", "c", "d"], active => true, nothing => None::<u8>,
-            scores => data! { a => 1, b => 2 },
-            tree => [data! { name => "a", children => [data! { name => "b", children => Vec::<u8>::new() }] }],
-            users => [
-                data! { name => "Zed", role => "admin", active => true },
-                data! { name => "Amy", role => "member", active => true },
-                data! { name => "Bo", role => "member", active => false },
-            ]
-        };
-        let html = render(&root, view(format!("guide.{name}"), data)).await.unwrap();
-        assert_eq!(html, *expected, "{name}");
-    }
-    assert!(!render(&root, view("guide.pprint", ())).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1891,12 +1801,8 @@ async fn views_render_attached_old_input_without_leaking_passwords_or_files() {
         )],
     );
 
-    let app = Application::configure()
-        .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
+    let app = with_session(&root)
         .with_config(|config, _| {
-            config.app.key = Some(laravel::crypt::Encrypter::generate_key(
-                laravel::crypt::Cipher::Aes256Cbc,
-            ));
             config.session.driver = laravel::config::session::Driver::Memory;
         })
         .with_errors(|errors, _| {

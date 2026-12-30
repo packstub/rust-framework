@@ -1,8 +1,7 @@
 //! `laravel::slack`, which the `laravel-rust` package documents.
 
 mod blocks;
-#[doc(hidden)]
-pub mod channel;
+pub(crate) mod channel;
 mod check;
 mod install;
 mod interaction;

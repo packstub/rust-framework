@@ -51,7 +51,7 @@ pub(crate) async fn eventually(mut done: impl AsyncFnMut() -> laravel::Result<bo
 /// What every store with locks keeps, checked here on the memory store and in `cache_database` on
 /// each database. Run it inside a scope of `app`.
 pub(crate) async fn store_contract(app: &Application, cache: &Repository) -> laravel::Result<()> {
-    // Database rows expire on whole seconds, so start on one to keep each lifetime exact...
+    // Start on a whole second so database expiration rounding doesn't skew lifetimes...
     app.travel_to("2026-10-12T12:00:00Z".parse::<laravel::time::Timestamp>()?);
 
     cache.put("user", vec!["Taylor", "Abigail"], MINUTE).await?;
@@ -555,8 +555,9 @@ pub(crate) async fn concurrency_contract() -> laravel::Result<()> {
 
     // Concurrent attempts swap the same bucket, and exactly the limit succeed...
     let limit = laravel::rate_limit::Limit::per_minute(3);
-    let tasks =
-        (0..10).map(|_| laravel::task::spawn(async move { laravel::rate_limit::attempt("imports", limit).await }));
+    let tasks: Vec<_> = (0..10)
+        .map(|_| laravel::task::spawn(async move { laravel::rate_limit::attempt("imports", limit).await }))
+        .collect();
     let mut allowed = 0;
     for task in tasks {
         allowed += usize::from(task.await.expect("the task doesn't panic")?.is_ok());
@@ -790,9 +791,10 @@ async fn restored_locks_are_released_by_their_owner_token() -> laravel::Result<(
 
             let restored = cache::restore_lock("processing", lock.owner())?;
             assert!(restored.is_owned().await?);
+            let error = restored.acquire().await.unwrap_err();
             assert!(
-                restored.acquire().await.is_err(),
-                "a restored lock has no duration to take it for"
+                error.to_string().contains("needs a duration longer than zero"),
+                "a restored lock has no duration to take it for: {error}"
             );
             assert!(restored.refresh().await.is_err());
             assert!(restored.refresh_for(MINUTE).await?);
@@ -862,16 +864,6 @@ async fn lock_names_carry_the_prefix_and_stores_without_locks_fail() -> laravel:
         Ok(())
     })
     .await
-}
-
-#[tokio::test]
-async fn locks_need_a_duration() {
-    let error = app()
-        .scope(async || cache::lock("reports", Duration::ZERO)?.acquire().await)
-        .await
-        .unwrap_err();
-
-    assert!(error.to_string().contains("needs a duration longer than zero"));
 }
 
 #[tokio::test]

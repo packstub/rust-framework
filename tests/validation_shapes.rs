@@ -452,3 +452,19 @@ async fn map_fields_check_the_rules_of_every_entry() {
         .assert_ok()
         .assert_see("abc 1 passport=passport.png");
 }
+
+#[tokio::test]
+async fn allowed_keys_caps_unexpected_output_on_large_arrays() {
+    let input = serde_json::from_value(json!({ "items": vec![0; 50_000] })).unwrap();
+
+    let rules = Rules::new().field("items", [Rule::allowed_keys(["0"]).message("Unexpected: :unexpected")]);
+    let Err(laravel::validation::ValidationError::Invalid(errors)) = rules.validate(&input).await else {
+        panic!("expected allowed_keys failure");
+    };
+    let message = &errors.errors()["items"][0];
+    assert!(message.starts_with("Unexpected: 1, 2, 3"));
+    assert!(message.len() <= 5 * 1024, "message grew to {} bytes", message.len());
+
+    let required = Rules::new().field("items", [Rule::required_keys(["0", "49999"])]);
+    required.validate(&input).await.unwrap();
+}

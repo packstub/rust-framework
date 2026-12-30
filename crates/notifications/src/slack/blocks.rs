@@ -436,7 +436,7 @@ impl Button {
     }
 }
 
-/// What a [`Button`] does when someone clicks it...
+/// What a [`Button`] does when someone clicks it.
 #[derive(Debug, Clone)]
 pub(super) enum Target {
     Link(String),
@@ -602,7 +602,7 @@ impl Choices {
         }
     }
 
-    /// The menu's action ID, which differs between menus with different options...
+    /// The menu's action ID, which differs between menus with different options.
     fn action_id(&self, kind: &str) -> String {
         let values: Vec<&str> = self.options.iter().map(|(_, action)| action.json()).collect();
         Encoded::id(self.name, kind, &values.join("\n"))
@@ -672,7 +672,7 @@ impl Picker {
         }
     }
 
-    /// A picker has no value of its own, so its action ID holds the action...
+    /// A picker has no value of its own, so its action ID holds the action.
     pub(super) fn action_id(&self) -> String {
         format!("{}#{}", self.action.name, self.action.json())
     }

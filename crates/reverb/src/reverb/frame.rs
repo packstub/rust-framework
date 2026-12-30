@@ -76,19 +76,7 @@ pub(super) fn member_removed(channel: &str, user_id: &Value) -> Frame {
 
 /// An event the application published, whose `data` the application already encoded.
 pub(super) fn event(name: &str, data: &str, channel: &str) -> Frame {
-    #[derive(Serialize)]
-    struct Event<'a> {
-        event: &'a str,
-        data: &'a str,
-        channel: &'a str,
-    }
-
-    json(&Event {
-        event: name,
-        data,
-        channel,
-    })
-    .into()
+    encode(name, Some(data), Some(channel))
 }
 
 /// A client event, which carries its `data` as JSON rather than as an encoded string.

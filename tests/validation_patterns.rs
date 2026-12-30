@@ -4,11 +4,11 @@ use laravel::Application;
 use laravel::config::Env;
 use laravel::http::Json;
 use laravel::routing::Router;
+use laravel::str::Ulid;
 use laravel::testing::MakesHttpRequests;
 use laravel::validation::{Rule, Rules, Valid, Validate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use ulid::Ulid;
 use uuid::Uuid;
 
 use crate::validation::errors;
@@ -133,14 +133,14 @@ async fn json_and_form_text_decode_into_identifier_and_ip_types() {
     let app = app();
     let response = app
         .post("/api/endpoints")
-        .json(json!({"id": V7.to_uppercase(), "request_id": ULID.to_lowercase(),
+        .json(json!({"id": V7.to_uppercase(), "request_id": ULID,
             "address": "2001:0DB8:0000:0000:0000:0000:0000:0001", "ipv4": "192.0.2.1",
             "ipv6": "::FFFF:192.0.2.1", "ids": [V4.to_uppercase()]}))
         .await;
     response.assert_ok();
     assert_eq!(
         response.json(),
-        json!({"id": V7, "request_id": ULID, "address": "2001:db8::1",
+        json!({"id": V7, "request_id": ULID.to_lowercase(), "address": "2001:db8::1",
         "ipv4": "192.0.2.1", "ipv6": "::ffff:192.0.2.1", "ids": [V4]})
     );
 

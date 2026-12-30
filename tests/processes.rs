@@ -308,6 +308,35 @@ async fn output_callbacks_receive_chunks_as_they_are_read() {
     assert!(received.len() >= 3);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_callback_receives_the_rest_of_the_output_after_exit() {
+    let root = TempDir::new("process-slow-callback");
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let collected = Arc::clone(&received);
+
+    app(&root)
+        .scope(async || {
+            // Wait for the shell to be reaped so both pipes have output during the drain...
+            let result =
+                Process::shell("(while kill -0 $$ 2>/dev/null; do sleep 0.001; done; echo out; echo err >&2) &")
+                    .on_output(move |output| {
+                        std::thread::sleep(Duration::from_millis(150));
+                        collected.lock().unwrap().push(output.clone());
+                    })
+                    .run()
+                    .await
+                    .unwrap();
+
+            assert_eq!(result.output(), "out\n");
+            assert_eq!(result.error_output(), "err\n");
+        })
+        .await;
+
+    let received = received.lock().unwrap();
+    assert_eq!(written(&received, OutputKind::Stdout), "out\n");
+    assert_eq!(written(&received, OutputKind::Stderr), "err\n");
+}
+
 #[tokio::test]
 async fn started_processes_stream_chunks_without_waiting_for_line_endings() {
     let root = TempDir::new("process-start");

@@ -11,9 +11,7 @@ use laravel::inertia::{self, Inertia, props};
 use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
 
-use crate::support;
-
-use support::TempDir;
+use crate::support::TempDir;
 
 fn root(name: &str) -> TempDir {
     TempDir::with_files(

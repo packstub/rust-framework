@@ -55,9 +55,7 @@ impl Message {
     pub fn json<T: DeserializeOwned>(&self) -> crate::Result<T> {
         Ok(serde_json::from_slice(&self.body)?)
     }
-}
 
-impl Message {
     pub(super) fn from_msg(message: &Msg) -> Self {
         Self {
             channel: message.get_channel_name().to_owned(),

@@ -316,12 +316,6 @@ mod tests {
         assert!(expand(syn::parse_str("struct Example<T>(T);").unwrap()).is_ok());
     }
 
-    #[test]
-    fn unknown_options_are_errors() {
-        let error = expand(syn::parse_str("#[event(in_transacton)] struct Example;").unwrap()).unwrap_err();
-        assert!(error.to_string().contains("expected `at_dispatch`"), "{error}");
-    }
-
     fn generated(input: &str) -> String {
         let output = expand(syn::parse_str(input).unwrap()).unwrap();
         syn::parse2::<syn::File>(output.clone()).unwrap();
@@ -365,8 +359,9 @@ mod tests {
     }
 
     #[test]
-    fn invalid_broadcast_options_are_errors() {
+    fn invalid_options_are_errors() {
         for (options, expected) in [
+            ("in_transacton", "expected `at_dispatch`"),
             ("broadcast, broadcast", "duplicate"),
             ("broadcast(immediately, immediately)", "duplicate"),
             ("at_dispatch, at_dispatch", "duplicate"),

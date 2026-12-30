@@ -2,6 +2,8 @@
 //! read-through disks.
 
 use super::Env;
+use crate::time::ExactDuration;
+use jiff::ZonedDateTimeArithmetic;
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
 
@@ -144,6 +146,7 @@ impl LocalDisk {
             public: false,
         }
     }
+
     /// Sets the URL path where the application serves the disk's files.
     ///
     /// Each mount needs its own path, and the path can't be `/`. The longest matching mount wins,
@@ -155,6 +158,7 @@ impl LocalDisk {
         self.mount = Some(mount.into());
         self
     }
+
     /// Lets anyone download the disk's files from its mount, without a signed URL.
     pub fn public(mut self) -> Self {
         self.public = true;
@@ -201,6 +205,8 @@ pub struct S3Disk {
     pub bucket: String,
     /// The region that requests are signed for, read from `AWS_DEFAULT_REGION`.
     pub region: String,
+    /// The path prefix within the bucket, read from `AWS_PREFIX`. Defaults to the bucket root.
+    pub prefix: String,
     /// The endpoint of an S3-compatible service other than AWS, read from `AWS_ENDPOINT`.
     pub endpoint: Option<String>,
     /// Whether URLs put the bucket in the path instead of the host, read from
@@ -210,13 +216,32 @@ pub struct S3Disk {
     pub credentials: Option<S3Credentials>,
     /// The base of the disk's public URLs, such as a CDN's URL, read from `AWS_URL`.
     pub public_url: Option<String>,
+    /// How long opening a connection may take, or `None` for the AWS SDK's default of 3.1
+    /// seconds.
+    pub connect_timeout: Option<ExactDuration>,
+    /// How long each attempt at a request may take, or `None` to wait without a limit. The limit
+    /// includes sending a file's contents, but not reading a downloaded file's contents. The AWS
+    /// SDK retries an attempt that times out, as it retries other failed attempts.
+    pub timeout: Option<ExactDuration>,
+    /// The server-side encryption to request for the files that the disk writes, such as `AES256`
+    /// or `aws:kms`, or `None` for the bucket's default.
+    pub server_side_encryption: Option<String>,
+    /// The ID, ARN, or alias of the KMS key to encrypt files with, or `None` for the AWS managed
+    /// key. S3 accepts a key only with a KMS encryption, such as `aws:kms`.
+    pub kms_key_id: Option<String>,
+    /// Whether to encrypt files with an S3 Bucket Key, which makes fewer requests to KMS. When
+    /// `false`, the bucket's own setting applies.
+    pub bucket_key_enabled: bool,
+    /// The storage class of the files that the disk writes, such as `STANDARD_IA`, or `None` for
+    /// S3's default, `STANDARD`.
+    pub storage_class: Option<String>,
 }
 
 impl S3Disk {
     /// Reads the disk from the environment. Unless both an access key ID and a secret access key
     /// are set, the disk uses the AWS SDK's default credential chain.
     ///
-    /// `from_env` reads `AWS_BUCKET`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT`, `AWS_URL`,
+    /// `from_env` reads `AWS_BUCKET`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_ENDPOINT`, `AWS_URL`,
     /// `AWS_USE_PATH_STYLE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and
     /// `AWS_SESSION_TOKEN`. The region defaults to `us-east-1`. Looking up the disk fails when the
     /// bucket name is empty.
@@ -226,6 +251,7 @@ impl S3Disk {
             env.get::<String>("AWS_DEFAULT_REGION")
                 .unwrap_or_else(|| "us-east-1".into()),
         );
+        disk.prefix = env.get("AWS_PREFIX").unwrap_or_default();
         disk.endpoint = env.get("AWS_ENDPOINT");
         disk.public_url = env.get("AWS_URL");
         disk.path_style = env.get("AWS_USE_PATH_STYLE_ENDPOINT").unwrap_or(false);
@@ -244,11 +270,24 @@ impl S3Disk {
         Self {
             bucket: bucket.into(),
             region: region.into(),
+            prefix: String::new(),
             endpoint: None,
             path_style: false,
             credentials: None,
             public_url: None,
+            connect_timeout: None,
+            timeout: None,
+            server_side_encryption: None,
+            kms_key_id: None,
+            bucket_key_enabled: false,
+            storage_class: None,
         }
+    }
+
+    /// Stores files under this prefix. Paths and listings stay relative to the disk root.
+    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = prefix.into();
+        self
     }
 
     /// Sends requests to another S3-compatible endpoint, such as Cloudflare R2 or MinIO.
@@ -278,6 +317,66 @@ impl S3Disk {
     /// Sets the base URL for public file URLs, such as a CDN domain.
     pub fn public_url(mut self, url: impl Into<String>) -> Self {
         self.public_url = Some(url.into());
+        self
+    }
+
+    /// Sets how long opening a connection may take, such as `1.seconds()`. The default is the AWS
+    /// SDK's 3.1 seconds.
+    pub fn connect_timeout(mut self, timeout: impl Into<ZonedDateTimeArithmetic>) -> Self {
+        self.connect_timeout = Some(crate::clock::exact_duration(timeout).into());
+        self
+    }
+
+    /// Sets how long each attempt at a request may take, such as `30.seconds()`. By default,
+    /// requests wait without a limit.
+    ///
+    /// ```
+    /// use laravel::config::filesystems::S3Disk;
+    /// use laravel::time::ToSpan;
+    ///
+    /// let documents = S3Disk::new("acme-documents", "eu-west-1")
+    ///     .connect_timeout(1.seconds())
+    ///     .timeout(30.seconds());
+    /// ```
+    pub fn timeout(mut self, timeout: impl Into<ZonedDateTimeArithmetic>) -> Self {
+        self.timeout = Some(crate::clock::exact_duration(timeout).into());
+        self
+    }
+
+    /// Requests server-side encryption, such as `AES256` or `aws:kms`, for every file that the
+    /// disk writes or copies, and for uploads through its temporary URLs.
+    ///
+    /// ```
+    /// use laravel::config::filesystems::S3Disk;
+    ///
+    /// let uploads = S3Disk::new("acme-uploads", "eu-west-1")
+    ///     .server_side_encryption("aws:kms")
+    ///     .kms_key_id("alias/uploads")
+    ///     .bucket_key_enabled();
+    /// ```
+    pub fn server_side_encryption(mut self, algorithm: impl Into<String>) -> Self {
+        self.server_side_encryption = Some(algorithm.into());
+        self
+    }
+
+    /// Encrypts files with this KMS key, given by its ID, ARN, or alias. Also set
+    /// [`server_side_encryption`](Self::server_side_encryption) to a KMS encryption, such as
+    /// `aws:kms`, because S3 rejects a key without one.
+    pub fn kms_key_id(mut self, key: impl Into<String>) -> Self {
+        self.kms_key_id = Some(key.into());
+        self
+    }
+
+    /// Encrypts files with an S3 Bucket Key, which makes fewer requests to KMS.
+    pub fn bucket_key_enabled(mut self) -> Self {
+        self.bucket_key_enabled = true;
+        self
+    }
+
+    /// Sets the storage class, such as `STANDARD_IA`, of every file that the disk writes or
+    /// copies, and of uploads through its temporary URLs.
+    pub fn storage_class(mut self, class: impl Into<String>) -> Self {
+        self.storage_class = Some(class.into());
         self
     }
 }
@@ -404,11 +503,13 @@ impl ReadThroughDisk {
             promotion: Promotion::BestEffort,
         }
     }
+
     /// Leaves files that reads find on the fallback where they are, with [`Promotion::Disabled`].
     pub fn without_promotion(mut self) -> Self {
         self.promotion = Promotion::Disabled;
         self
     }
+
     /// Makes a read fail when copying the file to the primary fails, with [`Promotion::Required`].
     pub fn throw_on_promotion_failure(mut self) -> Self {
         self.promotion = Promotion::Required;
@@ -434,16 +535,19 @@ impl From<LocalDisk> for DiskConfig {
         Self::Local(value)
     }
 }
+
 impl From<S3Disk> for DiskConfig {
     fn from(value: S3Disk) -> Self {
         Self::S3(value)
     }
 }
+
 impl From<LaravelCloudDisk> for DiskConfig {
     fn from(value: LaravelCloudDisk) -> Self {
         Self::LaravelCloud(value)
     }
 }
+
 impl From<ReadThroughDisk> for DiskConfig {
     fn from(value: ReadThroughDisk) -> Self {
         Self::ReadThrough(value)

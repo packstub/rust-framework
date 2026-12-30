@@ -2,6 +2,7 @@ use crate::support::on_each_database;
 use laravel::Application;
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, col, values};
+use laravel::numeric::Decimal;
 
 fn app(connection: ConnectionConfig) -> Application {
     Application::configure()
@@ -32,6 +33,29 @@ async fn orders() -> laravel::Result<()> {
         .await?;
 
     Ok(())
+}
+
+async fn computed_amounts_compare_with_decimals_as_numbers(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        orders().await?;
+        let minimum: Decimal = "100.00".parse()?;
+        let totals = db::table("orders")
+            .select(("status", col("total").sum().alias("revenue")))
+            .group_by(["status"]);
+        let paid = db::table(db::sub(totals, "totals"))
+            .filter(col("revenue").gt(&minimum))
+            .pluck::<String>("status")
+            .await?;
+        let deleted = db::table("orders")
+            .filter(db::raw!("total * 2 < {minimum}"))
+            .delete()
+            .await?;
+
+        assert_eq!((paid, deleted), (vec!["paid".to_owned()], 1));
+
+        Ok(())
+    })
+    .await
 }
 
 async fn count_reads_the_rows_a_query_with_having_but_no_grouping_returns(app: Application) -> laravel::Result<()> {
@@ -113,6 +137,8 @@ async fn aggregates_of_a_union_read_columns_any_member_qualifies(app: Applicatio
 
         assert_eq!(union.sum::<i64>("refunded.total").await?, Some(490));
         assert_eq!(union.max::<i64>(col("paid.total") * 2).await?, Some(500));
+        let total = col("refunded.total");
+        assert_eq!(union.max::<i64>(db::raw!("{total} * 2")).await?, Some(500));
 
         Ok(())
     })
@@ -223,6 +249,7 @@ async fn union_aggregates_read_joined_columns_by_position(app: Application) -> l
 }
 
 on_each_database! {
+    computed_amounts_compare_with_decimals_as_numbers => "laravel_agg_decimal",
     joined_aggregates_resolve_sources_and_aliases => "laravel_agg_join_alias",
     duplicate_column_names_do_not_change_aggregate_rows => "laravel_agg_duplicate",
     limited_joined_models_aggregate_their_own_columns => "laravel_agg_join_model",

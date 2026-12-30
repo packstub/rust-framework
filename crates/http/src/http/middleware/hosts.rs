@@ -1,5 +1,6 @@
 //! The middleware that rejects requests for hosts the application doesn't serve.
 
+use crate::config::Config;
 use crate::config::app::Environment;
 use crate::error::Result;
 use crate::http::{Middleware, Next};
@@ -11,9 +12,11 @@ use crate::http::{Request, Response};
 /// request was made to. Without this check, a request with a forged `Host` header could make those
 /// links point at another site.
 ///
-/// By default, `TrustHosts` trusts the host in `APP_URL` and its subdomains. It checks nothing in
-/// the `local` and `testing` environments. It runs as global middleware, and you set the trusted
-/// hosts with [`MiddlewareConfig::trust_hosts`](crate::http::MiddlewareConfig::trust_hosts):
+/// By default, `TrustHosts` trusts the host in `APP_URL` and its subdomains. On Laravel Cloud, it
+/// also trusts every host that Laravel Cloud routes to the application, but not a host from
+/// `X-Forwarded-Host`. It checks nothing in the `local` and `testing` environments. It runs as
+/// global middleware, and you set the trusted hosts with
+/// [`MiddlewareConfig::trust_hosts`](crate::http::MiddlewareConfig::trust_hosts):
 ///
 /// ```
 /// use laravel::http::MiddlewareConfig;
@@ -36,7 +39,8 @@ enum Hosts {
 }
 
 impl TrustHosts {
-    /// Trust the host in `APP_URL` and its subdomains. This is the default.
+    /// Trust the host in `APP_URL` and its subdomains, and on Laravel Cloud every host that
+    /// Laravel Cloud routes to the application. This is the default.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -72,58 +76,69 @@ impl TrustHosts {
         }
     }
 
-    pub(crate) fn check(&self, request: &Request) -> Result<()> {
-        self.check_http(request.parts())
-    }
-
     pub(crate) fn check_http(&self, parts: &http::request::Parts) -> Result<()> {
         use crate::context::Internals as _;
 
-        if let Some(result) = crate::context::Context::with_current(|context| {
+        let checked = crate::context::Context::with_current(|context| {
             let config = context.config();
-            if matches!(config.app.env, Environment::Local | Environment::Testing) || matches!(self.hosts, Hosts::Any) {
+            if self.is_off(config, &parts.headers) {
                 return Ok(());
             }
-
-            let origin_owned;
-            let host = if let Some(state) = context.request() {
-                host_of(state.origin_host())
-            } else {
-                origin_owned = crate::http::request::origin(&parts.headers, &parts.uri);
-                host_of(origin_owned.as_str())
-            };
-
-            if !self.trusts(host, &config.app.url) {
-                let host = host.to_ascii_lowercase();
-                return Err(crate::abort_with(400, "Bad request.").context(format!("the host `{host}` isn't trusted")));
+            match context.request() {
+                Some(state) => self.check_host(host_of(state.origin_host()), &config.app.url),
+                None => self.check_host(
+                    host_of(&crate::http::request::origin(&parts.headers, &parts.uri)),
+                    &config.app.url,
+                ),
             }
-            Ok(())
-        }) {
+        });
+        if let Some(result) = checked {
             return result;
         }
 
         let config = crate::config::config_of(&parts.extensions);
-        if matches!(config.app.env, Environment::Local | Environment::Testing) || matches!(self.hosts, Hosts::Any) {
+        if self.is_off(&config, &parts.headers) {
             return Ok(());
         }
-        let origin_owned = crate::http::request::origin(&parts.headers, &parts.uri);
-        let host = host_of(origin_owned.as_str());
-        if !self.trusts(host, &config.app.url) {
-            let host = host.to_ascii_lowercase();
-            return Err(crate::abort_with(400, "Bad request.").context(format!("the host `{host}` isn't trusted")));
+        self.check_host(
+            host_of(&crate::http::request::origin(&parts.headers, &parts.uri)),
+            &config.app.url,
+        )
+    }
+
+    fn is_off(&self, config: &Config, headers: &http::HeaderMap) -> bool {
+        if matches!(config.app.env, Environment::Local | Environment::Testing) {
+            return true;
         }
-        Ok(())
+
+        match self.hosts {
+            Hosts::Any => true,
+            Hosts::Only(_) => false,
+            // Laravel Cloud routes only the environment's own domains here, but the visitor may
+            // still forge X-Forwarded-Host.
+            Hosts::AppUrl => {
+                config.app.laravel_cloud && headers.get("x-forwarded-host").is_none_or(|host| host.is_empty())
+            }
+        }
+    }
+
+    fn check_host(&self, host: &str, app_url: &str) -> Result<()> {
+        if self.trusts(host, app_url) {
+            return Ok(());
+        }
+        let host = host.to_ascii_lowercase();
+        Err(crate::abort_with(400, "Bad request.").context(format!("the host `{host}` isn't trusted")))
     }
 }
 
 impl Middleware for TrustHosts {
     async fn handle(&self, request: Request, next: Next) -> Result<Response> {
-        self.check(&request)?;
+        self.check_http(request.parts())?;
         Ok(next.run(request).await)
     }
 }
 
-fn matches(pattern: &str, host: &str) -> bool {
+pub(crate) fn matches(pattern: &str, host: &str) -> bool {
     pattern.strip_prefix("*.").map_or_else(
         || host.eq_ignore_ascii_case(pattern),
         |parent| is_subdomain(host, parent),

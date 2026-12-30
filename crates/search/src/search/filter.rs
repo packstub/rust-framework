@@ -121,8 +121,8 @@ impl<'a, M: Searchable> Rules<'a, M> {
                 M::META.name
             )));
         };
-        // The database engine and Meilisearch order by the key without a mark; Typesense
-        // refuses it, and Turbopuffer refuses every order...
+        // The database engine, Meilisearch, and blank-terms Turbopuffer searches order by the...
+        // key without a mark; Typesense refuses it...
         let name = self.own(qualifiers, column)?;
         if name != self.index.key && !self.index.field(name).is_some_and(|field| field.sort) {
             return Err(self.unmarked(name, "order by", "sortable"));

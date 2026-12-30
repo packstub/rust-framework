@@ -256,6 +256,10 @@ fn app_with(configure: impl FnOnce(&mut laravel::config::Config) + 'static) -> A
                     })
                     .middleware(LimitUploads::bytes(10_000))
                     .middleware(LimitBody::bytes(100));
+                route
+                    .post("/raw", async |body: String| body.len().to_string())
+                    .middleware(LimitUploads::bytes(10_000))
+                    .middleware(LimitBody::bytes(100));
             });
             routing.api(|route: &mut Router| {
                 route.delete("/posts/1", || async { "deleted" });
@@ -395,6 +399,34 @@ async fn text_fields_are_held_to_the_body_limit_and_files_to_the_upload_limit() 
 }
 
 #[tokio::test]
+async fn multipart_bodies_read_whole_are_held_to_the_body_limit() {
+    let app = app();
+    for content_type in ["text/plain", "multipart/form-data; boundary=x"] {
+        app.post("/raw")
+            .header("content-type", content_type)
+            .body("x".repeat(1000))
+            .await
+            .assert_status(413);
+    }
+    app.post("/raw")
+        .header("content-type", "multipart/form-data; boundary=x")
+        .body("x".repeat(100))
+        .await
+        .assert_ok()
+        .assert_see("100");
+}
+
+#[tokio::test]
+async fn axum_multipart_may_exceed_the_upload_limit() {
+    app()
+        .put("/api/stream")
+        .attach("avatar", Attachment::from_data(vec![0; 2_500], "photo.png"))
+        .await
+        .assert_ok()
+        .assert_see("avatar:2500");
+}
+
+#[tokio::test]
 async fn middleware_see_uploads_once_they_read_the_body_and_so_does_the_handler() {
     app()
         .post("/seen")
@@ -448,6 +480,52 @@ async fn malformed_multipart_bodies_are_bad_requests() {
         .header("content-type", "multipart/form-data; boundary=nope")
         .await
         .assert_status(400);
+}
+
+#[tokio::test]
+async fn a_guests_trickled_form_is_scanned_once() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+            config.session.driver = Driver::Memory;
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route: &mut Router| {
+                route.post("/login", async |_request: Request| "logged in");
+            });
+        })
+        .create();
+    let body = format!(
+        "{}\r\n--b\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{}\r\n--b--\r\n",
+        "-b".repeat(2 << 20),
+        "x".repeat(4096)
+    );
+    let pieces: Vec<_> = body
+        .as_bytes()
+        .chunks(1024)
+        .map(bytes::Bytes::copy_from_slice)
+        .collect();
+    let trickled = futures_util::stream::unfold(pieces.into_iter(), |mut pieces| async move {
+        let piece = pieces.next()?;
+        tokio::task::yield_now().await;
+        Some((Ok::<_, std::convert::Infallible>(piece), pieces))
+    });
+    let request = http::Request::post("/login")
+        .header("host", "localhost")
+        .header("content-type", "multipart/form-data; boundary=b")
+        .body(laravel::axum::body::Body::from_stream(trickled))
+        .unwrap();
+
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tower::ServiceExt::oneshot(app.into_router(), request),
+    )
+    .await
+    .expect("each byte is scanned once, not once for every piece after it")
+    .unwrap();
+
+    assert_eq!(response.status(), 403);
 }
 
 #[tokio::test]
@@ -704,7 +782,7 @@ async fn each_checks_every_file_of_a_list() {
 async fn text_under_a_file_lists_name_doesnt_skip_its_files_rules() {
     let app = app();
 
-    // Text in the same multipart body under the file list's name conflicts with the uploads.
+    // Text in the same multipart body under the file list's name conflicts with the uploads...
     for field in ["files[]", "files[0]"] {
         app.post("/attachments")
             .form([("files", "x")])
@@ -712,8 +790,8 @@ async fn text_under_a_file_lists_name_doesnt_skip_its_files_rules() {
             .await
             .assert_invalid_messages(&[("files", "The files field must be an array.")]);
     }
-    // Query parameters never bleed into body validation, so ?files=x doesn't collide with uploads
-    // and the file's own rules still run.
+    // Query parameters never bleed into body validation, so ?files=x doesn't collide with uploads...
+    // and the file's own rules still run...
     for (query, field) in [
         ("?files=x", "files[]"),
         ("?files=x", "files[0]"),
@@ -845,7 +923,7 @@ async fn an_upload_and_other_input_at_overlapping_paths_are_invalid() {
         .attach("avatar_url[0]", Attachment::from_data(PNG, "me.png"))
         .await
         .assert_invalid_messages(&[("avatar_url", "The avatar url field is invalid.")]);
-    // A query parameter with the same name as a multipart upload never collides with the body.
+    // A query parameter with the same name as a multipart upload never collides with the body...
     app.post("/profile?avatar=evil")
         .form([("name", "Taylor")])
         .attach("avatar", Attachment::from_data(PNG, "me.png"))
@@ -960,4 +1038,48 @@ async fn custom_rules_and_dotted_map_keys_inspect_uploaded_files_through_input_v
                 "documents": ["The documents field must be an image."],
             }),
         );
+}
+
+#[tokio::test]
+async fn multipart_rejects_oversized_part_headers_field_names_and_empty_parts() {
+    use laravel::http::middleware::LimitBody;
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.server.max_input_vars = 5;
+            config.server.max_file_uploads = 2;
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route
+                    .post("/upload", |request: Request| async move {
+                        request.parse::<serde_json::Value>().map(|_| "ok")
+                    })
+                    .middleware(LimitBody::bytes(1024));
+            });
+        })
+        .create();
+
+    let boundary = "----boundary";
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+
+    let huge_header = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"ok\"\r\nX-Junk: {}\r\n\r\nhi\r\n--{boundary}--\r\n",
+        "x".repeat(20 * 1024)
+    );
+    let huge_name = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n1\r\n--{boundary}--\r\n",
+        "k".repeat(2048)
+    );
+    let part = format!("--{boundary}\r\nContent-Disposition: form-data\r\n\r\n\r\n");
+    let many_unnamed = format!("{}--{boundary}--\r\n", part.repeat(100));
+
+    for body in [huge_header, huge_name, many_unnamed] {
+        app.post("/api/upload")
+            .header("content-type", &content_type)
+            .body(body)
+            .await
+            .assert_status(413);
+    }
 }

@@ -53,10 +53,9 @@ impl Shutdown {
     }
 
     /// Admit work that must finish because what it follows already happened, such as callbacks
-    /// for a committed transaction. Unlike [`Shutdown::background`], this admits work while
-    /// shutdown waits for requests in progress, since one of them may commit. Only the cut-off
-    /// refuses it.
-    #[cfg(feature = "database")]
+    /// for a committed transaction or releasing a cache lock whose holder was dropped. Unlike
+    /// [`Shutdown::background`], this admits work while shutdown waits for requests in progress,
+    /// since one of them may commit or drop a lock. Only the cut-off refuses it.
     pub(crate) fn committed(&self) -> Option<Background> {
         self.admit_before(Stage::CutOff)
     }
@@ -149,7 +148,6 @@ mod tests {
         assert!(waiting.as_mut().now_or_never().is_some());
     }
 
-    #[cfg(feature = "database")]
     #[tokio::test]
     async fn committed_work_is_admitted_until_the_cut_off() {
         let shutdown = Shutdown::default();

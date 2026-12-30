@@ -1,7 +1,3 @@
-use std::future::IntoFuture;
-use std::panic::AssertUnwindSafe;
-
-use futures_util::FutureExt;
 use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::ConnectionConfig;
@@ -9,6 +5,8 @@ use laravel::db::{self, Driver};
 use laravel::model::model;
 use laravel::testing::{DatabaseAssertion, InteractsWithDatabase};
 use serde_json::json;
+
+use crate::support::{self, awaited_failure};
 
 fn memory() -> ConnectionConfig {
     let mut config = ConnectionConfig::new("sqlite::memory:");
@@ -45,17 +43,8 @@ fn mysql() -> Application {
     application(ConnectionConfig::new(url))
 }
 
-async fn panic_message(assertion: DatabaseAssertion) -> String {
-    let panic = AssertUnwindSafe(assertion.into_future())
-        .catch_unwind()
-        .await
-        .expect_err("the assertion should fail");
-
-    panic.downcast_ref::<String>().cloned().unwrap_or_default()
-}
-
 async fn failure(assertion: DatabaseAssertion) -> String {
-    let message = panic_message(assertion).await;
+    let message = awaited_failure(assertion).await;
     let (message, _) = message.rsplit_once("\n\nat ").expect("the failure names its location");
 
     message.to_owned()
@@ -63,7 +52,7 @@ async fn failure(assertion: DatabaseAssertion) -> String {
 
 async fn statement(sql: String) -> laravel::Result<()> {
     db::default_connection()?
-        .query(db::sqlx::AssertSqlSafe(sql))
+        .query(db::AssertSqlSafe(sql))
         .statement()
         .await?;
     Ok(())
@@ -256,21 +245,17 @@ async fn model_assertions_read_the_connection_the_model_came_from(app: Applicati
 #[test]
 fn table_and_column_names_must_be_identifiers() {
     let app = sqlite();
-    let invalid = |assertion: fn(&Application)| {
-        let panic = std::panic::catch_unwind(AssertUnwindSafe(|| assertion(&app))).expect_err("it should panic");
-        panic.downcast_ref::<String>().cloned().unwrap_or_default()
-    };
 
     assert_eq!(
-        invalid(|app| drop(app.assert_database_empty("users; DROP TABLE users"))),
+        support::failure(|| drop(app.assert_database_empty("users; DROP TABLE users"))),
         "`users; DROP TABLE users` isn't a table name; use letters, digits and underscores, optionally after a schema, as in `reporting.users`"
     );
     assert_eq!(
-        invalid(|app| drop(app.assert_database_has("users", json!({ "lower(email)": "a" })))),
+        support::failure(|| drop(app.assert_database_has("users", json!({ "lower(email)": "a" })))),
         "`lower(email)` isn't a column name; use letters, digits and underscores"
     );
     assert_eq!(
-        invalid(|app| drop(app.assert_database_missing("users", [("email", "a")]))),
+        support::failure(|| drop(app.assert_database_missing("users", [("email", "a")]))),
         r#"the columns should be an object, such as `json!({ "id": 1 })`, not `[["email","a"]]`"#
     );
 }
@@ -281,24 +266,24 @@ async fn awaited_failures_name_the_line_that_made_the_assertion(app: Application
     let at = |line: u32| format!("\n\nat {}:{line}:", file!());
 
     let line = line!() + 1;
-    let message = panic_message(app.assert_database_has("laravel_locations", json!({ "id": 1 }))).await;
+    let message = awaited_failure(app.assert_database_has("laravel_locations", json!({ "id": 1 }))).await;
     assert!(message.contains(&at(line)), "{message}");
 
     let line = line!() + 1;
-    let message = panic_message(app.assert_database_missing("laravel_locations", json!({ "id": 7 }))).await;
+    let message = awaited_failure(app.assert_database_missing("laravel_locations", json!({ "id": 7 }))).await;
     assert!(message.contains(&at(line)), "{message}");
 
     let line = line!() + 1;
-    let message = panic_message(app.assert_database_empty("laravel_locations").connection("primary")).await;
+    let message = awaited_failure(app.assert_database_empty("laravel_locations").connection("primary")).await;
     assert!(message.contains(&at(line)), "{message}");
 
     let line = line!() + 1;
-    let message = panic_message(app.assert_database_count("laravel_missing_table", 0)).await;
+    let message = awaited_failure(app.assert_database_count("laravel_missing_table", 0)).await;
     assert!(message.contains(&at(line)), "{message}");
 
     let line = line!() + 1;
     let assertion = app.assert_database_count("laravel_locations", 0);
-    let message = panic_message(assertion.connection("undefined")).await;
+    let message = awaited_failure(assertion.connection("undefined")).await;
     assert!(message.contains(&at(line)), "{message}");
 
     Ok(())

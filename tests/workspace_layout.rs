@@ -18,7 +18,7 @@ fn a_feature_enables_itself_in_every_internal_crate_that_has_it() {
         for (feature, enables) in &package.features {
             for (rename, dependency) in &package.internal {
                 let forwarded = format!("{rename}/{feature}");
-                // An optional crate takes the feature with `rename?/feature`, which doesn't enable the crate itself.
+                // An optional crate takes the feature with `rename?/feature`, which doesn't enable the crate itself...
                 let optional = format!("{rename}?/{feature}");
                 if workspace.packages[dependency].features.contains_key(feature)
                     && !enables.contains(&forwarded)
@@ -42,7 +42,7 @@ fn a_crate_re_exports_each_module_of_the_crates_it_depends_on() {
     let mut problems = Vec::new();
     for package in workspace.internal() {
         let dependencies: BTreeSet<&str> = package.internal.values().map(String::as_str).collect();
-        if package.name == CORE {
+        if matches!(package.name.as_str(), CORE | "laravel-rust-inflector") {
             continue;
         }
         if !package.globs.contains(CORE) {
@@ -109,15 +109,23 @@ const GRAPH: &[(&str, &[&str])] = &[
     ("laravel-rust-macros", &["laravel-rust-macro-support"]),
     ("laravel-rust-database-macros", &["laravel-rust-macro-support"]),
     ("laravel-rust-http-macros", &["laravel-rust-macro-support"]),
-    ("laravel-rust-model-macros", &["laravel-rust-macro-support"]),
+    (
+        "laravel-rust-model-macros",
+        &["laravel-rust-inflector", "laravel-rust-macro-support"],
+    ),
     ("laravel-rust-queue-macros", &["laravel-rust-macro-support"]),
     ("laravel-rust-validation-macros", &["laravel-rust-macro-support"]),
-    ("laravel-rust-core", &["laravel-rust-macros"]),
+    ("laravel-rust-ai-macros", &["laravel-rust-macro-support"]),
+    ("laravel-rust-inflector", &[]),
+    ("laravel-rust-core", &["laravel-rust-inflector", "laravel-rust-macros"]),
     ("laravel-rust-redis", &["laravel-rust-core"]),
     ("laravel-rust-cache", &["laravel-rust-core", "laravel-rust-redis"]),
     ("laravel-rust-client", &["laravel-rust-core"]),
     ("laravel-rust-reverb", &["laravel-rust-console", "laravel-rust-core"]),
-    ("laravel-rust-console", &["laravel-rust-core", "laravel-rust-macros"]),
+    (
+        "laravel-rust-console",
+        &["laravel-rust-cache", "laravel-rust-core", "laravel-rust-macros"],
+    ),
     (
         "laravel-rust-database",
         &["laravel-rust-core", "laravel-rust-database-macros"],
@@ -186,6 +194,18 @@ const GRAPH: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "laravel-rust-ai",
+        &[
+            "laravel-rust-ai-macros",
+            "laravel-rust-cache",
+            "laravel-rust-client",
+            "laravel-rust-core",
+            "laravel-rust-database",
+            "laravel-rust-events",
+            "laravel-rust-http",
+        ],
+    ),
+    (
         "laravel-rust-schedule",
         &[
             "laravel-rust-cache",
@@ -210,6 +230,7 @@ const GRAPH: &[(&str, &[&str])] = &[
     (
         "laravel-rust",
         &[
+            "laravel-rust-ai",
             "laravel-rust-cache",
             "laravel-rust-client",
             "laravel-rust-console",
@@ -283,20 +304,22 @@ fn packages_depend_only_on_the_packages_the_graph_lists() {
 /// function beside the type. A member that a macro's output names starts with `__` and isn't
 /// counted.
 const FRAMEWORK_ONLY_MEMBERS: &[(&str, usize)] = &[
-    ("cache", 4),
+    ("ai", 0),
+    ("cache", 0),
     ("client", 5),
-    ("console", 7),
-    ("core", 20),
-    ("database", 31),
-    ("events", 6),
-    ("feature", 3),
-    ("http", 27),
-    ("notifications", 4),
-    ("queue", 16),
+    ("console", 4),
+    ("core", 3),
+    ("database", 11),
+    ("events", 0),
+    ("feature", 0),
+    ("http", 17),
+    ("inflector", 0),
+    ("notifications", 0),
+    ("queue", 3),
     ("redis", 0),
-    ("schedule", 1),
+    ("schedule", 0),
     ("search", 0),
-    ("workflow", 3),
+    ("workflow", 0),
 ];
 
 #[test]
@@ -348,7 +371,7 @@ fn framework_only_members(directory: &Path) -> Vec<String> {
         let source = std::fs::read_to_string(&path).expect("a source file");
         let lines: Vec<&str> = source.lines().collect();
         for (index, line) in lines.iter().enumerate() {
-            // A member is indented. An item of the crate isn't, and the facade decides who sees it.
+            // A member is indented. An item of the crate isn't, and the facade decides who sees it...
             if line.trim() != "#[doc(hidden)]" || !line.starts_with(' ') {
                 continue;
             }
@@ -418,16 +441,7 @@ fn dependencies() -> BTreeMap<String, BTreeSet<String>> {
         .expect("`cargo metadata` lists the packages")
         .iter()
         .map(|package| {
-            let dependencies = package["dependencies"]
-                .as_array()
-                .expect("a package's dependencies")
-                .iter()
-                .filter(|dependency| dependency["kind"].is_null())
-                .filter(|dependency| {
-                    dependency["path"]
-                        .as_str()
-                        .is_some_and(|path| Path::new(path).starts_with(repository))
-                })
+            let dependencies = dependencies_under(package, repository)
                 .map(|dependency| dependency["name"].as_str().expect("a dependency's name").to_owned())
                 .collect();
 
@@ -437,6 +451,19 @@ fn dependencies() -> BTreeMap<String, BTreeSet<String>> {
             )
         })
         .collect()
+}
+
+fn dependencies_under<'a>(package: &'a Value, directory: &Path) -> impl Iterator<Item = &'a Value> {
+    package["dependencies"]
+        .as_array()
+        .expect("a package's dependencies")
+        .iter()
+        .filter(|dependency| dependency["kind"].is_null())
+        .filter(move |dependency| {
+            dependency["path"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).starts_with(directory))
+        })
 }
 
 fn metadata(repository: &Path) -> Value {
@@ -536,7 +563,6 @@ impl Package {
             .expect("a manifest in the repository")
             .to_owned();
         let root = manifest.with_file_name("src/lib.rs");
-        let crates = repository.join("crates");
 
         let features = package["features"]
             .as_object()
@@ -547,16 +573,7 @@ impl Package {
                 (feature.clone(), enables.iter().map(text).collect())
             })
             .collect();
-        let internal = package["dependencies"]
-            .as_array()
-            .expect("a package's dependencies")
-            .iter()
-            .filter(|dependency| dependency["kind"].is_null())
-            .filter(|dependency| {
-                dependency["path"]
-                    .as_str()
-                    .is_some_and(|path| Path::new(path).starts_with(&crates))
-            })
+        let internal = dependencies_under(package, &repository.join("crates"))
             .map(|dependency| (text(&dependency["rename"]), text(&dependency["name"])))
             .collect();
 
@@ -570,10 +587,11 @@ impl Package {
                 .and_then(|rest| rest.strip_suffix(';'));
             if let Some((from, item)) = re_export.and_then(|path| path.split_once("::")) {
                 let from = format!("laravel-rust-{from}");
-                match item {
-                    "*" => globs.insert(from),
-                    module => re_exports.insert(module.to_owned(), from).is_some(),
-                };
+                if item == "*" {
+                    globs.insert(from);
+                } else {
+                    re_exports.insert(item.to_owned(), from);
+                }
             }
         }
 

@@ -839,7 +839,7 @@ fn channels_validate_wire_names_including_the_private_prefix() {
 mod transactions {
     use super::*;
     use laravel::config::database::ConnectionConfig;
-    use laravel::db::{self, sqlx::Sqlite};
+    use laravel::db;
     use serde::{Serialize, Serializer};
 
     fn database(builder: laravel::foundation::ApplicationBuilder) -> laravel::foundation::ApplicationBuilder {
@@ -865,7 +865,7 @@ mod transactions {
         let app = database(configure()).create();
         app.scope(async || {
             let broadcasts = broadcast::fake();
-            let connection = db::default_connection_for::<Sqlite>()?;
+            let connection = db::default_connection()?;
             let serializations = AtomicUsize::new(0);
             let mut label = String::from("at send");
             connection
@@ -952,7 +952,7 @@ mod transactions {
             .create();
         app.scope(async || {
             let broadcasts = broadcast::fake();
-            let connection = db::default_connection_for::<Sqlite>()?;
+            let connection = db::default_connection()?;
             connection
                 .transaction(async |tx| {
                     Queued { id: 1 }.dispatch().await?;
@@ -1029,7 +1029,7 @@ mod transactions {
         let held_calls = Arc::new(AtomicUsize::new(0));
         app.scope(async || {
             let broadcasts = broadcast::fake();
-            db::default_connection_for::<Sqlite>()?
+            db::default_connection()?
                 .transaction(async |_| {
                     Snapshot {
                         observed: Observed {
@@ -1062,7 +1062,7 @@ mod transactions {
                 json!({"observed": 29})
             );
 
-            let rollback: laravel::Result<()> = db::default_connection_for::<Sqlite>()?
+            let rollback: laravel::Result<()> = db::default_connection()?
                 .transaction(async |_| {
                     HeldSnapshot {
                         observed: Observed {

@@ -68,17 +68,17 @@ mod tests {
     use crate::config::Env;
 
     #[test]
-    fn the_bot_token_falls_back_to_the_classic_variable() {
-        let classic = Slack::from_env(&Env::from_iter([("SLACK_BOT_USER_OAUTH_TOKEN", "xoxb-classic")]));
+    fn the_bot_token_falls_back_to_the_oauth_token_variable() {
+        let fallback = Slack::from_env(&Env::from_iter([("SLACK_BOT_USER_OAUTH_TOKEN", "xoxb-fallback")]));
         let both = Slack::from_env(&Env::from_iter([
             ("SLACK_BOT_TOKEN", "xoxb-new"),
-            ("SLACK_BOT_USER_OAUTH_TOKEN", "xoxb-classic"),
+            ("SLACK_BOT_USER_OAUTH_TOKEN", "xoxb-fallback"),
             ("SLACK_SIGNING_SECRET", "shh"),
             ("SLACK_CLIENT_ID", "123.456"),
             ("SLACK_CLIENT_SECRET", "oauth-secret"),
         ]));
 
-        assert_eq!(classic.bot_token.as_deref(), Some("xoxb-classic"));
+        assert_eq!(fallback.bot_token.as_deref(), Some("xoxb-fallback"));
         assert_eq!(both.bot_token.as_deref(), Some("xoxb-new"));
         assert_eq!(both.client_id.as_deref(), Some("123.456"));
         assert_eq!(both.client_secret.as_deref(), Some("oauth-secret"));

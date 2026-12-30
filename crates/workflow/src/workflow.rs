@@ -32,25 +32,25 @@ mod token;
 mod url;
 
 #[doc(hidden)]
-pub use self::advance::{advance, encode_context, now};
+pub use self::advance::advance;
 #[doc(hidden)]
 pub use self::drivers::Factories;
-pub use self::drivers::{Drivers, StoreDefinition};
+pub use self::drivers::{Drivers, DriversInternals, StoreDefinition};
 pub use self::erased_store::ErasedStore;
 #[doc(hidden)]
 pub use self::fake::Fakes;
 pub use self::fake::{WorkflowFake, fake};
 pub use self::id::RunId;
-pub use self::info::{RunInfo, StepInfo};
+pub use self::info::{RunInfo, RunSummary, StepInfo};
 pub use self::registration::Workflow;
 #[doc(hidden)]
 pub use self::registration::{__Registration, __WorkflowResult};
 pub use self::run::{
     CurrentStep, Inbox, Run, Sleep, Step, StepFailed, TimedWait, Wait, current_step, fatal, retry_after,
 };
+#[doc(hidden)]
+pub use self::start::starting_run;
 pub use self::start::{PendingStart, Started};
-#[cfg(feature = "database")]
-pub use self::store::database::DatabaseStore;
 pub use self::token::Token;
 #[doc(hidden)]
 pub use self::url::TakesResume;
@@ -267,6 +267,91 @@ pub enum Resumed {
     Pending,
 }
 
+const DEFAULT_LIMIT: usize = 50;
+
+/// List up to 50 [run summaries](RunSummary) by default, newest first.
+///
+/// ```no_run
+/// use laravel::workflow::{self, RunSummary, Status};
+///
+/// pub async fn failed_charges() -> laravel::Result<Vec<RunSummary>> {
+///     workflow::runs()
+///         .workflow("orders.charge")
+///         .status(Status::Failed)
+///         .attribute("tenant", "acme")
+///         .limit(10)
+///         .await
+/// }
+/// ```
+///
+/// # Errors
+///
+/// Awaiting the list returns an error if the store fails.
+///
+/// # Panics
+///
+/// Panics if called outside an application context.
+#[track_caller]
+pub fn runs() -> PendingRuns {
+    PendingRuns {
+        context: Context::expect("laravel::workflow::runs()"),
+        filter: store::Filter {
+            status: None,
+            workflow: None,
+            attributes: Default::default(),
+            limit: DEFAULT_LIMIT,
+        },
+    }
+}
+
+/// Await the query from [`runs`] to read the matching runs.
+#[derive(Debug)]
+#[must_use = "await the list to read the runs"]
+pub struct PendingRuns {
+    context: Context,
+    filter: store::Filter,
+}
+
+impl PendingRuns {
+    /// Select runs of the workflow registered under this name.
+    pub fn workflow(mut self, name: impl Into<String>) -> Self {
+        self.filter.workflow = Some(name.into());
+        self
+    }
+
+    /// Select runs with this status.
+    pub const fn status(mut self, status: Status) -> Self {
+        self.filter.status = Some(status);
+        self
+    }
+
+    /// Require this attribute. Repeat for each name the run must match.
+    pub fn attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.filter.attributes.insert(name.into(), value.into());
+        self
+    }
+
+    /// Return at most this many matching runs.
+    pub const fn limit(mut self, limit: usize) -> Self {
+        self.filter.limit = limit;
+        self
+    }
+}
+
+impl std::future::IntoFuture for PendingRuns {
+    type Output = Result<Vec<RunSummary>>;
+    type IntoFuture = futures_util::future::BoxFuture<'static, Self::Output>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let store = Manager::of(self.context.services()).store()?;
+            let runs = store.list(self.filter).await?;
+
+            Ok(runs.into_iter().map(RunSummary::new).collect())
+        })
+    }
+}
+
 /// Find a run and its steps by the run's ID.
 ///
 /// Returns `None` if no run has the ID. [`RunInfo`] serializes, so a route may return it for a
@@ -345,6 +430,39 @@ async fn run_info(store: &dyn ErasedStore, id: RunId) -> Result<Option<RunInfo>>
     };
 
     Ok(Some(RunInfo::new(run, store.entries(id).await?)))
+}
+
+/// Queue a failed run again, keeping completed steps and resetting failed steps' attempts.
+///
+/// Returns `false` if the run doesn't exist, hasn't failed, or Laravel has purged its data.
+///
+/// ```no_run
+/// # async fn example(run_id: laravel::workflow::RunId) -> laravel::Result<()> {
+/// if !laravel::workflow::retry(run_id).await? {
+///     return Err(laravel::abort_with(409, "This run can't be retried."));
+/// }
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// Returns an error if the store or queue fails.
+///
+/// # Panics
+///
+/// Panics if called outside an application context.
+#[track_caller]
+pub fn retry(id: RunId) -> impl std::future::Future<Output = Result<bool>> + Send + 'static {
+    let context = Context::expect("laravel::workflow::retry()");
+
+    async move {
+        let store = Manager::of(context.services()).store()?;
+        let Some(run) = store.find(id).await? else {
+            return Ok(false);
+        };
+
+        advance::retry(&*store, &run).await
+    }
 }
 
 /// Cancel a run, so nothing advances it again, and dispatch [`RunCancelled`](events::RunCancelled).
@@ -453,9 +571,18 @@ impl Manager {
         }
 
         let created = self.create()?;
-        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let resolved = {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            match &*store {
+                Some(existing) => Arc::clone(existing),
+                None => {
+                    *store = Some(Arc::clone(&created));
+                    Arc::clone(&created)
+                }
+            }
+        };
 
-        Ok(Arc::clone(store.get_or_insert(created)))
+        Ok(resolved)
     }
 
     fn create(&self) -> Result<Arc<dyn ErasedStore>> {

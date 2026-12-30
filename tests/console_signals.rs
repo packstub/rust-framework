@@ -7,6 +7,7 @@ use laravel::Application;
 use laravel::config::Env;
 use laravel::console::{Console, Signal, clap};
 use laravel::container::Inject;
+use laravel::foundation::ApplicationBuilder;
 use laravel::testing::MakesConsoleRequests;
 
 #[derive(Default)]
@@ -72,14 +73,18 @@ impl Work {
     }
 }
 
-fn application(name: &str) -> Application {
-    let name = name.to_owned();
+fn configure_worker() -> ApplicationBuilder {
     Application::configure()
         .replace_env(Env::default())
-        .with_config(move |config, _| config.app.name = name)
         .with_services(|services| {
             services.instance(Worker::default());
         })
+}
+
+fn application(name: &str) -> Application {
+    let name = name.to_owned();
+    configure_worker()
+        .with_config(move |config, _| config.app.name = name)
         .with_commands(|commands, _| {
             commands.add::<Work>();
         })
@@ -145,11 +150,7 @@ async fn concurrent_invocations_receive_only_their_own_scripted_signals() {
 async fn callback_panics_are_reported_as_command_failures() {
     let reports = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&reports);
-    let app = Application::configure()
-        .replace_env(Env::default())
-        .with_services(|services| {
-            services.instance(Worker::default());
-        })
+    let app = configure_worker()
         .with_commands(|commands, _| {
             commands.add::<Work>();
         })
@@ -265,11 +266,7 @@ impl Nested {
 
 #[tokio::test]
 async fn nested_commands_own_their_signal_registrations() {
-    let app = Application::configure()
-        .replace_env(Env::default())
-        .with_services(|services| {
-            services.instance(Worker::default());
-        })
+    let app = configure_worker()
         .with_commands(|commands, _| {
             commands.add::<Work>().add::<Nested>();
         })
@@ -321,11 +318,7 @@ impl UnixSignals {
 
 #[cfg(unix)]
 fn unix_application() -> Application {
-    Application::configure()
-        .replace_env(Env::default())
-        .with_services(|services| {
-            services.instance(Worker::default());
-        })
+    configure_worker()
         .with_commands(|commands, _| {
             commands.add::<UnixSignals>();
         })
@@ -465,11 +458,7 @@ impl ShutdownLoop {
 }
 
 fn shutdown_application() -> Application {
-    Application::configure()
-        .replace_env(Env::default())
-        .with_services(|services| {
-            services.instance(Worker::default());
-        })
+    configure_worker()
         .with_commands(|commands, _| {
             commands.add::<ShutdownLoop>();
         })

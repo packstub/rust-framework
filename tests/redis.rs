@@ -14,6 +14,7 @@ use laravel::testing::MakesHttpRequests;
 use laravel::time::ToSpan;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
+use crate::support::Lines;
 pub(crate) use crate::support::redis::{key, server};
 
 fn manager(connections: impl IntoIterator<Item = (&'static str, ConnectionConfig)>) -> RedisManager {
@@ -290,7 +291,7 @@ async fn opening_a_subscription_times_out_when_the_server_never_answers() {
 
 #[tokio::test]
 async fn commands_are_logged_once_without_their_arguments() {
-    let (lines, _guard) = crate::logging::Lines::capture();
+    let (lines, _guard) = Lines::capture();
     let (url, _connections) = demoted_primary().await;
     let mut connection = manager([("default", ConnectionConfig::new(url))])
         .default_connection()

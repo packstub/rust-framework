@@ -390,7 +390,6 @@ async fn serde_untagged_tagged_and_flatten_deserialize_numeric_fields_without_ar
         pagination: Pagination,
     }
 
-    // Direct serde_json deserialization (previously broken by global arbitrary_precision).
     assert_eq!(
         serde_json::from_str::<IdOrLabel>(r#""4096""#).unwrap(),
         IdOrLabel::Text("4096".to_owned())
@@ -415,7 +414,6 @@ async fn serde_untagged_tagged_and_flatten_deserialize_numeric_fields_without_ar
         }
     );
 
-    // Also works through HTTP JSON extraction (axum/laravel Json<T>).
     #[derive(Debug, Deserialize, Serialize)]
     struct Envelope {
         id: IdOrLabel,
@@ -508,7 +506,6 @@ async fn decimal_exact_precision_survives_default_input_middleware_and_validatio
         assert_eq!(body.counter, i128::MAX);
     }
 
-    // Missing `reason` when `counter == i128::MAX` fails `required_if` with full 128-bit comparison.
     let missing_reason = r#"{
         "amount": 12345678901234567890.1234567890,
         "amount_confirmation": 12345678901234567890.1234567890,
@@ -521,7 +518,6 @@ async fn decimal_exact_precision_survives_default_input_middleware_and_validatio
         .await
         .assert_status(422);
 
-    // Mismatched confirmation in the 30th digit is caught (no f64 truncation).
     let bad_confirm = r#"{
         "amount": 12345678901234567890.1234567890,
         "amount_confirmation": 12345678901234567890.1234567891,

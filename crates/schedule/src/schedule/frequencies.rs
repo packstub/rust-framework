@@ -261,7 +261,7 @@ impl Task {
     /// });
     /// ```
     pub fn days(&mut self, days: impl IntoIterator<Item = Weekday>) -> &mut Self {
-        self.field(DAY_OF_WEEK, list(days.into_iter().map(cron_weekday)))
+        self.field(DAY_OF_WEEK, list(days.into_iter().map(Weekday::to_sunday_zero_offset)))
     }
 
     /// Run on the first day of each month at midnight.
@@ -323,19 +323,7 @@ impl Task {
     }
 }
 
-const fn cron_weekday(day: Weekday) -> u8 {
-    match day {
-        Weekday::Sunday => 0,
-        Weekday::Monday => 1,
-        Weekday::Tuesday => 2,
-        Weekday::Wednesday => 3,
-        Weekday::Thursday => 4,
-        Weekday::Friday => 5,
-        Weekday::Saturday => 6,
-    }
-}
-
-fn list(values: impl IntoIterator<Item = u8>) -> String {
+fn list(values: impl IntoIterator<Item = impl ToString>) -> String {
     values
         .into_iter()
         .map(|value| value.to_string())

@@ -7,6 +7,10 @@ use crate::config::{__Builtin, Config, DriverSettings, Env, EnvInternals as _};
 use crate::context::Internals as _;
 use crate::time::ExactDuration;
 
+fn non_empty(env: &Env, key: &str) -> Option<String> {
+    env.get::<String>(key).filter(|value| !value.is_empty())
+}
+
 /// The search engine, the prefix of its index names, and how model writes reach the index.
 ///
 /// | Field | Variable | Default |
@@ -181,7 +185,7 @@ impl MeilisearchEngine {
             host: env
                 .get("MEILISEARCH_HOST")
                 .unwrap_or_else(|| "http://localhost:7700".to_owned()),
-            key: env.get::<String>("MEILISEARCH_KEY").filter(|key| !key.is_empty()),
+            key: non_empty(env, "MEILISEARCH_KEY"),
             embedder: MeilisearchEmbedder::from_env(env),
         }
     }
@@ -257,16 +261,10 @@ impl MeilisearchEmbedder {
     /// and `MEILISEARCH_EMBEDDING_API_KEY`, recording a problem for `Env::validate` when they don't
     /// make an embedder.
     fn from_env(env: &Env) -> Option<Self> {
-        let name = env
-            .get::<String>("MEILISEARCH_EMBEDDER")
-            .filter(|name| !name.is_empty());
+        let name = non_empty(env, "MEILISEARCH_EMBEDDER");
         let source = env.get::<Source>("MEILISEARCH_EMBEDDING_SOURCE");
-        let model = env
-            .get::<String>("MEILISEARCH_EMBEDDING_MODEL")
-            .filter(|model| !model.is_empty());
-        let api_key = env
-            .get::<String>("MEILISEARCH_EMBEDDING_API_KEY")
-            .filter(|key| !key.is_empty());
+        let model = non_empty(env, "MEILISEARCH_EMBEDDING_MODEL");
+        let api_key = non_empty(env, "MEILISEARCH_EMBEDDING_API_KEY");
         let Some(source) = source else {
             return name.map(Self::Named);
         };
@@ -346,7 +344,7 @@ impl std::str::FromStr for Source {
 }
 
 /// A Typesense server, read from `TYPESENSE_HOST`, `TYPESENSE_PORT`, `TYPESENSE_PROTOCOL`,
-/// `TYPESENSE_API_KEY`, and `TYPESENSE_EMBEDDING_MODEL`.
+/// `TYPESENSE_API_KEY`, `TYPESENSE_EMBEDDING_MODEL`, and `TYPESENSE_EMBEDDING_API_KEY`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TypesenseEngine {
     /// The server's host. The default is `localhost`.
@@ -361,21 +359,22 @@ pub struct TypesenseEngine {
     /// searches with, such as `ts/all-MiniLM-L12-v2`, for models that declare no embeddings. The
     /// collection then has an `embedding` field that Typesense fills.
     pub embedding_model: Option<String>,
+    /// The API key of a hosted embedding model, such as `openai/text-embedding-3-small`.
+    pub embedding_api_key: Option<String>,
 }
 
 impl TypesenseEngine {
-    /// Read `TYPESENSE_HOST`, `TYPESENSE_PORT`, `TYPESENSE_PROTOCOL`, `TYPESENSE_API_KEY`, and
-    /// `TYPESENSE_EMBEDDING_MODEL`.
+    /// Read `TYPESENSE_HOST`, `TYPESENSE_PORT`, `TYPESENSE_PROTOCOL`, `TYPESENSE_API_KEY`,
+    /// `TYPESENSE_EMBEDDING_MODEL`, and `TYPESENSE_EMBEDDING_API_KEY`.
     #[must_use]
     pub fn from_env(env: &Env) -> Self {
         Self {
             host: env.get("TYPESENSE_HOST").unwrap_or_else(|| "localhost".to_owned()),
             port: env.get("TYPESENSE_PORT").unwrap_or(8108),
             protocol: env.get("TYPESENSE_PROTOCOL").unwrap_or_else(|| "http".to_owned()),
-            api_key: env.get::<String>("TYPESENSE_API_KEY").filter(|key| !key.is_empty()),
-            embedding_model: env
-                .get::<String>("TYPESENSE_EMBEDDING_MODEL")
-                .filter(|model| !model.is_empty()),
+            api_key: non_empty(env, "TYPESENSE_API_KEY"),
+            embedding_model: non_empty(env, "TYPESENSE_EMBEDDING_MODEL"),
+            embedding_api_key: non_empty(env, "TYPESENSE_EMBEDDING_API_KEY"),
         }
     }
 
@@ -395,6 +394,10 @@ impl fmt::Debug for TypesenseEngine {
             .field("protocol", &self.protocol)
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
             .field("embedding_model", &self.embedding_model)
+            .field(
+                "embedding_api_key",
+                &self.embedding_api_key.as_ref().map(|_| "[redacted]"),
+            )
             .finish()
     }
 }
@@ -421,14 +424,12 @@ impl TurbopufferEngine {
     #[must_use]
     pub fn from_env(env: &Env) -> Self {
         Self {
-            api_key: env.get::<String>("TURBOPUFFER_API_KEY").filter(|key| !key.is_empty()),
+            api_key: non_empty(env, "TURBOPUFFER_API_KEY"),
             region: env
                 .get("TURBOPUFFER_REGION")
                 .unwrap_or_else(|| "gcp-us-central1".to_owned()),
-            base_url: env.get::<String>("TURBOPUFFER_BASE_URL").filter(|url| !url.is_empty()),
-            embedding_model: env
-                .get::<String>("TURBOPUFFER_EMBEDDING_MODEL")
-                .filter(|model| !model.is_empty()),
+            base_url: non_empty(env, "TURBOPUFFER_BASE_URL"),
+            embedding_model: non_empty(env, "TURBOPUFFER_EMBEDDING_MODEL"),
         }
     }
 

@@ -137,7 +137,7 @@ impl Summary {
     }
 }
 
-/// Reads the [`Summary`] of a framework error type, such as `sqlx::Error`, from one error in a
+/// Reads the [`Summary`] of a framework error type, such as `DatabaseError`, from one error in a
 /// chain. Each crate registers one for the errors it owns, with `inventory::submit!`.
 #[derive(Debug)]
 pub struct Summarizer(pub fn(&(dyn std::error::Error + 'static)) -> Option<Summary>);
@@ -232,6 +232,19 @@ pub fn fail(span: &tracing::Span, failure: &(impl Failure + ?Sized)) {
     let _ = failure;
 }
 
+/// Rename `span` once its final name is known, such as a request's route. Sentry reads the name
+/// from the span's `sentry.name` field, and OpenTelemetry from the exported span.
+pub fn rename(span: &tracing::Span, name: String) {
+    span.record("sentry.name", name.as_str());
+    #[cfg(feature = "opentelemetry")]
+    {
+        use opentelemetry::trace::TraceContextExt as _;
+        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+        span.context().span().update_name(name);
+    }
+}
+
 pub const REQUEST_TARGET: &str = "laravel::request";
 
 pub const TICK_TARGET: &str = "laravel::tick";
@@ -258,7 +271,7 @@ pub const UNTRACED_TARGET: &str = "laravel::untraced";
 
 #[cfg(feature = "opentelemetry")]
 #[doc(hidden)]
-pub use self::propagation::{continue_from, continue_trace, job_trace, propagate, rename};
+pub use self::propagation::{continue_from, continue_trace, job_trace, propagate};
 
 #[cfg(feature = "opentelemetry")]
 mod propagation {
@@ -270,10 +283,6 @@ mod propagation {
     use opentelemetry_sdk::propagation::TraceContextPropagator;
     use tracing::Span;
     use tracing_opentelemetry::OpenTelemetrySpanExt;
-
-    pub fn rename(span: &Span, name: String) {
-        span.context().span().update_name(name);
-    }
 
     pub fn end_now(span: &Span) {
         let context = span.context();

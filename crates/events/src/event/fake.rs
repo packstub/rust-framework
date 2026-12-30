@@ -89,11 +89,7 @@ impl EventFake {
     /// ```
     #[must_use = "keep the selected event fake alive while exercising the application"]
     pub fn only<E: Send + Sync + 'static>(self) -> Self {
-        self.recording
-            .state()
-            .only
-            .get_or_insert_with(HashSet::new)
-            .insert(TypeId::of::<E>());
+        self.recording.state().only.insert(TypeId::of::<E>());
         self
     }
 
@@ -260,40 +256,33 @@ impl fmt::Debug for EventFake {
     }
 }
 
-/// The application's active fakes.
-#[derive(Debug, Default)]
-pub(crate) struct Fakes(FakeStack<Recording>);
+pub(super) type Fakes = FakeStack<Recording>;
 
-impl std::ops::Deref for Fakes {
-    type Target = FakeStack<Recording>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Fakes {
-    pub(super) fn intercept(&self, kind: Kind, event: Payload) -> Result<(), Payload> {
-        let Some(recording) = self.active() else {
-            return Err(event);
+impl Dispatcher {
+    pub(super) fn record_if_faked(&self, kind: Kind, event: &Payload) -> bool {
+        let Some(recording) = self.fakes.active() else {
+            return false;
         };
+
         let mut state = recording.state();
         if !state.records(kind.id) {
-            return Err(event);
+            return false;
         }
 
-        state.events.push((kind.name, event));
-        Ok(())
+        state.events.push((kind.name, Arc::clone(event)));
+        true
     }
 
     #[cfg(feature = "database")]
-    pub(super) fn records(&self, id: TypeId) -> bool {
-        self.active().is_some_and(|recording| recording.state().records(id))
+    pub(super) fn is_faked(&self, id: TypeId) -> bool {
+        self.fakes
+            .active()
+            .is_some_and(|recording| recording.state().records(id))
     }
 }
 
 #[derive(Default)]
-pub(crate) struct Recording(Mutex<State>);
+pub(super) struct Recording(Mutex<State>);
 
 impl Recording {
     fn state(&self) -> MutexGuard<'_, State> {
@@ -303,13 +292,13 @@ impl Recording {
 
 #[derive(Default)]
 struct State {
-    only: Option<HashSet<TypeId>>,
+    only: HashSet<TypeId>,
     except: HashSet<TypeId>,
     events: Vec<(&'static str, Payload)>,
 }
 
 impl State {
     fn records(&self, event: TypeId) -> bool {
-        !self.except.contains(&event) && self.only.as_ref().is_none_or(|types| types.contains(&event))
+        !self.except.contains(&event) && (self.only.is_empty() || self.only.contains(&event))
     }
 }

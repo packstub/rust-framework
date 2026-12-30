@@ -1,4 +1,4 @@
-//! The struct's own `#[validate(..)]` settings: its form name and who may submit it.
+//! The struct's own `#[validate(..)]` settings: its form name, authorization, and request rules.
 
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -9,7 +9,7 @@ use syn::{Attribute, DeriveInput, LitStr, Token};
 use super::builtins::BUILTINS;
 use super::entries::{FIELD_SETTINGS, closest};
 
-pub(super) const STRUCT_SETTINGS: [&str; 4] = ["form", "anyone", "authenticated", "authorize"];
+pub(super) const STRUCT_SETTINGS: [&str; 5] = ["form", "anyone", "authenticated", "authorize", "rules"];
 
 /// The struct's own `#[validate(...)]` settings.
 pub(super) struct Settings {
@@ -17,6 +17,7 @@ pub(super) struct Settings {
     pub(super) form: Option<TokenStream>,
     /// Who may submit the input, so the derive implements `ValidatesRequest`.
     pub(super) authorize: Option<Authorize>,
+    pub(super) rules: Option<syn::Path>,
 }
 
 /// Who may submit the input.
@@ -27,7 +28,10 @@ pub(super) enum Authorize {
     Authenticated,
     /// `authorize(PostPolicy::update, route("post"))`: the users the policy method allows, given
     /// the records that the route parameters name.
-    Policy { ability: syn::Path, models: Vec<LitStr> },
+    Policy {
+        ability: syn::Path,
+        models: Vec<Option<LitStr>>,
+    },
 }
 
 impl Parse for Authorize {
@@ -46,9 +50,13 @@ impl Parse for Authorize {
                     "a policy method's arguments are records that route parameters name, such as `route(\"post\")`",
                 ));
             }
+            if !input.peek(syn::token::Paren) {
+                models.push(None);
+                continue;
+            }
             let parameter;
             syn::parenthesized!(parameter in input);
-            models.push(parameter.parse()?);
+            models.push(Some(parameter.parse()?));
             if !parameter.is_empty() {
                 return Err(parameter.error("`route` takes one parameter's name"));
             }
@@ -60,7 +68,7 @@ impl Parse for Authorize {
 
 impl Authorize {
     /// The `ValidatesRequest` impl that authorizes the input's submitter.
-    pub(super) fn implementation(&self, input: &DeriveInput) -> TokenStream {
+    pub(super) fn implementation(&self, input: &DeriveInput, rules: Option<syn::Path>) -> TokenStream {
         let name = &input.ident;
         let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
         let body = match self {
@@ -75,15 +83,28 @@ impl Authorize {
                     [model] => quote!(&#model),
                     models => quote!((#(&#models),*)),
                 };
+                let lookups = models.iter().map(|model| match model {
+                    Some(name) => quote!(__laravel_request.model(#name)),
+                    None => quote!(__laravel_request.bound()),
+                });
                 quote! {
                     async move {
-                        #(let #bindings = __laravel_request.model(#models).await?;)*
+                        #(let #bindings = #lookups.await?;)*
                         __laravel_request.authorize(#ability, #arguments).await?;
                         ::core::result::Result::Ok(true)
                     }
                 }
             }
         };
+        let rules = rules.map(|callback| quote! {
+            fn rules(
+                &self,
+                __laravel_request: &::laravel::http::Request,
+                __laravel_rules: ::laravel::validation::Rules,
+            ) -> impl ::core::future::Future<Output = ::laravel::Result<::laravel::validation::Rules>> + ::core::marker::Send {
+                #callback(self, __laravel_request, __laravel_rules)
+            }
+        });
         quote! {
             impl #impl_generics ::laravel::validation::ValidatesRequest for #name #ty_generics #where_clause {
                 fn authorize(
@@ -92,6 +113,8 @@ impl Authorize {
                     let _ = __laravel_request;
                     #body
                 }
+
+                #rules
             }
         }
     }
@@ -100,6 +123,7 @@ impl Authorize {
 pub(super) fn settings(attrs: &[Attribute]) -> syn::Result<Settings> {
     let mut form = None;
     let mut authorize = None;
+    let mut rules = None;
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("validate")) {
         let rules_error = || syn::Error::new_spanned(attr, "validation rules belong on input fields");
         let syn::Meta::List(list) = &attr.meta else {
@@ -124,6 +148,13 @@ pub(super) fn settings(attrs: &[Attribute]) -> syn::Result<Settings> {
                 authorize = Some(who);
                 return Ok(());
             }
+            if meta.path.is_ident("rules") {
+                if rules.is_some() {
+                    return Err(meta.error("the input already declares a rules function"));
+                }
+                rules = Some(meta.value()?.parse::<syn::Path>()?);
+                return Ok(());
+            }
             if !meta.path.is_ident("form") {
                 return Err(unknown_setting(&meta.path).unwrap_or_else(rules_error));
             }
@@ -145,7 +176,15 @@ pub(super) fn settings(attrs: &[Attribute]) -> syn::Result<Settings> {
             }
         }
     });
-    Ok(Settings { form, authorize })
+    if let Some(callback) = &rules
+        && authorize.is_none()
+    {
+        return Err(syn::Error::new_spanned(
+            callback,
+            "`rules` needs `anyone`, `authenticated`, or `authorize(...)` to say who may submit the input",
+        ));
+    }
+    Ok(Settings { form, authorize, rules })
 }
 
 /// The error for a lowercase name that is neither a struct setting nor a field's rule or setting.
@@ -161,7 +200,10 @@ fn unknown_setting(path: &syn::Path) -> Option<syn::Error> {
     }
     let help = match closest(&name, STRUCT_SETTINGS.into_iter()) {
         Some(setting) => format!("did you mean `{setting}`?"),
-        None => "the struct takes `form = \"...\"`, `anyone`, `authenticated`, or `authorize(...)`".to_owned(),
+        None => {
+            "the struct takes `form = \"...\"`, `anyone`, `authenticated`, `authorize(...)`, or `rules = Self::rules`"
+                .to_owned()
+        }
     };
     Some(syn::Error::new_spanned(
         path,

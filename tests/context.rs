@@ -102,18 +102,13 @@ fn app_with(env: Env) -> Application {
 
 #[tokio::test]
 async fn once_computes_a_value_once_per_request_and_key() {
-    app().get("/teams").await.assert_json(json!({
+    let app = app();
+
+    app.get("/teams").await.assert_json(json!({
         "teams": ["Team 1", "Team 1", "Team 1"],
         "others": ["Team 2", "Team 3", "Team 2"],
         "lookups": 3,
     }));
-}
-
-#[tokio::test]
-async fn once_computes_again_for_the_next_request() {
-    let app = app();
-
-    app.get("/teams").await.assert_json_path("lookups", 3);
     app.get("/teams").await.assert_json_path("lookups", 3);
 }
 

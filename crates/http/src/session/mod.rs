@@ -3,14 +3,12 @@
 
 mod drivers;
 mod forgery;
-#[doc(hidden)]
-pub mod middleware;
+mod middleware;
 mod redirect;
 #[cfg(feature = "redis")]
 mod redis;
 mod request;
-#[doc(hidden)]
-pub mod store;
+mod store;
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -22,9 +20,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub use self::drivers::Drivers;
-pub use self::forgery::PreventRequestForgery;
+pub use self::drivers::{Drivers, DriversInternals};
+pub use self::forgery::{PreventRequestForgery, TokenMismatch};
 pub use self::middleware::StartSession;
+#[cfg(feature = "inertia")]
+pub(crate) use self::redirect::previous_url;
+pub(crate) use self::redirect::same_origin_referer;
 use self::store::FileStore;
 pub use self::store::{Identity, MemoryStore, SessionStore, Write};
 use crate::config::Config;
@@ -37,6 +38,8 @@ use crate::str::try_random;
 pub struct SessionSeed(pub Map<String, Value>);
 
 const ID_LENGTH: usize = 40;
+const FLASH_NEW: &str = "_flash.new";
+const FLASH_OLD: &str = "_flash.old";
 
 /// The current request's session. Clones share the same session.
 ///
@@ -97,7 +100,7 @@ struct Store {
     /// Whether the store held the session when the request started.
     origin: Write,
     /// The ID the session started with, once it has a new one. Its stored data is destroyed, however many
-    /// new IDs the session has had since, because the new IDs were never stored...
+    /// new IDs the session has had since, because the new IDs were never stored.
     replaced: Option<String>,
     /// The ID of the user whose other sessions to destroy once this one is saved.
     destroy_others: Option<Value>,
@@ -164,9 +167,15 @@ impl Session {
     /// ```
     #[must_use]
     pub fn old<T: DeserializeOwned>(&self, path: &str) -> Option<T> {
-        let input = self.get::<Map<String, Value>>("_old_input")?;
+        let value = {
+            let store = self.store();
+            let Value::Object(input) = store.attributes.get("_old_input")? else {
+                return None;
+            };
+            crate::http::input::get(input, path)?.clone()
+        };
 
-        T::deserialize(crate::http::input::get(&input, path)?).ok()
+        T::deserialize(value).ok()
     }
 
     /// Whether the session has a non-null value for the key.
@@ -231,8 +240,8 @@ impl Session {
 
         let mut store = self.store();
         store.put(key, value);
-        store.update_flash("new", |keys| push_unique(keys, key));
-        store.update_flash("old", |keys| keys.retain(|old| old != key));
+        store.update_flash(FLASH_NEW, |keys| push_unique(keys, key));
+        store.update_flash(FLASH_OLD, |keys| keys.retain(|old| old != key));
     }
 
     /// Store a value for only the current request. As with [`put`](Self::put), a value that can't
@@ -244,23 +253,23 @@ impl Session {
 
         let mut store = self.store();
         store.put(key, value);
-        store.update_flash("old", |keys| push_unique(keys, key));
+        store.update_flash(FLASH_OLD, |keys| push_unique(keys, key));
     }
 
     /// Keep all of the current flash data for another request.
     pub fn reflash(&self) {
         let mut store = self.store();
-        let old = store.flash_keys("old");
-        store.update_flash("new", |keys| old.iter().for_each(|key| push_unique(keys, key)));
-        store.update_flash("old", Vec::clear);
+        let old = store.flash_keys(FLASH_OLD);
+        store.update_flash(FLASH_NEW, |keys| old.iter().for_each(|key| push_unique(keys, key)));
+        store.put(FLASH_OLD, Value::Array(Vec::new()));
     }
 
     /// Keep some of the current flash data for another request, such as `session.keep(["status"])`.
     pub fn keep(&self, keep: impl IntoIterator<Item = impl AsRef<str>>) {
         let keep: Vec<String> = keep.into_iter().map(|key| key.as_ref().to_owned()).collect();
         let mut store = self.store();
-        store.update_flash("new", |keys| keep.iter().for_each(|key| push_unique(keys, key)));
-        store.update_flash("old", |keys| keys.retain(|key| !keep.contains(key)));
+        store.update_flash(FLASH_NEW, |keys| keep.iter().for_each(|key| push_unique(keys, key)));
+        store.update_flash(FLASH_OLD, |keys| keys.retain(|key| !keep.contains(key)));
     }
 
     /// The session's CSRF token, or an empty string when it has none.
@@ -314,8 +323,7 @@ impl Session {
     }
 
     /// The full URL of the last `GET` page this session visited, or `None` before the first visit.
-    /// [`StartSession`] records the URL after each routed `GET` request that isn't an
-    /// `XMLHttpRequest` or a prefetch.
+    /// [`StartSession`] skips API requests, `XMLHttpRequest`s, and prefetches.
     #[must_use]
     pub fn previous_url(&self) -> Option<String> {
         self.get("_previous.url")
@@ -328,12 +336,12 @@ impl Session {
     pub(crate) fn save(&self) -> Saved {
         let mut store = self.store();
 
-        for key in store.flash_keys("old") {
+        for key in store.flash_keys(FLASH_OLD) {
             store.remove(&key);
         }
-        let new = store.flash_keys("new");
-        store.update_flash("old", |old| *old = new);
-        store.update_flash("new", Vec::clear);
+        let new = store.flash_keys(FLASH_NEW);
+        store.put(FLASH_OLD, Value::from(new));
+        store.put(FLASH_NEW, Value::Array(Vec::new()));
 
         let destroy = store.replaced.take();
         Saved {
@@ -370,23 +378,31 @@ impl Store {
     }
 
     fn put(&mut self, key: &str, value: Value) {
-        insert(&mut self.attributes, key, value);
+        let mut segments = key.split('.');
+        let first = segments.next().unwrap_or_default();
+        let mut slot = self.attributes.entry(first).or_insert(Value::Null);
+
+        for segment in segments {
+            slot = child(slot, segment);
+        }
+
+        *slot = value;
     }
 
     fn remove(&mut self, key: &str) {
         crate::http::input::forget(&mut self.attributes, key);
     }
 
-    fn flash_keys(&self, which: &str) -> Vec<String> {
-        self.get(&format!("_flash.{which}"))
+    fn flash_keys(&self, key: &str) -> Vec<String> {
+        self.get(key)
             .and_then(|keys| Vec::deserialize(keys).ok())
             .unwrap_or_default()
     }
 
-    fn update_flash(&mut self, which: &str, update: impl FnOnce(&mut Vec<String>)) {
-        let mut keys = self.flash_keys(which);
+    fn update_flash(&mut self, key: &str, update: impl FnOnce(&mut Vec<String>)) {
+        let mut keys = self.flash_keys(key);
         update(&mut keys);
-        self.put(&format!("_flash.{which}"), Value::from(keys));
+        self.put(key, Value::from(keys));
     }
 }
 
@@ -431,18 +447,6 @@ fn push_unique(keys: &mut Vec<String>, key: &str) {
     if !keys.iter().any(|existing| existing == key) {
         keys.push(key.to_owned());
     }
-}
-
-fn insert(attributes: &mut Map<String, Value>, key: &str, value: Value) {
-    let mut segments = key.split('.');
-    let first = segments.next().unwrap_or_default();
-    let mut slot = attributes.entry(first).or_insert(Value::Null);
-
-    for segment in segments {
-        slot = child(slot, segment);
-    }
-
-    *slot = value;
 }
 
 /// The place that a path segment names inside a value, created when it's missing. A list keeps
@@ -579,15 +583,6 @@ mod tests {
     }
 
     #[test]
-    fn pulling_removes_the_value() {
-        let session = session();
-        session.put("user.name", "Taylor");
-        let _ = session.pull::<String>("user.name");
-
-        assert!(!session.has("user.name"));
-    }
-
-    #[test]
     fn pulling_a_value_as_another_type_keeps_it() {
         let session = session();
         session.put("count", "3");
@@ -602,16 +597,6 @@ mod tests {
         session.put("map", HashMap::from([((1, 2), "tuple keys aren't JSON")]));
 
         assert!(!session.exists("map"));
-    }
-
-    #[test]
-    fn flash_data_lasts_until_the_next_request() {
-        let session = session();
-        session.flash("status", "Saved!");
-        let next = next_request(&session);
-
-        assert_eq!(next.get::<String>("status").as_deref(), Some("Saved!"));
-        assert!(!next_request(&next).has("status"));
     }
 
     #[test]

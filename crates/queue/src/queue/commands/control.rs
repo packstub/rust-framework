@@ -7,7 +7,7 @@ use crate::cache::Repository;
 use crate::config::cache::StoreConfig;
 use crate::console::{Commands, Console, clap};
 use crate::container::Inject;
-use crate::queue::QueueManager;
+use crate::queue::{QueueManager, QueueManagerInternals as _};
 use crate::{Error, Result};
 
 pub(super) fn register(commands: &mut Commands) {
@@ -109,15 +109,13 @@ impl Paused {
         let Some(argument) = argument.filter(|_| !all) else {
             return Ok(Self::All);
         };
-        let (connection, queue) = argument
-            .split_once(':')
-            .unwrap_or((manager.default_connection(), &argument));
-        let config = manager.connection(connection)?;
+        let (connection, queue) = match argument.split_once(':') {
+            Some((connection, queue)) => (Some(connection), queue),
+            None => (None, argument.as_str()),
+        };
+        let (connection, queue) = manager.route(connection, (!queue.is_empty()).then_some(queue))?;
 
-        Ok(Self::Queue {
-            connection: connection.to_owned(),
-            queue: if queue.is_empty() { config.queue() } else { queue }.to_owned(),
-        })
+        Ok(Self::Queue { connection, queue })
     }
 
     fn key(&self) -> String {

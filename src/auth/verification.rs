@@ -5,13 +5,17 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::FromRequestParts;
 use http::request::Parts;
+use laravel_core::event::emit;
 use sha1::{Digest, Sha1};
 use subtle::ConstantTimeEq;
 
-use super::{Auth, MustVerifyEmail, Pages, Provider, Registry};
+use super::events::EmailVerified;
+use super::{Auth, MustVerifyEmail, Provider, Registry};
 use crate::error::{Error, Result};
 use crate::http::Request;
+use crate::lang;
 use crate::mail::{self, Address, Mailable, Message};
+use crate::routing::HandlerId;
 use crate::routing::signed::temporary_signed_route_to;
 use crate::view::{data, view};
 
@@ -84,7 +88,7 @@ pub struct EmailVerification<U: MustVerifyEmail> {
     auth: Auth<U>,
     provider: Arc<dyn Provider<U>>,
     request: Request,
-    pages: Pages,
+    verify_page: Option<HandlerId>,
 }
 
 impl<U: MustVerifyEmail> fmt::Debug for EmailVerification<U> {
@@ -96,16 +100,16 @@ impl<U: MustVerifyEmail> fmt::Debug for EmailVerification<U> {
 impl<U: MustVerifyEmail, S: Send + Sync> FromRequestParts<S> for EmailVerification<U> {
     type Rejection = Error;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self> {
-        let services = super::services(&parts.extensions)?.clone();
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        let services = super::services(&parts.extensions)?;
         let registry = services.resolve::<Registry>().await?;
         let definition = registry.definition::<U>()?;
 
         Ok(Self {
-            auth: Auth::of(parts).await?,
+            auth: Auth::from_request_parts(parts, state).await?,
             provider: (definition.provider)(services).await?,
             request: Request::from_http(http::Request::from_parts(parts.clone(), Body::empty())),
-            pages: registry.pages,
+            verify_page: registry.pages.verify_email.map(|page| page.handler),
         })
     }
 }
@@ -142,7 +146,7 @@ impl<U: MustVerifyEmail> EmailVerification<U> {
     /// Fails when no handler is marked `#[laravel::auth::page(verify_email)]`, when there's no
     /// `APP_KEY` to sign the link with, or when the user's ID can't be serialized.
     pub fn url(&self, user: &U) -> Result<String> {
-        let page = self.pages.verify_email.ok_or_else(|| {
+        let page = self.verify_page.ok_or_else(|| {
             crate::error::fail(
                 "verification links need a page to open: mark the handler that verifies emails \
                  `#[laravel::auth::page(verify_email)]`",
@@ -150,7 +154,7 @@ impl<U: MustVerifyEmail> EmailVerification<U> {
         })?;
 
         temporary_signed_route_to(
-            page.handler,
+            page,
             LIFETIME,
             [
                 ("id", super::id_string(&user.auth_id())?),
@@ -196,10 +200,14 @@ impl<U: MustVerifyEmail> EmailVerification<U> {
         }
 
         self.provider.mark_email_as_verified(&user).await?;
-        self.provider
+        let user = self
+            .provider
             .find(&user.auth_id())
             .await?
-            .ok_or_else(super::unauthenticated)
+            .ok_or_else(super::unauthenticated)?;
+        emit(EmailVerified { user: user.clone() }).await;
+
+        Ok(user)
     }
 }
 
@@ -220,7 +228,7 @@ impl Mailable for VerificationEmail {
         let minutes = LIFETIME.as_secs() / 60;
 
         Ok(Message::new()
-            .subject("Verify your email address")
+            .subject(lang::get!("Verify your email address"))
             .view(view("laravel::auth.verify-email", data! { url => self.url, minutes })))
     }
 }

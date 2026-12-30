@@ -44,6 +44,3 @@ impl From<&str> for RememberToken {
         Self(token.to_owned())
     }
 }
-
-#[cfg(feature = "database")]
-crate::__sqlx_text_newtype!(RememberToken);

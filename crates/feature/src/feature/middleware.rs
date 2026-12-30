@@ -99,7 +99,7 @@ where
             .or(MethodFilter::OPTIONS)
             .or(MethodFilter::TRACE)
             .or(MethodFilter::CONNECT);
-        self.otherwise = Some(handler.into_method_router(every_method));
+        self.otherwise = Some(handler.into_method_router(every_method).0);
         self
     }
 }
@@ -207,7 +207,7 @@ impl<U: Authenticatable> Middleware for ShareFeatures<U> {
         )
         .await?;
         Context::expect("laravel::feature::ShareFeatures")
-            .local::<crate::feature::Shared>()
+            .local::<Shared>()
             .publish(features);
 
         Ok(next.run(request).await)
@@ -216,7 +216,7 @@ impl<U: Authenticatable> Middleware for ShareFeatures<U> {
 
 /// The features [`ShareFeatures`] shared with one context's templates.
 #[derive(Debug, Default)]
-pub(crate) struct Shared(Mutex<Option<Arc<Map<String, Json>>>>);
+struct Shared(Mutex<Option<Arc<Map<String, Json>>>>);
 
 impl Shared {
     fn publish(&self, features: Map<String, Json>) {
@@ -253,7 +253,7 @@ pub fn add_template_function(views: &mut crate::view::ViewConfig) {
 #[cfg(feature = "minijinja")]
 fn shared(name: &str) -> std::result::Result<Json, String> {
     let features = Context::current()
-        .and_then(|context| context.local::<crate::feature::Shared>().get())
+        .and_then(|context| context.local::<Shared>().get())
         .ok_or_else(|| {
             "`feature()` reads the features `ShareFeatures` shares: add `ShareFeatures::<User>::new()` to the `web` group"
                 .to_owned()

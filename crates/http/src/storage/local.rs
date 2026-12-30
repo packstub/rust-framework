@@ -1,20 +1,18 @@
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, File, OpenOptions};
+use futures_util::StreamExt;
+use tokio::io::AsyncReadExt;
+
 use super::disk::TEMPORARY_PREFIX;
 use super::{ByteStream, EntryStream, Metadata, ReadFile, error};
-use crate::Result;
 use crate::config::filesystems::LocalDisk;
 use crate::context::Internals;
-use bytes::Bytes;
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, OpenOptions},
-};
-use futures_util::StreamExt;
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
-use tokio::io::AsyncReadExt;
+use crate::{Error, Result};
 
 pub(crate) struct Local {
     pub root: PathBuf,
@@ -88,20 +86,9 @@ impl Local {
         let range = range.map(str::to_owned);
         crate::task::spawn_blocking(move || {
             let mut file = dir.open(&path).map_err(|e| error::io(&path, e))?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file() {
-                return Err(error::not_found(&path));
-            }
-            let metadata = Metadata {
-                size: metadata.len(),
-                content_type: mime_guess::from_path(&path).first_raw().map(str::to_owned),
-                last_modified: metadata.modified().ok().map(|time| time.into_std()),
-            };
-            if let Some(Ok(Some((start, _)))) = range
-                .as_deref()
-                .map(|value| super::web::byte_range(value, metadata.size))
-            {
-                std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start))?;
+            let metadata = file_metadata(&path, &file.metadata()?)?;
+            if let Ok(Some((start, _))) = super::web::byte_range(range.as_deref(), metadata.size) {
+                io::Seek::seek(&mut file, io::SeekFrom::Start(start))?;
             }
             Ok(ReadFile {
                 metadata,
@@ -126,7 +113,7 @@ impl Local {
                 .file_name()
                 .ok_or_else(|| error::invalid_path(&path.to_string_lossy(), "the path has no file name"))?
                 .to_owned();
-            let temporary = format!("{TEMPORARY_PREFIX}{}", ulid::Ulid::new());
+            let temporary = format!("{TEMPORARY_PREFIX}{}", ulid::Ulid::generate());
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -149,11 +136,7 @@ impl Local {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
             temporary = crate::task::spawn_blocking(move || -> Result<_> {
-                temporary
-                    .file
-                    .as_mut()
-                    .expect("the file stays open until the write commits")
-                    .write_all(&chunk)?;
+                temporary.file().write_all(&chunk)?;
                 Ok(temporary)
             })
             .await??;
@@ -168,17 +151,9 @@ impl Local {
             if public {
                 use std::os::unix::fs::PermissionsExt;
                 let permissions = cap_std::fs::Permissions::from_std(std::fs::Permissions::from_mode(0o644));
-                temporary
-                    .file
-                    .as_ref()
-                    .expect("the file stays open until the write commits")
-                    .set_permissions(permissions)?;
+                temporary.file().set_permissions(permissions)?;
             }
-            temporary
-                .file
-                .as_ref()
-                .expect("the file stays open until the write commits")
-                .sync_all()?;
+            temporary.file().sync_all()?;
             drop(temporary.file.take());
             let path = temporary.path.as_deref().expect("unpublished temporary file");
             temporary.dir.rename(path, &temporary.dir, &temporary.destination)?;
@@ -203,7 +178,7 @@ impl Local {
             }
             match dir.rename(&path, &dir, &destination) {
                 Ok(()) => Ok(true),
-                Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::CrossesDevices => Ok(false),
                 Err(e) => Err(e.into()),
             }
         })
@@ -215,14 +190,7 @@ impl Local {
         let path = path.to_owned();
         crate::task::spawn_blocking(move || {
             let metadata = dir.metadata(&path).map_err(|e| error::io(&path, e))?;
-            if !metadata.is_file() {
-                return Err(error::not_found(&path));
-            }
-            Ok(Metadata {
-                size: metadata.len(),
-                content_type: mime_guess::from_path(&path).first_raw().map(str::to_owned),
-                last_modified: metadata.modified().ok().map(|time| time.into_std()),
-            })
+            file_metadata(&path, &metadata)
         })
         .await?
     }
@@ -230,12 +198,18 @@ impl Local {
     pub async fn delete(&self, path: &str) -> Result<()> {
         let dir = self.dir().await?;
         let path = path.to_owned();
-        crate::task::spawn_blocking(move || match dir.remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        })
-        .await?
+        crate::task::spawn_blocking(move || ignore_missing(dir.remove_file(path))).await?
+    }
+
+    pub async fn delete_many(&self, paths: &[String]) -> Vec<(String, Error)> {
+        let mut failures = Vec::new();
+        for path in paths {
+            if let Err(error) = self.delete(path).await {
+                failures.push((path.clone(), error));
+            }
+        }
+
+        failures
     }
 
     pub async fn make_directory(&self, path: &str) -> Result<()> {
@@ -244,40 +218,38 @@ impl Local {
         crate::task::spawn_blocking(move || dir.create_dir_all(path)).await??;
         Ok(())
     }
+
     pub async fn directory_exists(&self, path: &str) -> Result<bool> {
         let dir = self.dir().await?;
         let path = path.to_owned();
         crate::task::spawn_blocking(move || match dir.metadata(path) {
             Ok(metadata) => Ok(metadata.is_dir()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
         })
         .await?
     }
+
     pub async fn delete_directory(&self, path: &str) -> Result<()> {
         let dir = self.dir().await?;
         let path = path.to_owned();
-        crate::task::spawn_blocking(move || match dir.remove_dir_all(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        })
-        .await?
+        crate::task::spawn_blocking(move || ignore_missing(dir.remove_dir_all(path))).await?
     }
 
     pub fn list(self: Arc<Self>, path: String, recursive: bool, directories: bool) -> EntryStream {
         Box::pin(async_stream::try_stream! {
-            let root = self.dir().await?;
+            let dir = self.dir().await?;
+            let root = Arc::clone(&dir);
             let mut stack = crate::task::spawn_blocking(move || -> Result<_> {
                 let entries = match root.read_dir(if path.is_empty() { "." } else { &path }) {
                     Ok(entries) => entries,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
                     Err(e) => Err(e)?,
                 };
                 Ok(vec![(path, entries)])
             }).await??;
             loop {
-                let root = self.dir().await?;
+                let root = Arc::clone(&dir);
                 let (next_stack, entry) = crate::task::spawn_blocking(move || -> Result<_> {
                     while let Some((prefix, entries)) = stack.last_mut() {
                         let Some(entry) = entries.next() else { stack.pop(); continue; };
@@ -332,7 +304,7 @@ impl Local {
             let a = a.open(&path).map_err(|e| error::io(&path, e))?.into_std().metadata()?;
             let b = match b.open(destination) {
                 Ok(file) => file.into_std().metadata()?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
                 Err(e) => return Err(e.into()),
             };
             #[cfg(unix)]
@@ -354,10 +326,17 @@ struct Temporary {
     dir: Arc<Dir>,
     path: Option<String>,
     destination: std::ffi::OsString,
-    file: Option<cap_std::fs::File>,
+    file: Option<File>,
     context: crate::context::Context,
     lifetime: Option<Arc<tempfile::TempDir>>,
 }
+
+impl Temporary {
+    fn file(&mut self) -> &mut File {
+        self.file.as_mut().expect("the file stays open until the write commits")
+    }
+}
+
 impl Drop for Temporary {
     fn drop(&mut self) {
         let Some(path) = self.path.take() else {
@@ -382,9 +361,29 @@ impl Drop for Temporary {
     }
 }
 
-pub(crate) fn stream_file(file: std::fs::File) -> ByteStream {
+fn file_metadata(path: &str, metadata: &cap_std::fs::Metadata) -> Result<Metadata> {
+    if !metadata.is_file() {
+        return Err(error::not_found(path));
+    }
+
+    Ok(Metadata {
+        size: metadata.len(),
+        content_type: mime_guess::from_path(path).first_raw().map(str::to_owned),
+        last_modified: metadata.modified().ok().map(|time| time.into_std()),
+    })
+}
+
+/// Treats a file or directory that's already gone as removed.
+fn ignore_missing(result: io::Result<()>) -> Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+pub(crate) fn stream_file(file: impl Into<tokio::fs::File>) -> ByteStream {
+    let mut file = file.into();
     Box::pin(async_stream::try_stream! {
-        let mut file = tokio::fs::File::from_std(file);
         let mut buffer = vec![0; 64 * 1024];
         loop {
             let count = file.read(&mut buffer).await?;

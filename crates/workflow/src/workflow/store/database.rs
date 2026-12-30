@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use super::{
 };
 use crate::Result;
 use crate::config::workflow::DatabaseStore as DatabaseStoreConfig;
-use crate::db::{AnyConnection, Builder, DatabaseManager, col, values};
+use crate::db::{Builder, Connection, DatabaseManager, col, values};
 use crate::workflow::{RunId, Status};
 
 /// How many runs one prune statement deletes, within every database's limit on placeholders.
@@ -83,7 +83,7 @@ type EntryRow = (
 /// Every statement commits by itself. `wait` and `resume` depend on that: each writes its own row
 /// and then reads the other's, so at least one of them sees the other.
 #[derive(Debug)]
-pub struct DatabaseStore {
+pub(crate) struct DatabaseStore {
     database: Arc<DatabaseManager>,
     connection: Option<String>,
     runs_table: String,
@@ -94,8 +94,7 @@ pub struct DatabaseStore {
 }
 
 impl DatabaseStore {
-    #[doc(hidden)]
-    pub fn new(database: Arc<DatabaseManager>, config: &DatabaseStoreConfig) -> Result<Self> {
+    pub(crate) fn new(database: Arc<DatabaseManager>, config: &DatabaseStoreConfig) -> Result<Self> {
         for table in [
             &config.runs_table,
             &config.steps_table,
@@ -121,7 +120,7 @@ impl DatabaseStore {
         })
     }
 
-    fn connection(&self) -> Result<AnyConnection> {
+    fn connection(&self) -> Result<Connection> {
         self.connection.as_ref().map_or_else(
             || self.database.default_connection(),
             |name| self.database.connection(name),
@@ -254,6 +253,7 @@ impl DatabaseStore {
         let mut runs: Vec<RunRecord> = rows.into_iter().map(run_record).collect::<Result<_>>()?;
 
         let ids: Vec<String> = runs.iter().map(|run| run.id.to_string()).collect();
+        let by_id: HashMap<&str, usize> = ids.iter().enumerate().map(|(index, id)| (id.as_str(), index)).collect();
         for ids in ids.chunks(CHUNK) {
             let attributes: Vec<(String, String, String)> = self
                 .attributes()?
@@ -263,8 +263,8 @@ impl DatabaseStore {
                 .get()
                 .await?;
             for (id, name, value) in attributes {
-                if let Some(run) = runs.iter_mut().find(|run| run.id.to_string() == id) {
-                    run.attributes.insert(name, value);
+                if let Some(&index) = by_id.get(id.as_str()) {
+                    runs[index].attributes.insert(name, value);
                 }
             }
         }
@@ -642,8 +642,7 @@ impl Store for DatabaseStore {
         };
         record.cancel(reason, now);
 
-        self.finish(&record, &[Status::Pending, Status::Waiting, Status::Running], None)
-            .await
+        self.finish(&record, &UNFINISHED, None).await
     }
 
     async fn retry(&self, id: RunId, now: Timestamp) -> Result<bool> {
@@ -713,8 +712,10 @@ impl Store for DatabaseStore {
 }
 
 /// The statuses of a run that hasn't finished.
+const UNFINISHED: [Status; 3] = [Status::Pending, Status::Waiting, Status::Running];
+
 fn unfinished() -> [&'static str; 3] {
-    [Status::Pending, Status::Waiting, Status::Running].map(Status::as_str)
+    UNFINISHED.map(Status::as_str)
 }
 
 /// The time on the system's clock, which leases use.

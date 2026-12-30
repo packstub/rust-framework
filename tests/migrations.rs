@@ -13,25 +13,11 @@ const INDEX: &str = "2026_01_02_000000_index_users_email";
 const AUDITS: &str = "2026_01_01_120000_create_audits_table";
 const POSTS: &str = "2026_03_01_000000_create_posts_table";
 
-pub fn users() -> Migrations {
-    db::migrations!("tests/fixtures/migrations/users")
-}
-
-pub fn audits() -> Migrations {
-    db::migrations!("tests/fixtures/migrations/audits")
-}
-
-fn framework() -> Migrations {
-    db::migrations!("tests/fixtures/migrations/framework")
-}
-
-fn failing() -> Migrations {
-    db::migrations!("tests/fixtures/migrations/failing")
-}
-
-fn failing_connection() -> Migrations {
-    db::migrations!("tests/fixtures/migrations/failing-connection")
-}
+db::migrations!(pub fn users = "tests/fixtures/migrations/users");
+db::migrations!(pub fn audits = "tests/fixtures/migrations/audits");
+db::migrations!(fn framework = "tests/fixtures/migrations/framework");
+db::migrations!(fn failing = "tests/fixtures/migrations/failing");
+db::migrations!(fn failing_connection = "tests/fixtures/migrations/failing-connection");
 
 fn memory() -> ConnectionConfig {
     let mut config = ConnectionConfig::new("sqlite::memory:").initialize("PRAGMA foreign_keys = ON");
@@ -96,9 +82,9 @@ async fn make_migration_creates_a_timestamped_migration_without_replacing_one() 
         .create();
     app.travel_to("2026-10-27T14:30:05Z".parse::<Timestamp>()?);
     let path = "database/migrations/2026_10_27_143005_create_posts_table.rs";
-    let migration = r#"use laravel::db::AnyTransaction;
+    let migration = r#"use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("posts", |table| {
             table.id();
@@ -130,9 +116,9 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
 #[tokio::test]
 async fn make_migration_guesses_the_table_from_the_name_unless_an_option_names_it() -> laravel::Result<()> {
-    const CREATE_POSTS: &str = r#"use laravel::db::AnyTransaction;
+    const CREATE_POSTS: &str = r#"use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("posts", |table| {
             table.id();
@@ -141,15 +127,15 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         .await
 }
 "#;
-    const ALTER_POSTS: &str = r#"use laravel::db::AnyTransaction;
+    const ALTER_POSTS: &str = r#"use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema().alter("posts", |_table| {}).await
 }
 "#;
-    const BLANK: &str = "use laravel::db::AnyTransaction;
+    const BLANK: &str = "use laravel::db::Transaction;
 
-pub async fn migrate(_tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(_tx: &mut Transaction<'_>) -> laravel::Result<()> {
     Ok(())
 }
 ";
@@ -194,6 +180,20 @@ pub async fn migrate(_tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         .await
         .assert_exit_code(2)
         .assert_error_output_contains("argument `--table` can't be used with `--create`");
+    Ok(())
+}
+
+#[tokio::test]
+async fn programmatic_migrations_only_change_the_selected_connection() -> laravel::Result<()> {
+    let app = application("production", [users()]);
+
+    let count = app
+        .scope(async || db::using_connection("reporting", db::migrate()).await)
+        .await?;
+
+    assert_eq!(count, 2);
+    assert_eq!(recorded(&app, "reporting").await?, ran(&[(USERS, 1), (INDEX, 1)]));
+    assert!(schema(&app, "primary").await?.is_empty());
     Ok(())
 }
 
@@ -274,21 +274,19 @@ async fn framework_table_macros_create_each_drivers_tables_in_a_transaction() ->
 #[tokio::test]
 async fn a_failed_migration_keeps_neither_its_changes_nor_its_record() -> laravel::Result<()> {
     let app = application("testing", [users(), failing()]);
+    let expected = format!(
+        "migration `{POSTS}` failed: no such table: missing (Connection: primary, Driver: SQLite, \
+         SQL: INSERT INTO missing (id) VALUES (1))"
+    );
 
     let migrate = app.command("migrate").await;
     migrate.assert_failed();
-    assert_eq!(
-        migrate.error_output().lines().last(),
-        Some(
-            format!(
-                "migration `{POSTS}` failed: no such table: missing (Connection: primary, Driver: SQLite, \
-                 SQL: INSERT INTO missing (id) VALUES (1))"
-            )
-            .as_str()
-        )
-    );
+    assert_eq!(migrate.error_output().lines().last(), Some(expected.as_str()));
     assert_eq!(recorded(&app, "primary").await?, ran(&[(USERS, 1), (INDEX, 1)]));
     assert!(!schema(&app, "primary").await?.contains(&"posts".to_owned()));
+
+    let error = app.scope(db::migrate).await.unwrap_err();
+    assert_eq!(error.to_string(), expected);
 
     let status = app.command("migrate:status").await;
     assert_eq!(status_line(status.output(), POSTS), format!("{POSTS} pending"));
@@ -512,7 +510,7 @@ fn on_server(connection: &'static str, url: &str) -> Application {
             ("DB_CONNECTION", connection),
             ("DATABASE_URL", url),
         ]))
-        // One physical connection, so a session setting left behind by a command is visible.
+        // One physical connection, so a session setting left behind by a command is visible...
         .with_config(move |config, _| {
             if let Some(connection) = config.database.connections.get_mut(connection) {
                 connection.max_connections = 1;
@@ -526,16 +524,13 @@ fn on_server(connection: &'static str, url: &str) -> Application {
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_migrate_offers_to_create_a_missing_database_and_fresh_drops_its_tables() -> laravel::Result<()> {
-    use laravel::db::sqlx::Postgres;
-
     let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
     let (missing, name) = missing_database(&url, "laravel_missing");
     let app = on_server("postgres", &missing);
     let observer = app
         .resolve::<DatabaseManager>()
         .await
-        .connect(ConnectionConfig::new(url))?
-        .typed::<Postgres>()?;
+        .connect(ConnectionConfig::new(url))?;
     let exists = async || {
         observer
             .query("SELECT COUNT(*) FROM pg_database WHERE datname = $1")
@@ -544,7 +539,7 @@ async fn postgres_migrate_offers_to_create_a_missing_database_and_fresh_drops_it
             .await
     };
     observer
-        .query(laravel::db::sqlx::AssertSqlSafe(format!(
+        .query(laravel::db::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
         )))
         .statement()
@@ -597,9 +592,7 @@ async fn postgres_migrate_offers_to_create_a_missing_database_and_fresh_drops_it
 
     connection.close().await;
     observer
-        .query(laravel::db::sqlx::AssertSqlSafe(format!(
-            "DROP DATABASE {name} WITH (FORCE)"
-        )))
+        .query(laravel::db::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)")))
         .statement()
         .await?;
     assert_eq!(tables, Some("migrations,users".to_owned()));
@@ -607,24 +600,88 @@ async fn postgres_migrate_offers_to_create_a_missing_database_and_fresh_drops_it
     Ok(())
 }
 
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_fresh_keeps_extension_objects_and_drops_user_objects() -> laravel::Result<()> {
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let (database, name) = missing_database(&url, "laravel_extension_views");
+    let app = on_server("postgres", &database);
+    let observer = app
+        .resolve::<DatabaseManager>()
+        .await
+        .connect(ConnectionConfig::new(url))?;
+    observer
+        .query(laravel::db::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+        )))
+        .statement()
+        .await?;
+    app.command("migrate --force").await.assert_successful();
+    let connection = app.resolve::<DatabaseManager>().await.connection("postgres")?;
+    // pg_buffercache ships with PostgreSQL and, like PostGIS, owns views...
+    connection
+        .query(
+            "CREATE EXTENSION pg_buffercache; \
+             CREATE TABLE spatial_ref_sys (id INT); \
+             CREATE TABLE events (id INT) PARTITION BY RANGE (id); \
+             CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM (1) TO (100); \
+             CREATE VIEW user_ids AS SELECT id FROM users; \
+             CREATE MATERIALIZED VIEW user_id_mv AS SELECT id FROM user_ids; \
+             CREATE MATERIALIZED VIEW standalone_mv AS SELECT 1 AS one; \
+             CREATE MATERIALIZED VIEW buffercache_count AS SELECT count(*) AS total FROM pg_buffercache; \
+             CREATE FUNCTION add_ints(INT, INT) RETURNS INT LANGUAGE sql IMMUTABLE AS 'SELECT $1 + $2'; \
+             CREATE AGGREGATE sum_ints(INT) (SFUNC = add_ints, STYPE = INT, INITCOND = '0');",
+        )
+        .unprepared()
+        .await?;
+
+    let first = app.command("migrate:fresh").await;
+    let second = app.command("migrate:fresh").await;
+    let views = connection
+        .query(
+            "SELECT string_agg(viewname, ',' ORDER BY viewname) FROM pg_views \
+             WHERE schemaname = 'public' AND viewname IN ('pg_buffercache', 'user_ids')",
+        )
+        .scalar::<Option<String>>()
+        .await?
+        .flatten();
+    let remaining = connection
+        .query(
+            "SELECT (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                WHERE n.nspname = 'public' \
+                AND c.relname IN ('spatial_ref_sys', 'events', 'events_2026', 'user_id_mv', 'standalone_mv', 'buffercache_count')) \
+             + (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                WHERE n.nspname = 'public' AND p.proname IN ('add_ints', 'sum_ints'))",
+        )
+        .scalar::<i64>()
+        .await?;
+
+    connection.close().await;
+    observer
+        .query(laravel::db::AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)")))
+        .statement()
+        .await?;
+    first.assert_successful();
+    second.assert_successful();
+    assert_eq!(views, Some("pg_buffercache".to_owned()));
+    assert_eq!(remaining, Some(0));
+    Ok(())
+}
+
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 async fn mysql_migrate_force_creates_a_missing_database_and_fresh_drops_its_tables() -> laravel::Result<()> {
-    use laravel::db::sqlx::MySql;
-
     let url = std::env::var("LARAVEL_TEST_MYSQL_URL")?;
     let (missing, name) = missing_database(&url, "laravel_missing");
     let app = on_server("mysql", &missing);
     let observer = app
         .resolve::<DatabaseManager>()
         .await
-        .connect(ConnectionConfig::new(url))?
-        .typed::<MySql>()?;
+        .connect(ConnectionConfig::new(url))?;
     observer
-        .query(laravel::db::sqlx::AssertSqlSafe(format!(
-            "DROP DATABASE IF EXISTS `{name}`"
-        )))
+        .query(laravel::db::AssertSqlSafe(format!("DROP DATABASE IF EXISTS `{name}`")))
         .statement()
         .await?;
 
@@ -664,12 +721,61 @@ async fn mysql_migrate_force_creates_a_missing_database_and_fresh_drops_its_tabl
 
     connection.close().await;
     observer
-        .query(laravel::db::sqlx::AssertSqlSafe(format!("DROP DATABASE `{name}`")))
+        .query(laravel::db::AssertSqlSafe(format!("DROP DATABASE `{name}`")))
         .statement()
         .await?;
     assert_eq!(tables, Some("migrations,users".to_owned()));
     assert_eq!(checks, Some(1), "fresh should turn foreign key checks back on");
     Ok(())
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable MySQL or MariaDB database"]
+async fn mysql_sessions_user_id_can_reference_an_id_column() -> laravel::Result<()> {
+    mod sessions {
+        laravel::session::table!();
+    }
+
+    let url = crate::support::mysql_or_mariadb_url().await?;
+    let config = crate::support::fresh_database(&url, "laravel_sessions_user_id").await?;
+    let connection = DatabaseManager::new(&Default::default(), "/tmp").connect(config)?;
+    connection
+        .schema()
+        .create("users", |table| {
+            table.id();
+        })
+        .await?;
+    connection.transaction(sessions::migrate).await?;
+
+    // MySQL only adds a foreign key between columns of the same type, signedness included...
+    let constrained = connection
+        .schema()
+        .alter("sessions", |table| {
+            table.foreign("user_id").references("users", "id");
+        })
+        .await;
+
+    connection.close().await;
+    constrained
+}
+
+#[cfg(all(feature = "ai", feature = "database-mysql"))]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable MySQL or MariaDB database"]
+async fn mysql_creates_the_agent_conversation_tables() -> laravel::Result<()> {
+    mod conversations {
+        laravel::ai::tables!();
+    }
+
+    let url = crate::support::mysql_or_mariadb_url().await?;
+    let config = crate::support::fresh_database(&url, "laravel_agent_conversations").await?;
+    let connection = DatabaseManager::new(&Default::default(), "/tmp").connect(config)?;
+
+    let migrated = connection.transaction(conversations::migrate).await;
+
+    connection.close().await;
+    migrated
 }
 
 #[cfg(feature = "database-postgres")]

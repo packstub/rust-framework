@@ -122,7 +122,7 @@ impl App {
     /// member's last connection leaves, and forgets the channel once it's empty.
     fn leave(&self, socket: &SocketId, name: &str, channel: &SharedChannel) {
         let mut locked = lock(channel);
-        if let Some(Some(user_id)) = locked.unsubscribe(socket) {
+        if let Some(user_id) = locked.unsubscribe(socket) {
             locked.broadcast(&frame::member_removed(name, &user_id), None);
         }
         if !locked.is_empty() {
@@ -130,7 +130,7 @@ impl App {
         }
         drop(locked);
 
-        // Lock the shard first, as everything else does, then check the channel is still empty
+        // Lock the shard first, as everything else does, then check the channel is still empty...
         // and wasn't already forgotten and replaced...
         let mut shard = self.channels.lock(name);
         if shard.get(name).is_some_and(|current| Arc::ptr_eq(current, channel)) && lock(channel).is_empty() {
@@ -186,28 +186,29 @@ impl App {
     pub(super) fn info(&self, channels: &[String], info: &Info) -> Map<String, Value> {
         channels
             .iter()
-            .map(|name| {
-                let details = self
-                    .with(name, |channel| channel.info(info))
-                    .unwrap_or_else(|| vacant_info(info));
-
-                (name.clone(), Value::Object(details))
-            })
+            .map(|name| (name.clone(), self.channel_info(name, info)))
             .collect()
+    }
+
+    pub(super) fn channel_info(&self, name: &str, info: &Info) -> Value {
+        let details = self
+            .with(name, |channel| channel.info(info))
+            .unwrap_or_else(|| vacant_info(info));
+        Value::Object(details)
     }
 
     /// The details of each channel with subscribers whose name starts with `prefix`.
     pub(super) fn channels(&self, prefix: &str, info: &Info) -> Map<String, Value> {
-        let mut channels = Vec::new();
+        let mut channels = Map::new();
         self.channels.for_each(|name, channel| {
             let channel = lock(channel);
             if name.starts_with(prefix) && !channel.is_empty() {
-                channels.push((name.clone(), Value::Object(channel.info(info))));
+                channels.insert(name.clone(), Value::Object(channel.info(info)));
             }
         });
-        channels.sort_by(|(a, _), (b, _)| a.cmp(b));
+        channels.sort_keys();
 
-        channels.into_iter().collect()
+        channels
     }
 
     /// The user IDs subscribed to a presence channel.
@@ -272,7 +273,6 @@ impl Session {
             channel: name,
             auth,
             channel_data,
-            data,
         } = subscription;
         if name.chars().count() > MAX_CHANNEL_NAME {
             self.send(frame::subscription_error(
@@ -295,6 +295,15 @@ impl Session {
             ));
             return Ok(());
         }
+
+        // Public channels have no signature, so never parse or retain their untrusted `channel_data`...
+        let data = match (kind, channel_data.as_deref()) {
+            (Kind::Public, _) | (_, None) => Map::new(),
+            (_, Some(data)) => match serde_json::from_str(data) {
+                Ok(Value::Object(member)) => member,
+                _ => return Err(PusherError::InvalidMessage),
+            },
+        };
 
         // Encode what the other members receive before taking the channel's lock...
         let member = (kind == Kind::Presence).then(|| frame::member_added(&name, &data));
@@ -414,8 +423,57 @@ mod tests {
             channel: channel.to_owned(),
             auth: None,
             channel_data: None,
-            data: Map::new(),
         }
+    }
+
+    #[test]
+    fn public_subscriptions_discard_untrusted_channel_data() {
+        let app = Arc::new(App::new(Settings::new("app", "key", "secret"), Log::default()));
+        let (outbox, _inbox) = Outbox::new();
+        let mut session = app.open(outbox).unwrap();
+
+        session
+            .subscribe(Subscription {
+                channel: "orders".to_owned(),
+                auth: None,
+                channel_data: Some(r#"{"user_id":1,"extra":{"nested":"big"}}"#.to_owned()),
+            })
+            .unwrap();
+
+        let membership = &session.channels["orders"];
+        assert!(membership.user_id.is_none());
+        app.with("orders", |channel| {
+            assert!(channel.user_ids().is_empty());
+        });
+    }
+
+    #[test]
+    fn unauthorized_presence_subscription_rejects_before_parsing_channel_data() {
+        let app = Arc::new(App::new(Settings::new("app", "key", "secret"), Log::default()));
+        let (outbox, _inbox) = Outbox::new();
+        let mut session = app.open(outbox).unwrap();
+
+        let err = session
+            .subscribe(Subscription {
+                channel: "presence-chat".to_owned(),
+                auth: Some("key:bad".to_owned()),
+                channel_data: Some("not-json".to_owned()),
+            })
+            .unwrap_err();
+        assert_eq!(err, PusherError::Unauthorized);
+
+        let valid_auth = format!(
+            "key:{}",
+            hmac::sign(b"secret", [session.id().as_str(), ":presence-chat:not-json"])
+        );
+        let err = session
+            .subscribe(Subscription {
+                channel: "presence-chat".to_owned(),
+                auth: Some(valid_auth),
+                channel_data: Some("not-json".to_owned()),
+            })
+            .unwrap_err();
+        assert_eq!(err, PusherError::InvalidMessage);
     }
 
     #[test]

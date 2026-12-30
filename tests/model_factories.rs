@@ -318,8 +318,8 @@ async fn has_creates_children_that_the_new_models_hold() -> laravel::Result<()> 
             );
             assert_eq!(count("posts").await?, 6);
             assert_eq!(count("comments").await?, 12);
-            // Two users, plus one author for each comment from the comment factory's definition. The
-            // posts' and comments' own parents give way to the relations' keys...
+            // Two users plus one author per comment; posts' and comments' own parents yield to...
+            // the relations' keys...
             assert_eq!(count("users").await?, 2 + 12);
 
             Ok(())

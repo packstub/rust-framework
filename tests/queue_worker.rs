@@ -248,7 +248,11 @@ async fn application_with(url: impl Into<String>, configure: impl FnOnce(&mut Co
         })
         .with_events(|events, _| {
             events.listen(|event: Event<JobProcessed>, seen: Inject<Seen>| async move {
-                seen.0.push(format!("{} {}", event.job.name, event.outcome));
+                let line = format!("{} {}", event.job.name, event.outcome);
+                seen.0.push(match &event.error {
+                    Some(error) => format!("{line}: {error}"),
+                    None => line,
+                });
             });
             events.listen(|event: Event<JobFailed>, seen: Inject<Seen>| async move {
                 seen.0
@@ -260,7 +264,7 @@ async fn application_with(url: impl Into<String>, configure: impl FnOnce(&mut Co
         let connection = db::default_connection()?;
         for table in ["jobs", "failed_jobs"] {
             connection
-                .query(db::sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
+                .query(db::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
                 .statement()
                 .await?;
         }
@@ -294,14 +298,14 @@ async fn work(app: &Application, options: &str) -> TestCommandResult {
     .expect("the worker should stop once no job is available")
 }
 
-async fn dispatch<J: laravel::queue::Job>(app: &Application, job: J) -> JobId {
+async fn dispatch<J: laravel::queue::Job>(app: &Application, job: J) -> Option<JobId> {
     app.scope(async || laravel::queue::dispatch(job).await).await.unwrap()
 }
 
 async fn statement(app: &Application, sql: &str) {
     app.scope(async || {
         db::default_connection()?
-            .query(db::sqlx::AssertSqlSafe(sql.to_owned()))
+            .query(db::AssertSqlSafe(sql.to_owned()))
             .statement()
             .await
     })
@@ -370,8 +374,8 @@ fn row(queue: &str, attempts: i64, available_in: i64) -> Row {
 
 async fn worker_contract(app: &Application) {
     let flaky = "queue::queue_worker::Flaky";
-    let first = dispatch(app, Flaky { id: 1, failures: 2 }).await;
-    let second = dispatch(app, Flaky { id: 2, failures: 5 }).await;
+    let first = dispatch(app, Flaky { id: 1, failures: 2 }).await.unwrap();
+    let second = dispatch(app, Flaky { id: 2, failures: 5 }).await.unwrap();
 
     let result = work(app, "").await;
     result.assert_successful();
@@ -419,13 +423,13 @@ async fn worker_contract(app: &Application) {
     assert_eq!(
         seen(app).await,
         [
-            format!("{flaky} retrying"),
-            format!("{flaky} retrying"),
-            format!("{flaky} retrying"),
-            format!("{flaky} retrying"),
+            format!("{flaky} retrying: flaky 1 broke"),
+            format!("{flaky} retrying: flaky 2 broke"),
+            format!("{flaky} retrying: flaky 1 broke"),
+            format!("{flaky} retrying: flaky 2 broke"),
             format!("{flaky} succeeded"),
             format!("{flaky} failed for good: flaky 2 broke"),
-            format!("{flaky} failed"),
+            format!("{flaky} failed: flaky 2 broke"),
         ]
     );
     let failures = failed(app).await;
@@ -452,7 +456,7 @@ async fn worker_contract(app: &Application) {
         .assert_error_output_contains("` retried.");
     assert!(failed(app).await.is_empty());
     assert_eq!(rows(app).await, [row("default", 0, 70)], "a retried job starts over");
-    app.command("queue:clear").await.assert_successful();
+    app.command("queue:clear --force").await.assert_successful();
 
     dispatch(app, Flaky { id: 3, failures: 0 }).await;
     dispatch(app, Poll).await;
@@ -614,6 +618,58 @@ async fn mysql_queues_push_and_work_jobs() {
 }
 
 #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+async fn skip_locked_contract(app: &Application) {
+    dispatch(app, Note("first".into())).await;
+    dispatch(app, Note("second".into())).await;
+
+    let tx = app
+        .scope(async || {
+            let connection = db::default_connection()?;
+            let mut tx = connection.begin().await?;
+            let locked = tx
+                .query("SELECT id FROM jobs ORDER BY id LIMIT 1 FOR UPDATE")
+                .select_one()
+                .await?;
+            assert!(locked.is_some(), "the first job should exist to lock");
+            Ok::<_, laravel::Error>(tx)
+        })
+        .await
+        .unwrap();
+
+    // With `SKIP LOCKED`, the worker skips the row `tx` locked and claims the second job right away...
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        app.command("queue:work --stop-when-empty --max-jobs=1"),
+    )
+    .await
+    .expect("the worker should skip the locked job instead of waiting for its lock")
+    .assert_successful();
+    assert_eq!(records(app).await, ["second"]);
+
+    app.scope(async || tx.rollback().await).await.unwrap();
+
+    work(app, "").await.assert_successful();
+    assert_eq!(records(app).await, ["second", "first"]);
+    assert!(rows(app).await.is_empty());
+
+    // Eight concurrent workers claim distinct jobs without losing or duplicating any...
+    for index in 0..16 {
+        dispatch(app, Note(format!("job-{index}"))).await;
+    }
+    work(app, "--concurrency=8").await.assert_successful();
+    let mut ran: Vec<_> = records(app)
+        .await
+        .into_iter()
+        .filter(|entry| entry.starts_with("job-"))
+        .collect();
+    ran.sort();
+    let mut expected: Vec<_> = (0..16).map(|index| format!("job-{index}")).collect();
+    expected.sort();
+    assert_eq!(ran, expected);
+    assert!(rows(app).await.is_empty());
+}
+
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 async fn database_contracts(url: String) {
     let app = crate::queue::database::application(url.clone()).await;
     crate::queue::database::push_contract(&app).await;
@@ -622,6 +678,8 @@ async fn database_contracts(url: String) {
     let app = application(url.clone()).await;
     sizes_contract(&app).await;
     worker_contract(&app).await;
+    let app = application(url.clone()).await;
+    skip_locked_contract(&app).await;
     #[cfg(feature = "database-sqlite")]
     crate::queue_batches::concurrent_completion_contract(&crate::queue_batches::application(url, "database").await)
         .await;
@@ -630,6 +688,213 @@ async fn database_contracts(url: String) {
 #[cfg(feature = "database-sqlite")]
 mod sqlite {
     use super::*;
+
+    #[derive(Queueable)]
+    struct CollectGarbage;
+
+    #[job(unique, tries = 2)]
+    impl CollectGarbage {
+        async fn handle(self, records: Inject<Records>, attempt: &Attempt) -> laravel::Result<()> {
+            if attempt.number() == 1 {
+                attempt.release(30.seconds());
+                return Ok(());
+            }
+            // A dispatch during processing must still see the lock.
+            CollectGarbage.dispatch().await?;
+            records.push("collected");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn unique_dispatches_share_a_lock_across_applications() {
+        let (_directory, url) = sqlite("queue-unique");
+        let database_cache = |config: &mut Config| config.cache.default = "database".into();
+        let app = application_with(url.clone(), database_cache).await;
+        let other = application_with(url, database_cache).await;
+        statement(
+            &app,
+            "CREATE TABLE cache_locks (key TEXT PRIMARY KEY, owner TEXT, expiration TIMESTAMP)",
+        )
+        .await;
+        statement(
+            &app,
+            "CREATE TABLE cache (key TEXT PRIMARY KEY, value TEXT, expiration TIMESTAMP)",
+        )
+        .await;
+
+        tokio::join!(dispatch(&app, CollectGarbage), dispatch(&other, CollectGarbage));
+        assert_eq!(rows(&app).await.len(), 1);
+
+        work(&app, "--max-jobs=1").await.assert_successful();
+        dispatch(&other, CollectGarbage).await;
+        assert_eq!(rows(&app).await, [row("default", 1, 30)]);
+
+        app.travel(30.seconds());
+        work(&app, "--max-jobs=1").await.assert_successful();
+        assert_eq!(records(&app).await, ["collected"]);
+        assert!(rows(&app).await.is_empty());
+        dispatch(&other, CollectGarbage).await;
+        assert_eq!(rows(&app).await.len(), 1);
+    }
+
+    #[derive(Queueable)]
+    struct Index(u32, u32);
+
+    #[job(unique_for = 1.hours(), tries = 2, backoff = 10.seconds())]
+    impl Index {
+        fn unique_id(&self) -> u32 {
+            self.0
+        }
+
+        async fn handle(self, attempt: &Attempt, records: Inject<Records>) -> laravel::Result<()> {
+            records.push(format!("{}:{}", self.0, attempt.number()));
+            if attempt.number() <= self.1 {
+                return Err(laravel::abort_with(500, "index unavailable"));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn unique_jobs_keep_their_locks_during_backoff_and_release_them_on_success_or_failure() {
+        let (_directory, url) = sqlite("queue-unique-retry");
+        let app = application(url).await;
+        dispatch(&app, Index(1, 1)).await;
+        let failed_id = dispatch(&app, Index(2, 2)).await.unwrap();
+        work(&app, "").await.assert_successful();
+        app.scope(async || laravel::queue::bulk([Index(1, 0), Index(2, 0)]).await)
+            .await
+            .unwrap();
+        assert_eq!(rows(&app).await, [row("default", 1, 10), row("default", 1, 10)]);
+
+        app.travel(10.seconds());
+        work(&app, "").await;
+        assert_eq!(records(&app).await, ["1:1", "2:1", "1:2", "2:2"]);
+        assert_eq!(failed(&app).await[0].job_id, failed_id.to_string());
+        dispatch(&app, Index(1, 0)).await;
+        dispatch(&app, Index(2, 0)).await;
+        assert_eq!(rows(&app).await.len(), 2);
+
+        let retry = format!("queue:retry {failed_id}");
+        app.command(&retry).await.assert_failed();
+        assert_eq!(failed(&app).await.len(), 1);
+        work(&app, "").await.assert_successful();
+        app.command(&retry).await.assert_successful();
+        dispatch(&app, Index(2, 0)).await;
+        assert_eq!(rows(&app).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn finishing_after_expiry_does_not_unlock_the_newer_dispatch() {
+        let (_directory, url) = sqlite("queue-unique-expiry");
+        let app = application(url).await;
+        dispatch(&app, Index(1, 0)).await;
+        app.travel(3599.seconds());
+        dispatch(&app, Index(1, 0)).await;
+        assert_eq!(rows(&app).await.len(), 1);
+        app.travel(1.seconds());
+        dispatch(&app, Index(1, 0)).await;
+        assert_eq!(rows(&app).await.len(), 2);
+        work(&app, "--max-jobs=1").await.assert_successful();
+        dispatch(&app, Index(1, 0)).await;
+        assert_eq!(rows(&app).await, [row("default", 0, 3600)]);
+    }
+
+    #[tokio::test]
+    async fn unique_jobs_release_their_lock_before_the_next_link_runs() {
+        for connection in ["database", "sync"] {
+            let (_directory, url) = sqlite("queue-unique-chain");
+            let app = application(url).await;
+            app.scope(async || {
+                laravel::queue::chain((Index(1, 0), Index(1, 0), Note("done".into())))
+                    .on_connection(connection)
+                    .await
+            })
+            .await
+            .unwrap();
+
+            if connection == "database" {
+                work(&app, "--max-jobs=1").await.assert_successful();
+                dispatch(&app, Index(1, 0)).await;
+                assert_eq!(rows(&app).await.len(), 1);
+                work(&app, "").await.assert_successful();
+            }
+            assert_eq!(records(&app).await, ["1:1", "1:1", "done"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn unique_jobs_only_suppress_duplicates_within_the_active_fake() {
+        let (_directory, url) = sqlite("queue-unique-fake");
+        let app = application(url).await;
+        let fake = app.scope(async || laravel::queue::fake()).await;
+        dispatch(&app, Index(1, 0)).await;
+        dispatch(&app, Index(1, 0)).await;
+        dispatch(&app, Index(2, 0)).await;
+        fake.assert_pushed_times::<Index>(2);
+        dispatch(&app, CollectGarbage).await;
+        dispatch(&app, CollectGarbage).await;
+        fake.assert_pushed_times::<CollectGarbage>(1);
+
+        app.travel(1.hours());
+        dispatch(&app, Index(1, 0)).await;
+        fake.assert_pushed_times::<Index>(3);
+        drop(fake);
+
+        dispatch(&app, Index(1, 0)).await;
+        dispatch(&app, CollectGarbage).await;
+        assert_eq!(rows(&app).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn dropped_unique_dispatches_return_none() {
+        let (_directory, url) = sqlite("queue-unique-none");
+        let app = application(url).await;
+
+        app.scope(async || {
+            assert!(Index(1, 0).dispatch().await.unwrap().is_some());
+            assert_eq!(Index(1, 0).dispatch().await.unwrap(), None);
+
+            let bulk_ids = laravel::queue::bulk([Index(1, 0), Index(2, 0), Index(2, 0)])
+                .await
+                .unwrap();
+            assert_eq!(bulk_ids.len(), 3);
+            assert!(bulk_ids[0].is_none());
+            assert!(bulk_ids[1].is_some());
+            assert!(bulk_ids[2].is_none());
+
+            let chained = laravel::queue::chain((Index(1, 0), Note("skipped".into())))
+                .await
+                .unwrap();
+            assert_eq!(chained, None);
+
+            let fake = laravel::queue::fake();
+            assert!(Index(1, 0).dispatch().await.unwrap().is_some());
+            assert_eq!(Index(1, 0).dispatch().await.unwrap(), None);
+            drop(fake);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_push_leaves_the_unique_job_free_to_dispatch() {
+        let (_directory, url) = sqlite("queue-unique-refused");
+        let app = application_with(url, |config| {
+            config.queue.add_connection(
+                "broken",
+                laravel::config::queue::DatabaseQueue::new().table("missing_jobs"),
+            );
+        })
+        .await;
+        let error = app
+            .scope(async || Index(1, 0).dispatch().on_connection("broken").await)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("missing_jobs"), "{error}");
+        dispatch(&app, Index(1, 0)).await;
+        assert_eq!(rows(&app).await.len(), 1);
+    }
 
     #[tokio::test]
     async fn workers_take_queues_in_priority_order_and_stop_after_max_jobs() {
@@ -655,6 +920,7 @@ mod sqlite {
         assert_eq!(rows(&app).await, [row("low", 0, 0)]);
     }
 
+    /// The timeout's error names the job, so its record and its report say which job ran too long.
     #[tokio::test]
     async fn a_job_running_past_its_timeout_fails() {
         let (_directory, url) = sqlite("queue-timeout");
@@ -667,7 +933,9 @@ mod sqlite {
             .assert_error_output_contains(" failed  ");
         let failures = failed(&app).await;
         assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].error, "the job ran longer than its timeout of 100ms");
+        let message = "`queue::queue_worker::Slow` ran longer than its timeout of 100ms";
+        assert_eq!(failures[0].error, message);
+        assert_eq!(reported(&app).await, [format!("{message} with step None")]);
     }
 
     /// An attempt that will retry logs a warning with the job and its error, and only the last
@@ -761,6 +1029,7 @@ mod sqlite {
             .await
             .assert_error_output_contains(" released  ");
         assert_eq!(rows(&app).await, [row("polls", 1, 30)], "the job keeps its row");
+        assert_eq!(seen(&app).await, ["queue::queue_worker::Poll released"]);
         app.travel(30.seconds());
         work(&app, "--queue=polls")
             .await
@@ -813,6 +1082,14 @@ mod sqlite {
                      the payment gateway is down";
         assert_eq!(failures[0].error, error);
         assert_eq!(reported(&app).await, [format!("{error} with step None")]);
+        assert_eq!(
+            seen(&app).await,
+            [
+                "queue::queue_worker::ChargeCard retrying: the payment gateway is down".to_owned(),
+                format!("queue::queue_worker::ChargeCard failed for good: {error}"),
+                format!("queue::queue_worker::ChargeCard failed: {error}"),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -835,6 +1112,13 @@ mod sqlite {
         assert_eq!(records(&app).await, ["newsletter sent"]);
         assert!(rows(&app).await.is_empty());
         assert!(failed(&app).await.is_empty());
+        assert_eq!(
+            seen(&app).await,
+            [
+                "queue::queue_worker::SendNewsletter released: Too Many Attempts.",
+                "queue::queue_worker::SendNewsletter succeeded",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -922,7 +1206,7 @@ mod sqlite {
     async fn max_errors_fails_a_job_after_its_errors_not_its_releases() {
         let (_directory, url) = sqlite("queue-max-errors");
         let app = application(url).await;
-        let id = dispatch(&app, Unsteady(1)).await;
+        let id = dispatch(&app, Unsteady(1)).await.unwrap();
 
         work(&app, "").await.assert_error_output_contains(" released  ");
         app.travel(30.seconds());
@@ -1021,9 +1305,9 @@ mod sqlite {
             .assert_error_output_contains("No failed jobs found.");
 
         let ids = [
-            dispatch(&app, Flaky { id: 1, failures: 9 }).await,
-            dispatch(&app, Flaky { id: 2, failures: 9 }).await,
-            dispatch(&app, Flaky { id: 3, failures: 9 }).await,
+            dispatch(&app, Flaky { id: 1, failures: 9 }).await.unwrap(),
+            dispatch(&app, Flaky { id: 2, failures: 9 }).await.unwrap(),
+            dispatch(&app, Flaky { id: 3, failures: 9 }).await.unwrap(),
         ];
         statement(&app, "UPDATE jobs SET attempts = 2").await;
         work(&app, "").await.assert_successful();
@@ -1068,12 +1352,103 @@ mod sqlite {
             .assert_exit_code(1)
             .assert_error_output_contains("no failed job has the ID `nonsense`");
 
-        app.command("queue:clear")
+        app.command("queue:clear --force")
             .await
             .assert_successful()
             .assert_error_output_contains("1 job cleared from `database:default`.");
         assert!(rows(&app).await.is_empty());
         app.command("queue:flush").await.assert_successful();
+    }
+
+    async fn failed_flaky_job(app: &Application) -> JobId {
+        let id = dispatch(app, Flaky { id: 1, failures: 3 }).await.unwrap();
+        statement(app, "UPDATE jobs SET attempts = 2").await;
+        work(app, "").await.assert_successful();
+        assert_eq!(failed(app).await[0].job_id, id.to_string());
+
+        id
+    }
+
+    #[tokio::test]
+    async fn application_code_can_retry_a_failed_job() {
+        let (_directory, url) = sqlite("queue-retry");
+        let app = application(url).await;
+        let id = failed_flaky_job(&app).await;
+
+        assert!(app.scope(async || laravel::queue::retry(id).await).await.unwrap());
+        assert!(failed(&app).await.is_empty());
+        assert_eq!(rows(&app).await, [row("default", 0, 0)]);
+        assert!(!app.scope(async || laravel::queue::retry(id).await).await.unwrap());
+
+        work(&app, "").await.assert_successful();
+        assert_eq!(records(&app).await.last().unwrap(), "flaky 1 ran as attempt 1");
+    }
+
+    #[tokio::test]
+    async fn retrying_a_failed_job_waits_for_the_transaction_to_commit() {
+        let (_directory, url) = sqlite("queue-retry-transaction");
+        let app = application(url).await;
+        let id = failed_flaky_job(&app).await;
+
+        let rolled_back = app
+            .scope(async || {
+                db::transaction(async |_tx| {
+                    assert!(laravel::queue::retry(id).await?);
+                    Err::<(), _>(laravel::abort_with(500, "roll back"))
+                })
+                .await
+            })
+            .await;
+        assert!(rolled_back.is_err());
+        assert_eq!((rows(&app).await.len(), failed(&app).await.len()), (0, 1));
+
+        app.scope(async || {
+            db::transaction(async |_tx| {
+                assert!(laravel::queue::retry(id).await?);
+                assert_eq!(db::table("jobs").count().await?, 0);
+                Ok(())
+            })
+            .await
+        })
+        .await
+        .unwrap();
+        assert_eq!((rows(&app).await.len(), failed(&app).await.len()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_queue_fake_records_a_retried_job() {
+        let (_directory, url) = sqlite("queue-retry-fake");
+        let app = application(url).await;
+        let id = failed_flaky_job(&app).await;
+
+        let fake = app.scope(async || laravel::queue::fake()).await;
+        assert!(app.scope(async || laravel::queue::retry(id).await).await.unwrap());
+
+        fake.assert_pushed_times::<Flaky>(1);
+        assert!(rows(&app).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn clearing_in_production_asks_first_unless_forced() {
+        let (_directory, url) = sqlite("queue-clear-production");
+        let app = application_with(url, |config| {
+            config.app.env = laravel::config::app::Environment::Production;
+        })
+        .await;
+        dispatch(&app, Flaky { id: 1, failures: 0 }).await;
+
+        app.command("queue:clear")
+            .expects_confirmation("Are you sure you want to run this command?", false)
+            .await
+            .assert_exit_code(1)
+            .assert_error_output_contains("Command cancelled.");
+        assert_eq!(rows(&app).await.len(), 1);
+
+        app.command("queue:clear --force")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("1 job cleared from `database:default`.");
+        assert!(rows(&app).await.is_empty());
     }
 
     #[tokio::test]

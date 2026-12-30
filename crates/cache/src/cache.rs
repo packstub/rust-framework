@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use jiff::ZonedDateTimeArithmetic;
 use serde::Serialize;
@@ -27,12 +27,10 @@ use crate::config::cache::{Cache as CacheConfig, StoreConfig};
 use crate::container::ContainerInternals as _;
 use crate::container::{Container, Inject};
 
-#[doc(hidden)]
 pub use self::drivers::Factories;
-pub use self::drivers::{Drivers, StoreDefinition};
-pub use self::lock::{Block, Lock, LockTimeout, owner_token};
-#[doc(hidden)]
-pub use self::memo::Memos;
+use self::drivers::Factory;
+pub use self::drivers::{Drivers, DriversInternals, StoreDefinition};
+pub use self::lock::{Block, Lock, LockTimeout, hand_off, owner_token};
 pub use self::memory::MemoryStore;
 pub use self::repository::Repository;
 pub use self::store::{DiscardStore, ErasedStore, Store, add_to_integer};
@@ -59,15 +57,15 @@ enum Slot {
     Created { id: u64, store: Arc<dyn ErasedStore> },
 }
 
-impl Slot {
-    fn created(store: Arc<dyn ErasedStore>) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+fn next_store_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-        Self::Created {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            store,
-        }
-    }
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Create an isolated in-memory repository for a scoped framework fake.
+pub fn memory_repository(name: &str) -> Repository {
+    Repository::new(name, "".into(), Arc::new(MemoryStore::default()), next_store_id())
 }
 
 /// Methods that Laravel's own crates use to build and check a [`CacheManager`].
@@ -114,12 +112,7 @@ impl CacheManagerInternals for CacheManager {
     }
 
     fn check_default_store(&self) -> Result<()> {
-        let defined = self
-            .stores
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&self.default);
-        if defined {
+        if self.stores().contains_key(&self.default) {
             return Ok(());
         }
 
@@ -152,8 +145,12 @@ impl CacheManager {
         Ok(Repository::new(name, Arc::clone(&self.prefix), store, id))
     }
 
+    fn stores(&self) -> MutexGuard<'_, BTreeMap<String, Slot>> {
+        self.stores.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn resolve(&self, name: &str) -> Result<(u64, Arc<dyn ErasedStore>)> {
-        let config = match self.stores.lock().unwrap_or_else(PoisonError::into_inner).get(name) {
+        let config = match self.stores().get(name) {
             None => return Err(crate::error::fail(format!("cache store `{name}` isn't defined"))),
             Some(Slot::Created { id, store }) => return Ok((*id, Arc::clone(store))),
             Some(Slot::Defined(config)) => config.clone(),
@@ -162,17 +159,19 @@ impl CacheManager {
         // Create outside the lock, since a failover store resolves the stores it uses...
         let created = self.create(name, &config)?;
 
-        let mut stores = self.stores.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = stores.entry(name.to_owned()).or_insert(Slot::Defined(config));
-        if let Slot::Defined(_) = slot {
-            *slot = Slot::created(created);
-        }
-        let Slot::Created { id, store } = slot else {
-            unreachable!("the store was just created");
+        let mut replaced = None;
+        let resolved = {
+            let mut stores = self.stores();
+            if let Some(Slot::Created { id, store }) = stores.get(name) {
+                (*id, Arc::clone(store))
+            } else {
+                let id = next_store_id();
+                let resolved = (id, Arc::clone(&created));
+                replaced = stores.insert(name.to_owned(), Slot::Created { id, store: created });
+                resolved
+            }
         };
-
-        let resolved = (*id, Arc::clone(store));
-        drop(stores);
+        drop((replaced, config));
 
         Ok(resolved)
     }
@@ -193,12 +192,7 @@ impl CacheManager {
 
     /// The names of every configured store in sorted order, including stores that haven't been used yet.
     pub fn store_names(&self) -> Vec<String> {
-        self.stores
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .cloned()
-            .collect()
+        self.stores().keys().cloned().collect()
     }
 
     /// Add a store under `name`, or replace the store that has that name. Repositories that were
@@ -213,26 +207,17 @@ impl CacheManager {
     /// });
     /// ```
     pub fn add_store(&self, name: impl Into<String>, store: impl Store) {
-        let name = name.into();
-        let slot = Slot::created(Arc::new(store));
-        let replaced = self
-            .stores
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(name, slot);
-
-        // Drop the replaced store outside the lock...
+        let slot = Slot::Created {
+            id: next_store_id(),
+            store: Arc::new(store),
+        };
+        let replaced = self.stores().insert(name.into(), slot);
         drop(replaced);
     }
 
     fn create(&self, name: &str, config: &StoreConfig) -> Result<Arc<dyn ErasedStore>> {
         if let Some(factory) = self.drivers.0.get(&config.driver().to_ascii_lowercase()) {
-            return Ok(Arc::new(lazy::LazyStore::new(
-                format!("cache store `{name}`"),
-                StoreDefinition::new(name, config.clone()),
-                Arc::clone(factory),
-                self.services.clone(),
-            )));
+            return Ok(self.lazy(name, config, Arc::clone(factory)));
         }
 
         match config {
@@ -276,10 +261,16 @@ impl CacheManager {
     }
 
     fn unavailable(&self, name: &str, config: &StoreConfig, message: &'static str) -> Arc<dyn ErasedStore> {
+        let factory: Factory = Arc::new(move |_, _| Box::pin(std::future::ready(Err(crate::error::fail(message)))));
+
+        self.lazy(name, config, factory)
+    }
+
+    fn lazy(&self, name: &str, config: &StoreConfig, factory: Factory) -> Arc<dyn ErasedStore> {
         Arc::new(lazy::LazyStore::new(
             format!("cache store `{name}`"),
             StoreDefinition::new(name, config.clone()),
-            Arc::new(move |_, _| Box::pin(std::future::ready(Err(crate::error::fail(message))))),
+            factory,
             self.services.clone(),
         ))
     }
@@ -332,7 +323,7 @@ pub fn store(name: &str) -> Result<Repository> {
 /// Panics outside an application context.
 #[track_caller]
 pub fn memo() -> Result<Repository> {
-    Ok(manager().default_store()?.memo())
+    Ok(default_store()?.memo())
 }
 
 /// The value of a key in the default store. See [`Repository::get`].
@@ -550,7 +541,7 @@ where
 /// Panics outside an application context.
 #[track_caller]
 pub fn lock(name: &str, ttl: impl Into<ZonedDateTimeArithmetic>) -> Result<Lock> {
-    Ok(manager().default_store()?.lock(name, ttl))
+    Ok(default_store()?.lock(name, ttl))
 }
 
 /// A lock in the default store that `owner` holds. See [`Repository::restore_lock`].
@@ -564,7 +555,7 @@ pub fn lock(name: &str, ttl: impl Into<ZonedDateTimeArithmetic>) -> Result<Lock>
 /// Panics outside an application context.
 #[track_caller]
 pub fn restore_lock(name: &str, owner: &str) -> Result<Lock> {
-    Ok(manager().default_store()?.restore_lock(name, owner))
+    Ok(default_store()?.restore_lock(name, owner))
 }
 
 /// Remove every value in the default store. See [`Repository::flush`].
@@ -580,6 +571,7 @@ pub async fn flush() -> Result<()> {
     default_store()?.flush().await
 }
 
+#[track_caller]
 fn default_store() -> Result<Repository> {
     manager().default_store()
 }

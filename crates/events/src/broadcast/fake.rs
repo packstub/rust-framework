@@ -122,11 +122,14 @@ impl BroadcastFake {
     #[track_caller]
     pub fn assert_broadcasted_where<E: Broadcast>(&self, predicate: impl Fn(&Broadcasted) -> bool) -> &Self {
         let broadcasts = self.broadcasted::<E>();
-        let payloads: Vec<String> = broadcasts.iter().map(|record| record.payload.to_string()).collect();
         assert!(
             broadcasts.iter().any(predicate),
-            "no matching broadcast of `{}`; recorded payloads of this type: {payloads:?}",
+            "no matching broadcast of `{}`; recorded payloads of this type: {:?}",
             type_name::<E>(),
+            broadcasts
+                .iter()
+                .map(|record| record.payload.to_string())
+                .collect::<Vec<_>>(),
         );
         self
     }

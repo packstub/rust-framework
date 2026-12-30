@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::{Future, IntoFuture};
-use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -17,6 +16,7 @@ use super::store::{Entry, EntryStatus, Kind, Lease, Waited};
 use super::{RunId, Token};
 use crate::errors::panic;
 use crate::time::Moment;
+use crate::time::MomentInternals as _;
 use crate::{Error, Result};
 
 /// How many times a step runs before it fails for good, unless it sets [`Step::tries`].
@@ -61,8 +61,8 @@ pub(super) struct State {
     waits: u32,
     /// How many operations are doing work or talking to the store.
     active: usize,
-    /// How many unnamed sleeps are suspended, to catch one that overlaps another operation.
-    unnamed_sleeping: usize,
+    /// An unnamed sleep can't overlap another operation.
+    unnamed_sleeping: bool,
     /// Whether an operation suspended the run.
     suspended: bool,
     /// The earliest time an operation that suspended the run has something to do.
@@ -138,10 +138,11 @@ impl Run {
     /// # }
     /// ```
     pub fn set_attribute(&self, name: impl Into<String>, value: impl Into<String>) {
+        let (name, value) = (name.into(), value.into());
         self.attributes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.into(), value.into());
+            .insert(name, value);
     }
 
     /// The run's ID, which [`start`](super::Workflow::start) returned.
@@ -240,7 +241,6 @@ impl Run {
             name: token.as_str().to_owned(),
             token,
             number: 1,
-            value: PhantomData,
         }
     }
 
@@ -319,7 +319,6 @@ impl Run {
             token: token.into(),
             reads: 0,
             received: 0,
-            value: PhantomData,
         }
     }
 
@@ -336,7 +335,7 @@ impl Run {
     /// order could change on a replay.
     fn generate_token<T>(&self, what: &str, method: &str) -> Token<T> {
         let mut state = self.state();
-        if state.active > 0 || state.suspended {
+        if state.has_pending_operation() {
             let error = crate::error::fail(format!(
                 "the workflow `{}` makes {what} without a token while another operation is running: \
                      give it a token, as in `run.{method}::<T>(\"..\")`",
@@ -365,58 +364,50 @@ impl Run {
     fn activate(&self) -> Active<'_> {
         self.state().active += 1;
 
-        Active(self)
+        Active(Some(self))
     }
 
     /// Check the operation's name and return what the journal holds for it. Fails the run when
-    /// the name was already used, or an unnamed sleep overlaps another operation.
-    fn reach(&self, kind: Kind, name: &str, unnamed_sleep: bool) -> Result<Option<Entry>> {
-        let mut state = self.state();
-        if let Some(Ending::Broken(error)) = &state.ending {
-            return Err(error.clone());
-        }
-        let overlaps = if unnamed_sleep {
-            state.active > 0 || state.suspended
-        } else {
-            state.unnamed_sleeping > 0
+    /// the name was already used, or an unnamed sleep overlaps another operation. Halts without
+    /// returning if the advance has already lost its lease or hit a store error.
+    async fn reach(&self, kind: Kind, name: &str, unnamed_sleep: bool) -> Result<Option<Entry>> {
+        let recorded = {
+            let mut state = self.state();
+            match &state.ending {
+                Some(Ending::Broken(error)) => return Err(error.clone()),
+                Some(Ending::Lost | Ending::Store(_)) => None,
+                None => {
+                    if state.unnamed_sleeping || (unnamed_sleep && state.has_pending_operation()) {
+                        let error = crate::error::fail(format!(
+                            "the workflow `{}` has a sleep that overlaps another operation: name it, as in \
+                                 `run.sleep(..).named(\"..\")`",
+                            self.workflow
+                        ));
+                        return Err(state.break_with(error));
+                    }
+                    if !state.reached.insert((kind, name.to_owned())) {
+                        let what = match kind {
+                            Kind::Step => format!("the step `{name}` runs twice: give each step its own name"),
+                            Kind::Sleep => format!("the sleep `{name}` is reached twice: give each sleep its own name"),
+                            Kind::Wait => {
+                                format!("the token `{name}` is waited for twice: give each wait its own token")
+                            }
+                            Kind::Inbox => {
+                                format!("the inbox read `{name}` is reached twice: read each token's inbox once")
+                            }
+                        };
+                        let error = crate::error::fail(format!("the workflow `{}` {what}", self.workflow));
+                        return Err(state.break_with(error));
+                    }
+
+                    Some(state.journal.get(&(kind, name.to_owned())).cloned())
+                }
+            }
         };
-        if overlaps {
-            let error = crate::error::fail(format!(
-                "the workflow `{}` has a sleep that overlaps another operation: name it, as in \
-                     `run.sleep(..).named(\"..\")`",
-                self.workflow
-            ));
-            return Err(state.break_with(error));
-        }
-        if !state.reached.insert((kind, name.to_owned())) {
-            let what = match kind {
-                Kind::Step => format!("the step `{name}` runs twice: give each step its own name"),
-                Kind::Sleep => format!("the sleep `{name}` is reached twice: give each sleep its own name"),
-                Kind::Wait => format!("the token `{name}` is waited for twice: give each wait its own token"),
-                Kind::Inbox => format!("the inbox read `{name}` is reached twice: read each token's inbox once"),
-            };
-            let error = crate::error::fail(format!("the workflow `{}` {what}", self.workflow));
-            return Err(state.break_with(error));
-        }
 
-        Ok(state.journal.get(&(kind, name.to_owned())).cloned())
-    }
-
-    /// Save an entry. Ends the advance when the store fails or the advance lost its lease.
-    async fn record(&self, entry: Entry) -> Result<()> {
-        self.leased(self.store.record(self.id, &self.lease, entry.clone()).await)?;
-        self.state().journal.insert((entry.kind, entry.name.clone()), entry);
-
-        Ok(())
-    }
-
-    /// Check a write under the run's lease. Ends the advance when the store failed or the advance
-    /// lost its lease.
-    fn leased(&self, written: Result<bool>) -> Result<()> {
-        match written {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(self.end(Ending::Lost)),
-            Err(error) => Err(self.end(Ending::Store(error))),
+        match recorded {
+            Some(entry) => Ok(entry),
+            None => std::future::pending().await,
         }
     }
 
@@ -429,15 +420,9 @@ impl Run {
         self.state().passed.clone()
     }
 
-    /// End the advance, and return an error for `handle` to see.
-    fn end(&self, ending: Ending) -> Error {
-        let error = match &ending {
-            Ending::Broken(error) | Ending::Store(error) => error.clone(),
-            Ending::Lost => crate::error::fail("the workflow advance lost its lease"),
-        };
-        self.state().ending.get_or_insert(ending);
-
-        error
+    /// Fail the run for a rule violation, and return the error for `handle` to see.
+    fn break_with(&self, error: Error) -> Error {
+        self.state().break_with(error)
     }
 
     /// Suspend the run until `wake_at`, or until a resume when it's `None`, and never return.
@@ -445,9 +430,7 @@ impl Run {
         {
             let mut state = self.state();
             state.suspended = true;
-            if unnamed_sleep {
-                state.unnamed_sleeping += 1;
-            }
+            state.unnamed_sleeping |= unnamed_sleep;
             if let Some(wake_at) = wake_at {
                 state.wake_at = Some(state.wake_at.map_or(wake_at, |earliest| earliest.min(wake_at)));
             }
@@ -462,6 +445,14 @@ impl State {
         self.ending.get_or_insert(Ending::Broken(error.clone()));
 
         error
+    }
+
+    fn is_halted(&self) -> bool {
+        matches!(self.ending, Some(Ending::Lost | Ending::Store(_)))
+    }
+
+    fn has_pending_operation(&self) -> bool {
+        self.is_busy() || self.suspended
     }
 
     /// Whether `handle` is waiting on an operation that is doing work.
@@ -483,11 +474,63 @@ impl fmt::Debug for Run {
     }
 }
 
-struct Active<'a>(&'a Run);
+struct Active<'a>(Option<&'a Run>);
+
+impl Active<'_> {
+    fn deactivate(&mut self) {
+        if let Some(run) = self.0.take() {
+            run.state().active -= 1;
+        }
+    }
+
+    /// End the advance without returning to `handle`. Any sibling operation still active finishes
+    /// first, and then `drive` stops polling `handle`.
+    async fn halt<T>(&mut self, ending: Ending) -> T {
+        if let Some(run) = self.0.take() {
+            let mut state = run.state();
+            state.active -= 1;
+            state.ending.get_or_insert(ending);
+        }
+
+        std::future::pending().await
+    }
+
+    /// Save an entry. Halts the advance when the store fails or the advance lost its lease.
+    async fn record(&mut self, entry: Entry) {
+        let Some(run) = self.0 else {
+            return std::future::pending().await;
+        };
+        if matches!(run.state().ending, Some(Ending::Lost)) {
+            self.deactivate();
+            return std::future::pending().await;
+        }
+        let written = run.store.record(run.id, &run.lease, entry.clone()).await;
+        self.leased(written).await;
+        let halted = {
+            let mut state = run.state();
+            state.journal.insert((entry.kind, entry.name.clone()), entry);
+            state.is_halted()
+        };
+        if halted {
+            self.deactivate();
+            std::future::pending().await
+        }
+    }
+
+    /// Check a write under the run's lease. Halts the advance when the store failed or the advance
+    /// lost its lease.
+    async fn leased(&mut self, written: Result<bool>) {
+        match written {
+            Ok(true) => {}
+            Ok(false) => self.halt(Ending::Lost).await,
+            Err(error) => self.halt(Ending::Store(error)).await,
+        }
+    }
+}
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {
-        self.0.state().active -= 1;
+        self.deactivate();
     }
 }
 
@@ -582,7 +625,7 @@ where
             backoff,
             timeout,
         } = self;
-        let recorded = run.reach(Kind::Step, &name, false)?;
+        let recorded = run.reach(Kind::Step, &name, false).await?;
         let mut tried = 0;
         if let Some(recorded) = &recorded {
             match recorded.status {
@@ -602,7 +645,7 @@ where
         }
         let started_at = recorded.as_ref().map_or_else(now, |recorded| recorded.started_at);
 
-        let active = run.activate();
+        let mut active = run.activate();
         let tries = tried + 1;
         let (output, tries) = match run.replacements.get(&name) {
             Some(replacement) => (decode(run, &name, replacement), tried),
@@ -614,7 +657,7 @@ where
             Ok(value) => {
                 entry.output = Some(serde_json::to_string(&value)?);
                 entry.finished_at = Some(now());
-                run.record(entry).await?;
+                active.record(entry).await;
                 run.pass(Kind::Step, &name);
 
                 Ok(value)
@@ -625,7 +668,7 @@ where
                 if error.is::<Fatal>() || tries >= max_tries {
                     entry.status = EntryStatus::Failed;
                     entry.finished_at = Some(now());
-                    run.record(entry).await?;
+                    active.record(entry).await;
                     run.pass(Kind::Step, &name);
 
                     return Err(StepFailed::new(&name, message).into());
@@ -635,6 +678,9 @@ where
                     Some(RetryAfter { at, .. }) => Timestamp::try_from(at.time()).unwrap_or(Timestamp::MAX),
                     None => later(now(), backoff_after(&backoff, tries)),
                 };
+                entry.status = EntryStatus::Pending;
+                entry.wake_at = Some(wake_at);
+                active.record(entry).await;
                 crate::foundation::telemetry::logging(&error, || {
                     tracing::warn!(
                         target: crate::foundation::telemetry::WORKFLOW_TARGET,
@@ -646,9 +692,6 @@ where
                         "A workflow step failed, and will be tried again",
                     )
                 });
-                entry.status = EntryStatus::Pending;
-                entry.wake_at = Some(wake_at);
-                run.record(entry).await?;
                 drop(active);
 
                 run.suspend(Some(wake_at), false).await
@@ -681,6 +724,8 @@ where
         workflow.step = %name,
         workflow.attempt = i64::from(tries),
         otel.name = %format_args!("step {name}"),
+        sentry.name = %format_args!("step {name}"),
+        sentry.op = "workflow.step",
         otel.status_code = tracing::field::Empty,
     );
     let current = CurrentStep {
@@ -774,11 +819,11 @@ pub fn current_step() -> CurrentStep {
 
 fn decode<T: DeserializeOwned>(run: &Run, name: &str, output: &str) -> Result<T> {
     serde_json::from_str(output).map_err(|error| {
-        run.end(Ending::Broken(crate::error::fail(format!(
+        run.break_with(crate::error::fail(format!(
             "the step `{name}` of the workflow `{}` recorded a value that doesn't decode as `{}`: {error}",
             run.workflow,
             std::any::type_name::<T>()
-        ))))
+        )))
     })
 }
 
@@ -816,9 +861,9 @@ impl Sleep<'_> {
             state.sleeps += 1;
             format!("sleep {}", state.sleeps)
         });
-        let recorded = run.reach(Kind::Sleep, &name, unnamed)?;
+        let recorded = run.reach(Kind::Sleep, &name, unnamed).await?;
 
-        let active = run.activate();
+        let mut active = run.activate();
         let wake_at = match &recorded {
             Some(recorded) if recorded.status == EntryStatus::Completed => {
                 run.pass(Kind::Sleep, &name);
@@ -833,7 +878,7 @@ impl Sleep<'_> {
                 };
                 let mut entry = entry(Kind::Sleep, &name, EntryStatus::Pending, started_at);
                 entry.wake_at = Some(wake_at);
-                run.record(entry).await?;
+                active.record(entry).await;
                 wake_at
             }
         };
@@ -846,7 +891,7 @@ impl Sleep<'_> {
         let mut entry = entry(Kind::Sleep, &name, EntryStatus::Completed, started_at);
         entry.wake_at = Some(wake_at);
         entry.finished_at = Some(now());
-        run.record(entry).await?;
+        active.record(entry).await;
         run.pass(Kind::Sleep, &name);
 
         Ok(())
@@ -876,7 +921,6 @@ pub struct Wait<'r, T> {
     name: String,
     /// Which of the token's values the wait reads, counting from 1.
     number: u32,
-    value: PhantomData<fn() -> T>,
 }
 
 impl<'r, T> Wait<'r, T> {
@@ -970,57 +1014,62 @@ async fn wait<T>(wait: &Wait<'_, T>, timeout: Option<Duration>) -> Result<Option
         kind,
         name,
         number,
-        ..
     } = wait;
     let (run, kind) = (*run, *kind);
-    let recorded = run.reach(kind, name, false)?;
-    if let Some(recorded) = recorded
-        .as_ref()
-        .filter(|recorded| recorded.status == EntryStatus::Completed)
+    let recorded = run.reach(kind, name, false).await?;
+    if let Some(Entry {
+        status: EntryStatus::Completed,
+        output,
+        ..
+    }) = recorded
     {
         run.pass(kind, name);
-        return Ok(recorded.output.clone());
+        return Ok(output);
     }
 
-    let active = run.activate();
-    let (started_at, wake_at) = match &recorded {
+    let mut active = run.activate();
+    let (started_at, wake_at) = match recorded {
         Some(recorded) => (recorded.started_at, recorded.wake_at),
         None => {
             let started_at = now();
+            let wake_at = timeout.map(|timeout| later(started_at, timeout));
             let mut entry = entry(kind, name, EntryStatus::Pending, started_at);
-            entry.wake_at = timeout.map(|timeout| later(started_at, timeout));
-            run.record(entry.clone()).await?;
-            (started_at, entry.wake_at)
+            entry.wake_at = wake_at;
+            active.record(entry).await;
+            (started_at, wake_at)
         }
     };
+
     let token = token.as_str();
     let value = match run.store.wait(run.id, &run.lease, token, *number).await {
         Ok(Waited::Value(value)) => Some(value),
-        Ok(Waited::Waiting) => None,
-        Ok(Waited::Lost) => return Err(run.end(Ending::Lost)),
+        Ok(Waited::Waiting) if wake_at.is_none_or(|wake_at| wake_at > now()) => {
+            drop(active);
+            return run.suspend(wake_at, false).await;
+        }
+        Ok(Waited::Waiting) => {
+            active
+                .leased(run.store.stop_waiting(run.id, &run.lease, token).await)
+                .await;
+            None
+        }
+        Ok(Waited::Lost) => return active.halt(Ending::Lost).await,
         Ok(Waited::Taken(owner)) => {
             let error = crate::error::fail(format!(
                 "the workflow `{}` waits for the token `{token}`, which the unfinished run `{owner}` owns: \
                      give each run its own token, such as one with the record's ID",
                 run.workflow
             ));
-            return Err(run.end(Ending::Broken(error)));
+            return Err(run.break_with(error));
         }
-        Err(error) => return Err(run.end(Ending::Store(error))),
+        Err(error) => return active.halt(Ending::Store(error)).await,
     };
-    if value.is_none() {
-        if wake_at.is_none_or(|wake_at| wake_at > now()) {
-            drop(active);
-            return run.suspend(wake_at, false).await;
-        }
-        run.leased(run.store.stop_waiting(run.id, &run.lease, token).await)?;
-    }
 
     let mut entry = entry(kind, name, EntryStatus::Completed, started_at);
     entry.output = value.clone();
     entry.wake_at = wake_at;
     entry.finished_at = Some(now());
-    run.record(entry).await?;
+    active.record(entry).await;
     run.pass(kind, name);
 
     Ok(value)
@@ -1037,7 +1086,6 @@ pub struct Inbox<'r, T> {
     reads: u32,
     /// How many of those reads returned a value, rather than timing out.
     received: u32,
-    value: PhantomData<fn() -> T>,
 }
 
 impl<'r, T> Inbox<'r, T> {
@@ -1109,7 +1157,6 @@ impl<'r, T> Inbox<'r, T> {
             kind: Kind::Inbox,
             name: read_name(self.token.as_str(), self.reads),
             number: self.received + 1,
-            value: PhantomData,
         }
     }
 }

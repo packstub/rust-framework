@@ -7,7 +7,7 @@ use std::time::Duration;
 use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::ConnectionConfig;
-use laravel::db::{self, sqlx::AssertSqlSafe};
+use laravel::db::{self, AssertSqlSafe};
 use laravel::event::Event;
 use laravel::http::Json;
 use laravel::testing::MakesHttpRequests;
@@ -178,7 +178,7 @@ async fn query_info_records_which_queries_joined_and_other_connections_keep_thei
 
     let queries = queries.lock().unwrap().clone();
     let expected = [
-        ("primary", "BEGIN", false),
+        ("primary", "BEGIN IMMEDIATE", false),
         ("primary", "SELECT 1", false),
         ("primary", "SELECT 2", true),
         ("reporting", "SELECT 3", false),
@@ -323,9 +323,9 @@ async fn nested_transactions_are_savepoints_and_concurrent_ones_fail_without_han
             .collect::<laravel::Result<_>>()?;
         assert_eq!(ids, [1, 3]);
 
-        // A second `join!` branch would nest inside the first branch's savepoint. It fails with an error
-        // that names the fix, and the first branch and the transaction carry on. Each branch yields inside its
-        // savepoint, because under load SQLite can answer every statement before the branch would wait, so the
+        // A second `join!` branch would nest inside the first branch's savepoint. It fails with an error...
+        // that names the fix, and the first branch and the transaction carry on. Each branch yields inside its...
+        // savepoint, because under load SQLite can answer every statement before the branch would wait, so the...
         // first branch would finish before the second one starts...
         let nested = || {
             db::transaction(async |_| {
@@ -363,9 +363,15 @@ async fn queries_join_a_savepoint_begun_inside_another_connections_transaction()
         db::transaction(async |_| {
             db::connection("reporting")?
                 .transaction(async |_| {
-                    let savepoint = db::begin().await?;
+                    let mut savepoint = db::begin().await?;
                     assert_eq!(savepoint.level(), 2);
                     db::query!("INSERT INTO sources (id) VALUES (1)").insert().await?;
+                    savepoint
+                        .scope(async |_| {
+                            assert!(db::connection("reporting")?.in_transaction());
+                            Ok(())
+                        })
+                        .await?;
                     savepoint.rollback().await
                 })
                 .await?;
@@ -380,56 +386,65 @@ async fn queries_join_a_savepoint_begun_inside_another_connections_transaction()
 #[tokio::test]
 async fn work_beside_a_nested_transactions_closure_fails_instead_of_rolling_back_with_it() -> laravel::Result<()> {
     let app = application(sqlite());
-    let committed = Arc::new(Mutex::new(false));
 
     app.scope(async || {
         create_tables().await?;
-        let results = db::transaction(async |tx| {
-            let (nested, through_tx, joined, after_commit) = tokio::join!(
-                db::transaction(async |_| {
+        for cancel in [false, true] {
+            let (committed, mut callback) = tokio::sync::oneshot::channel();
+            let observer = db::transaction(async |tx| {
+                let (exited, ready) = tokio::sync::oneshot::channel();
+                let (done, wait) = tokio::sync::oneshot::channel();
+                let nested = db::transaction(async |child| {
                     db::query!("INSERT INTO sources (id) VALUES (1)").insert().await?;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if cancel {
+                        let scope = child.scope(async |_| std::future::pending::<laravel::Result<()>>().await);
+                        let mut scope = std::pin::pin!(scope);
+                        assert!(futures_util::poll!(scope.as_mut()).is_pending());
+                    } else {
+                        child.scope(async |_| Ok(())).await?;
+                    }
+                    exited.send(()).unwrap();
+                    wait.await?;
                     Err::<(), _>(laravel::abort_with(409, "Discard the savepoint"))
-                }),
-                async {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    db::query!(tx, "INSERT INTO sources (id) VALUES (2)").insert().await
-                },
-                async {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    db::query!("INSERT INTO sources (id) VALUES (3)").insert().await
-                },
-                async {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    let committed = Arc::clone(&committed);
+                });
+                let sibling = async {
+                    ready.await?;
+                    let observer = db::observe_transaction().unwrap();
+                    let through_tx = db::query!(tx, "INSERT INTO sources (id) VALUES (2)").insert().await;
+                    let joined = db::query!("INSERT INTO sources (id) VALUES (3)").insert().await;
+                    for result in [through_tx, joined] {
+                        let error = result.expect_err("a write beside a nested transaction's closure fails");
+                        assert!(error.to_string().contains("join!"), "{error}");
+                    }
                     db::after_commit(move || async move {
-                        *committed.lock().unwrap() = true;
+                        committed.send(()).unwrap();
                         Ok(())
                     })
-                    .await
-                },
-            );
-            assert_eq!(nested.unwrap_err().status().as_u16(), 409);
-            after_commit?;
-            Ok([through_tx.map(drop), joined.map(drop)])
-        })
-        .await?;
+                    .await?;
+                    done.send(()).unwrap();
+                    Ok::<_, laravel::Error>(observer)
+                };
+                let (nested, observer) = tokio::join!(nested, sibling);
+                assert_eq!(nested.unwrap_err().status().as_u16(), 409);
+                let observer = observer?;
+                assert_eq!(observer.outcome(), None);
+                assert_eq!(
+                    callback.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                );
+                Ok(observer)
+            })
+            .await?;
 
-        // Both writes would have run inside the other branch's savepoint and rolled back with it,
-        // while reporting success...
-        for result in results {
-            let error = result.expect_err("a write beside a nested transaction's closure fails");
-            assert!(error.to_string().contains("join!"), "{error}");
+            assert_eq!(observer.outcome(), Some(db::TransactionOutcome::Committed));
+            callback
+                .try_recv()
+                .expect("the outer transaction runs the sibling's callback");
+            assert_eq!(count("sources").await?, 0);
         }
-        assert_eq!(count("sources").await?, 0);
-        Ok::<_, laravel::Error>(())
+        Ok(())
     })
-    .await?;
-    assert!(
-        *committed.lock().unwrap(),
-        "after-commit work registered beside the savepoint belongs to the outer transaction"
-    );
-    Ok(())
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -468,6 +483,167 @@ async fn a_canceled_query_discards_the_transaction_it_joined() -> laravel::Resul
 }
 
 #[tokio::test]
+async fn entering_another_transaction_does_not_let_a_spawned_task_join_its_parent() -> laravel::Result<()> {
+    let app = application(sqlite());
+    app.scope(async || {
+        create_tables().await?;
+        db::transaction(async |_| {
+            let mut transferred = db::connection("reporting")?.begin().await?;
+            laravel::task::spawn(async move {
+                let transferred_result = transferred.scope(async |_| count("sources").await).await;
+                transferred.rollback().await?;
+                let local_result = db::connection("reporting")?
+                    .transaction(async |_| count("sources").await)
+                    .await;
+                for result in [transferred_result, local_result] {
+                    let error = result.unwrap_err();
+                    assert!(error.to_string().contains("another task"), "{error}");
+                }
+                Ok::<_, laravel::Error>(())
+            })
+            .await?
+        })
+        .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_restored_savepoint_rejoins_the_root_after_an_enclosing_savepoint_rolls_back() -> laravel::Result<()> {
+    let directory = TempDir::new("database-joining-restored-savepoint");
+    let file = directory.join("app.sqlite");
+    let app = application(ConnectionConfig::new(format!("sqlite://{}?mode=rwc", file.display())));
+
+    app.scope(async || {
+        create_tables().await?;
+        let mut root = db::begin().await?;
+        let mut outer = root.begin().await?;
+        let mut middle = outer.begin().await?;
+        let mut inner = middle.begin().await?;
+        let context = inner
+            .scope(async |_| Ok(laravel::context::Context::current().unwrap()))
+            .await?;
+        inner.commit().await?;
+        middle.commit().await?;
+        outer.rollback().await?;
+
+        let observer = context
+            .scope(async {
+                db::query!("INSERT INTO sources (id) VALUES (1)").insert().await?;
+                Ok::<_, laravel::Error>(db::observe_transaction().unwrap())
+            })
+            .await?;
+        assert_eq!(observer.outcome(), None);
+        root.rollback().await?;
+        assert_eq!(observer.outcome(), Some(db::TransactionOutcome::RolledBack));
+        assert_eq!(count("sources").await?, 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn transferring_a_savepoint_does_not_transfer_its_parent() -> laravel::Result<()> {
+    let app = application(sqlite());
+    app.scope(async || {
+        create_tables().await?;
+        let mut root = db::begin().await?;
+        let mut child = root.scope(async |_| db::begin().await).await?;
+        let (released, wait) = tokio::sync::oneshot::channel();
+        let (opened, ready) = tokio::sync::oneshot::channel();
+        let task = laravel::task::spawn(async move {
+            let context = child
+                .scope(async |_| {
+                    assert_eq!(count("sources").await?, 0);
+                    Ok(laravel::context::Context::current().unwrap())
+                })
+                .await?;
+            child.commit().await?;
+            let error = context.clone().scope(count("sources")).await.unwrap_err();
+            assert!(error.to_string().contains("another task"), "{error}");
+            released.send(()).unwrap();
+            ready.await?;
+            context.scope(count("sources")).await
+        });
+        wait.await?;
+        let sibling = root.begin().await?;
+        opened.send(()).unwrap();
+        let error = task.await?.unwrap_err();
+        assert!(error.to_string().contains("another task"), "{error}");
+        sibling.rollback().await?;
+        root.commit().await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_restored_savepoint_cannot_join_a_parent_running_in_another_task() -> laravel::Result<()> {
+    let app = application(sqlite());
+    app.scope(async || {
+        create_tables().await?;
+        let mut root = db::begin().await?;
+        let mut child = root.begin().await?;
+        let context = child
+            .scope(async |_| Ok(laravel::context::Context::current().unwrap()))
+            .await?;
+        child.rollback().await?;
+
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (done, wait) = tokio::sync::oneshot::channel();
+        let task = laravel::task::spawn(async move {
+            root.scope(async |_| {
+                assert_eq!(count("sources").await?, 0);
+                entered.send(()).unwrap();
+                wait.await?;
+                Ok(())
+            })
+            .await?;
+            root.commit().await
+        });
+        ready.await?;
+        let result = context.scope(count("sources")).await;
+        done.send(()).unwrap();
+        task.await??;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("another task"), "{error}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_restored_independent_transaction_does_not_observe_another_tasks_savepoint() -> laravel::Result<()> {
+    use db::TransactionOutcome::Committed;
+
+    let directory = TempDir::new("database-joining-independent");
+    let file = directory.join("app.sqlite");
+    std::fs::File::create(&file)?;
+    // Two read-only transactions can run together without competing for SQLite's write lock.
+    let app = application(ConnectionConfig::new(format!("sqlite://{}?mode=ro", file.display())));
+    app.scope(async || {
+        db::transaction(async |tx| {
+            let (opened, ready) = tokio::sync::oneshot::channel();
+            let task = laravel::task::spawn(async move {
+                ready.await?;
+                let mut independent = db::default_connection()?.outside_transaction().begin().await?;
+                let context = independent
+                    .scope(async |_| Ok(laravel::context::Context::current().unwrap()))
+                    .await?;
+                independent.commit().await?;
+                Ok::<_, laravel::Error>(context.scope(async { db::observe_transaction().unwrap() }).await)
+            });
+            let savepoint = tx.begin().await?;
+            opened.send(()).unwrap();
+            let observer = task.await??;
+            assert_eq!(observer.outcome(), Some(Committed));
+            savepoint.rollback().await
+        })
+        .await
+    })
+    .await
+}
+
+#[tokio::test]
 async fn spawned_tasks_fail_to_join_and_background_work_runs_outside() -> laravel::Result<()> {
     let app = application(sqlite());
 
@@ -500,36 +676,18 @@ async fn spawned_tasks_fail_to_join_and_background_work_runs_outside() -> larave
 }
 
 #[tokio::test]
-async fn native_access_and_the_outside_transaction_opt_out() -> laravel::Result<()> {
+async fn the_outside_transaction_opt_out() -> laravel::Result<()> {
     let directory = TempDir::new("database-joining-outside");
-    let options = db::sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(directory.join("app.sqlite"))
-        .create_if_missing(true)
-        .busy_timeout(Duration::from_millis(200));
-    let app = application(ConnectionConfig::sqlite(options));
+    let url = format!(
+        "sqlite://{}?mode=rwc&busy_timeout=200",
+        directory.join("app.sqlite").display()
+    );
+    let app = application(ConnectionConfig::new(url));
 
     app.scope(async || {
         create_tables().await?;
-        db::default_connection_for::<db::sqlx::Sqlite>()?
-            .transaction(async |tx| {
-                let native = tx.native().await?;
-                let error = count("sources")
-                    .await
-                    .expect_err("a joined query can't wait for the native guard");
-                assert!(error.to_string().contains("Transaction::native"), "{error}");
-                drop(native);
-
-                db::query!("INSERT INTO sources (id) VALUES (8), (9)").insert().await?;
-                let mut cursor = db::query!("SELECT id FROM sources").cursor();
-                futures_util::TryStreamExt::try_next(&mut cursor).await?;
-                let native = tokio::time::timeout(Duration::from_secs(5), tx.native())
-                    .await
-                    .expect("native access must not wait for a streaming cursor");
-                let error = native.expect_err("a cursor holds the connection");
-                assert!(error.to_string().contains("cursor"), "{error}");
-                drop(cursor);
-                db::query!("DELETE FROM sources").delete().await?;
-
+        db::default_connection()?
+            .transaction(async |_tx| {
                 db::query!("INSERT INTO sources (id) VALUES (1)").insert().await?;
                 let outside = db::default_connection()?.outside_transaction();
                 let rows = outside.query("SELECT COUNT(*) FROM sources").scalar::<i64>().await?;
@@ -538,12 +696,9 @@ async fn native_access_and_the_outside_transaction_opt_out() -> laravel::Result<
                     Some(0),
                     "the opt-out doesn't see the transaction's uncommitted row"
                 );
-                let typed = outside.typed::<db::sqlx::Sqlite>()?;
-                let rows = typed.query("SELECT COUNT(*) FROM sources").scalar::<i64>().await?;
-                assert_eq!(rows, Some(0), "a typed handle keeps the opt-out");
                 assert_eq!(count("sources").await?, 1);
 
-                // SQLite allows one writer, so a write beside the transaction waits for it, and the
+                // SQLite allows one writer, so a write beside the transaction waits for it, and the...
                 // error says why...
                 let error = outside
                     .query("INSERT INTO sources (id) VALUES (2)")
@@ -563,35 +718,34 @@ async fn native_access_and_the_outside_transaction_opt_out() -> laravel::Result<
 }
 
 #[tokio::test]
-async fn a_sqlite_write_after_another_connection_committed_says_to_retry() -> laravel::Result<()> {
+async fn a_sqlite_transaction_holds_the_write_lock_from_begin_immediate() -> laravel::Result<()> {
     let directory = TempDir::new("database-joining-snapshot");
-    let options = db::sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(directory.join("app.sqlite"))
-        .create_if_missing(true)
-        .journal_mode(db::sqlx::sqlite::SqliteJournalMode::Wal);
-    let app = application(ConnectionConfig::sqlite(options));
+    let url = format!(
+        "sqlite://{}?mode=rwc&journal_mode=wal&busy_timeout=200",
+        directory.join("app.sqlite").display()
+    );
+    let app = application(ConnectionConfig::new(url));
 
     app.scope(async || {
         create_tables().await?;
-        let error = db::transaction(async |_| {
-            assert_eq!(count("sources").await?, 0, "the read starts the transaction's snapshot");
-            db::default_connection()?
+        db::transaction(async |_| {
+            assert_eq!(count("sources").await?, 0);
+            let error = db::default_connection()?
                 .outside_transaction()
                 .query("INSERT INTO sources (id) VALUES (1)")
                 .insert()
-                .await?;
+                .await
+                .expect_err("BEGIN IMMEDIATE already holds the write lock before the transaction writes");
+            assert!(
+                error.to_string().starts_with("the SQLite database is locked"),
+                "{error}"
+            );
+            assert!(error.to_string().contains("transaction open"), "{error}");
             db::query!("INSERT INTO sources (id) VALUES (2)").insert().await?;
             Ok(())
         })
-        .await
-        .expect_err("the transaction's snapshot is stale");
-        assert!(
-            error
-                .to_string()
-                .starts_with("another connection wrote to the SQLite database"),
-            "{error}"
-        );
-        assert!(error.to_string().contains("transaction_with_attempts"), "{error}");
+        .await?;
+        assert_eq!(count("sources").await?, 1);
         Ok(())
     })
     .await
@@ -607,7 +761,7 @@ async fn a_dropped_savepoint_leaves_the_outer_transaction_usable() -> laravel::R
         create_tables().await?;
         db::transaction(async |tx| {
             db::query!(tx, "INSERT INTO sources (id) VALUES (0)").insert().await?;
-            // SQLite's driver rolls a dropped savepoint back later, on its worker thread, so repeat
+            // SQLite's driver rolls a dropped savepoint back later, on its worker thread, so repeat...
             // to catch the outer transaction's next query arriving first...
             for id in 1..=200 {
                 let failed: laravel::Result<()> = async {
@@ -639,7 +793,7 @@ async fn after_commit_work_runs_exactly_when_a_canceled_transaction_committed() 
 
     app.scope(async || {
         create_tables().await?;
-        // Stop waiting for the transaction after a growing number of polls, so some stops land in
+        // Stop waiting for the transaction after a growing number of polls, so some stops land in...
         // its commit...
         for id in 0..300_i64 {
             let ran = Arc::clone(&ran);

@@ -1,7 +1,7 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
-use syn::{FnArg, ItemFn, ReturnType};
+use syn::{ItemFn, ReturnType};
 
 use crate::syntax::{self, is_named};
 
@@ -13,16 +13,7 @@ pub(crate) fn expand(mut function: ItemFn) -> syn::Result<TokenStream> {
         "`middleware` requires a safe async function without generic parameters",
     )?;
 
-    let mut types = Vec::new();
-    for input in &signature.inputs {
-        let FnArg::Typed(argument) = input else {
-            return Err(syn::Error::new_spanned(
-                input,
-                "a middleware function can't take `self`",
-            ));
-        };
-        types.push(&*argument.ty);
-    }
+    let types = crate::argument_types(signature, "a middleware function can't take `self`")?;
     let Some(position) = types
         .windows(2)
         .position(|pair| is_named(pair[0], "Request") && is_named(pair[1], "Next"))

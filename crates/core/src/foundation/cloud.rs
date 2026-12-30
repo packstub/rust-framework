@@ -174,6 +174,7 @@ impl Write for Socket {
 #[cfg(all(test, unix))]
 mod tests {
     use std::io::{BufRead, BufReader};
+    use std::net::Shutdown;
     use std::os::unix::net::UnixListener;
 
     use super::*;
@@ -187,19 +188,22 @@ mod tests {
         assert!(socket.send(b"dropped\n").is_err(), "nothing listens yet");
 
         let listener = UnixListener::bind(&path).unwrap();
-        socket.send(b"{\"first\":1}\n").unwrap();
-        let (accepted, _) = listener.accept().unwrap();
-        let mut lines = BufReader::new(accepted).lines();
-        assert_eq!(lines.next().unwrap().unwrap(), r#"{"first":1}"#);
+        listener.set_nonblocking(true).unwrap();
 
-        // The listener closing the connection triggers a reconnect on the next write without losing the line...
-        drop(lines);
-        socket.send(b"{\"second\":2}\n").unwrap();
-        let (accepted, _) = listener.accept().unwrap();
-        let received: Vec<String> = BufReader::new(accepted).lines().take(1).map(Result::unwrap).collect();
-        assert_eq!(received, [r#"{"second":2}"#]);
+        for line in ["{\"first\":1}\n", "{\"second\":2}\n"] {
+            socket.send(line.as_bytes()).unwrap();
 
-        // When the listener is gone completely, writes fail and drop the line...
+            // The synchronous send has already connected and written the whole line...
+            let (peer, _) = listener.accept().expect("each send opens a new connection");
+            peer.set_nonblocking(true).unwrap();
+            let mut received = String::new();
+            BufReader::new(&peer).read_line(&mut received).unwrap();
+            assert_eq!(received, line);
+
+            // Closing this descriptor alone won't disconnect a peer inherited by a child process...
+            peer.shutdown(Shutdown::Both).unwrap();
+        }
+
         drop(listener);
         let _ = std::fs::remove_file(&path);
         assert!(socket.send(b"{\"dropped\":3}\n").is_err());

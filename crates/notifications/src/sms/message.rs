@@ -38,7 +38,7 @@ impl PhoneNumber {
         &self.0
     }
 
-    /// The number in E.164 form, or an error naming the number...
+    /// The number in E.164 form, or an error naming the number.
     fn normalized(&self) -> Result<Self> {
         let number: String = self
             .0
@@ -138,7 +138,7 @@ impl Message {
         self
     }
 
-    /// Check the message and address it to one number...
+    /// Check the message and address it to one number.
     pub(crate) fn render(self, to: &PhoneNumber, default_from: Option<&str>) -> Result<Sms> {
         let to = to.normalized()?;
         if self.text.is_empty() {
@@ -216,19 +216,18 @@ impl Sms {
         &self.text
     }
 
-    /// Encrypt the message for a queued job, with the application key...
-    pub(super) fn encrypt(&self) -> Result<String> {
+    /// Encrypt the message for a queued job, with the application key.
+    pub(super) fn encrypt(self) -> Result<String> {
         crate::crypt::encrypt(Sealed {
-            id: self.id.clone(),
-            from: self.from.clone(),
-            to: self.to.0.clone(),
-            text: self.text.clone(),
+            id: self.id,
+            from: self.from,
+            to: self.to.0,
+            text: self.text,
         })
     }
 
     /// Decrypt a message that [`encrypt`](Self::encrypt) sealed, using the current key or a previous key.
-    #[doc(hidden)]
-    pub fn decrypt(payload: &str) -> Result<Self> {
+    pub(super) fn decrypt(payload: &str) -> Result<Self> {
         let sealed: Sealed = crate::crypt::decrypt(payload)?;
 
         Ok(Self {

@@ -1,8 +1,10 @@
+//! Dialect-aware SQL literal escaping for DDL and contexts where parameters aren't allowed.
+
 use std::borrow::Cow;
 
 use crate::Result;
 
-use super::{Backend, Connection, Driver};
+use super::{AssertSqlSafe, Connection, Driver, SqlSafeStr as _, SqlStr};
 
 /// A value to write into SQL as a literal with [`Connection::escape`].
 ///
@@ -69,7 +71,7 @@ numbers!(Unsigned: u8, u16, u32, u64);
 numbers!(Float: f32, f64);
 numbers!(Boolean: bool);
 
-impl<DB: Backend> Connection<DB> {
+impl Connection {
     /// Write `value` as a SQL literal in this connection's dialect, for SQL that can't take a
     /// parameter, such as a column default in DDL.
     ///
@@ -82,21 +84,13 @@ impl<DB: Backend> Connection<DB> {
     ///
     /// Returns an error for a NaN or infinite float, or text that contains a NUL character. Escape
     /// arbitrary bytes as binary instead.
-    ///
-    /// ```no_run
-    /// # #[cfg(feature = "database-sqlite")]
-    /// # fn example(connection: laravel::db::Connection<laravel::db::sqlx::Sqlite>) -> laravel::Result<()> {
-    /// let literal = connection.escape("O'Reilly")?;
-    /// assert_eq!(literal.as_str(), "'O''Reilly'");
-    /// # Ok(()) }
-    /// ```
-    pub fn escape<'a>(&self, value: impl Into<Literal<'a>>) -> Result<sqlx::SqlStr> {
+    pub fn escape<'a>(&self, value: impl Into<Literal<'a>>) -> Result<SqlStr> {
         escape(self.driver(), value.into())
     }
 }
 
 /// Escape a primitive as SQL for `driver`, where SQL can't take a parameter, such as in DDL.
-pub(crate) fn escape(driver: Driver, literal: Literal<'_>) -> Result<sqlx::SqlStr> {
+pub(crate) fn escape(driver: Driver, literal: Literal<'_>) -> Result<SqlStr> {
     let sql = match literal {
         Literal::Null => "NULL".into(),
         Literal::Boolean(value) => match driver {
@@ -131,5 +125,5 @@ pub(crate) fn escape(driver: Driver, literal: Literal<'_>) -> Result<sqlx::SqlSt
             }
         }
     };
-    Ok(sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(sql)))
+    Ok(AssertSqlSafe(sql).into_sql_str())
 }

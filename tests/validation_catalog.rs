@@ -131,7 +131,7 @@ struct Signup {
     terms: bool,
     #[validate(declined)]
     marketing: bool,
-    #[validate(one_of("ship", "pickup"))]
+    #[validate(one_of(["ship", "pickup"]))]
     delivery: String,
     #[validate(required_unless(delivery, "pickup"), starts_with("Street ", "Road "))]
     address: Option<String>,
@@ -204,7 +204,7 @@ async fn signup_rules_validate_json_and_form_input() {
 #[derive(Debug, Deserialize, Serialize, Validate)]
 struct Shipment {
     #[serde(rename = "delivery", alias = "method")]
-    #[validate(label = "delivery method", one_of("ship", "pickup"))]
+    #[validate(label = "delivery method", one_of(["ship", "pickup"]))]
     mode: String,
     #[validate(required_if_accepted(insured), digits_between(2, 4))]
     insurance_code: Option<String>,
@@ -353,9 +353,9 @@ struct Catalog {
     doesnt_start_with: Option<Value>,
     #[validate(doesnt_end_with("other").message("Custom :attribute."))]
     doesnt_end_with: Option<Value>,
-    #[validate(one_of("other").message("Custom :attribute."))]
+    #[validate(one_of(["other"]).message("Custom :attribute."))]
     one_of: Option<Value>,
-    #[validate(not_one_of("other").message("Custom :attribute."))]
+    #[validate(not_one_of(["other"]).message("Custom :attribute."))]
     not_one_of: Option<Value>,
     #[validate(digits_between(2, 4).message("Custom :attribute."))]
     digits_between: Option<Value>,

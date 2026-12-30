@@ -501,6 +501,6 @@ struct Handler {
     fake: FakeHandler,
 }
 
-fn commands(ran: &[Invocation]) -> Vec<String> {
-    ran.iter().map(|process| process.command.clone()).collect()
+fn commands(ran: &[Invocation]) -> Vec<&str> {
+    ran.iter().map(Invocation::command).collect()
 }

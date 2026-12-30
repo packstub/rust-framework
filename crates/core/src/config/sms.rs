@@ -97,14 +97,6 @@ impl Sms {
 
         self
     }
-
-    /// Returns the named sender's configuration.
-    #[doc(hidden)]
-    pub fn sender(&self, name: &str) -> crate::Result<&SenderConfig> {
-        self.senders
-            .get(name)
-            .ok_or_else(|| crate::error::fail(format!("SMS sender `{name}` isn't defined")))
-    }
 }
 
 /// How a named sender sends messages.

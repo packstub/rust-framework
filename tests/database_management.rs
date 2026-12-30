@@ -9,8 +9,7 @@ use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::{ConnectionConfig, Database, Source};
 use laravel::context::Context;
-use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
-use laravel::db::{self, DatabaseManager, sqlx::Sqlite};
+use laravel::db::{self, DatabaseError, DatabaseManager};
 
 fn application() -> Application {
     Application::configure()
@@ -63,7 +62,7 @@ async fn defaults_restore_and_concurrent_branches_are_isolated() -> laravel::Res
                 .using_connection(name, async {
                     tokio::task::yield_now().await;
                     assert_eq!(manager.default_connection_name(), name);
-                    assert_eq!(manager.default_connection()?.typed::<Sqlite>()?.name(), name);
+                    assert_eq!(manager.default_connection()?.name(), name);
                     assert_eq!(other.default_connection_name(), "postgres");
                     Ok::<_, laravel::Error>(())
                 })
@@ -108,16 +107,16 @@ async fn defaults_restore_and_concurrent_branches_are_isolated() -> laravel::Res
 async fn shutdown_closes_all_generations_without_opening_unused_definitions() -> laravel::Result<()> {
     let app = application();
     let manager = app.resolve::<DatabaseManager>().await;
-    let original = manager.default_connection()?.typed::<Sqlite>()?;
-    let lease = original.acquire().await?;
+    let original = manager.default_connection()?;
+    let lease = original.begin().await?;
     original.disconnect();
     assert_eq!(original.query("SELECT 1").scalar::<i64>().await?, Some(1));
     let mut transaction = manager.connection("reporting")?.begin().await?;
-    let reporting = manager.connection("reporting")?.typed::<Sqlite>()?;
+    let reporting = manager.connection("reporting")?;
     let mut split = ConnectionConfig::new("sqlite::memory:");
     split.read = Some(laravel::config::database::Endpoint::new("sqlite::memory:"));
     manager.add_connection("split", split);
-    let split = manager.connection("split")?.typed::<Sqlite>()?;
+    let split = manager.connection("split")?;
     app.scope(async || split.query("SELECT 1").select().await).await?;
     manager.add_connection("unused", ConnectionConfig::new("not a database URL"));
 
@@ -135,13 +134,12 @@ async fn shutdown_closes_all_generations_without_opening_unused_definitions() ->
     original.disconnect();
     manager.disconnect("reporting");
     manager.add_connection("late", ConnectionConfig::new("sqlite::memory:"));
-    for connection in [
-        original,
-        reporting,
-        split,
-        manager.connection("late")?.typed::<Sqlite>()?,
-    ] {
-        assert!(connection.acquire().await.unwrap_err().is::<db::sqlx::Error>());
+    for connection in [original, reporting, split, manager.connection("late")?] {
+        let error = connection.query("SELECT 1").scalar::<i64>().await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<DatabaseError>(),
+            Some(DatabaseError::PoolClosed)
+        ));
     }
 
     assert_eq!(transaction.query("SELECT 42").scalar::<i64>().await?, Some(42));
@@ -160,14 +158,11 @@ async fn shutdown_closes_all_generations_without_opening_unused_definitions() ->
 /// A SQLite file in WAL mode, whose `-wal` file exists only while a physical connection is open.
 fn wal_database(directory: &tempfile::TempDir, name: &str) -> (ConnectionConfig, PathBuf) {
     let path = directory.path().join(format!("{name}.sqlite"));
-    let options = SqliteConnectOptions::new()
-        .filename(&path)
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal);
-    (ConnectionConfig::sqlite(options), path.with_extension("sqlite-wal"))
+    let url = format!("sqlite://{}?mode=rwc&journal_mode=wal", path.display());
+    (ConnectionConfig::new(url), path.with_extension("sqlite-wal"))
 }
 
-async fn create_marker(connection: &db::Connection<Sqlite>) -> laravel::Result<()> {
+async fn create_marker(connection: &db::Connection) -> laravel::Result<()> {
     connection.query("CREATE TABLE marker (id INTEGER)").statement().await?;
     Ok(())
 }
@@ -190,14 +185,14 @@ async fn replaced_purged_and_removed_definitions_close_their_pools_once_released
 
     let (replaced, wal) = wal_database(&directory, "replaced");
     manager.add_connection("tenant", replaced);
-    create_marker(&manager.connection("tenant")?.typed::<Sqlite>()?).await?;
+    create_marker(&manager.connection("tenant")?).await?;
     assert!(wal.exists());
     manager.add_connection("tenant", wal_database(&directory, "replacement").0);
     assert_closed(&wal).await;
 
     let (purged, wal) = wal_database(&directory, "purged");
     manager.add_connection("tenant", purged);
-    let held = manager.connection("tenant")?.typed::<Sqlite>()?;
+    let held = manager.connection("tenant")?;
     create_marker(&held).await?;
     manager.purge("tenant");
     assert_eq!(
@@ -210,7 +205,7 @@ async fn replaced_purged_and_removed_definitions_close_their_pools_once_released
 
     let (removed, wal) = wal_database(&directory, "removed");
     manager.add_connection("tenant", removed);
-    let connection = manager.connection("tenant")?.typed::<Sqlite>()?;
+    let connection = manager.connection("tenant")?;
     create_marker(&connection).await?;
     let mut transaction = connection.begin().await?;
     drop(connection);
@@ -229,7 +224,7 @@ async fn queries_join_a_transaction_after_its_connection_is_replaced_or_purged()
     let manager = app.resolve::<DatabaseManager>().await;
     let (tenant, _) = wal_database(&directory, "tenant");
     manager.add_connection("tenant", tenant.clone());
-    create_marker(&manager.connection("tenant")?.typed::<Sqlite>()?).await?;
+    create_marker(&manager.connection("tenant")?).await?;
     let count = async || {
         db::query!(db::connection("tenant")?, "SELECT COUNT(*) FROM marker")
             .scalar::<i64>()
@@ -258,26 +253,22 @@ async fn queries_join_a_transaction_after_its_connection_is_replaced_or_purged()
 }
 
 #[tokio::test]
-async fn dropped_one_off_connections_close_their_pools_once_native_connections_return() -> laravel::Result<()> {
+async fn dropped_one_off_connections_close_their_pools_once_transactions_return() -> laravel::Result<()> {
     let directory = tempfile::tempdir()?;
     let app = application();
     let manager = app.resolve::<DatabaseManager>().await;
 
     let (dropped, wal) = wal_database(&directory, "dropped");
-    create_marker(&manager.connect(dropped)?.typed::<Sqlite>()?).await?;
+    create_marker(&manager.connect(dropped)?).await?;
     assert_closed(&wal).await;
 
-    let (native, wal) = wal_database(&directory, "native");
-    let mut lease = manager.connect(native)?.typed::<Sqlite>()?.acquire().await?;
-    db::sqlx::query("CREATE TABLE marker (id INTEGER)")
-        .execute(&mut *lease)
-        .await?;
+    let (held, wal) = wal_database(&directory, "held");
+    let mut tx = manager.connect(held)?.begin().await?;
+    tx.query("CREATE TABLE marker (id INTEGER)").statement().await?;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(wal.exists());
-    db::sqlx::query("INSERT INTO marker (id) VALUES (1)")
-        .execute(&mut *lease)
-        .await?;
-    drop(lease);
+    tx.query("INSERT INTO marker (id) VALUES (1)").insert().await?;
+    tx.commit().await?;
     assert_closed(&wal).await;
     Ok(())
 }
@@ -290,7 +281,7 @@ async fn context_snapshots_inherit_defaults_but_fresh_scopes_and_raw_tasks_do_no
         .scope(async || {
             manager
                 .using_connection("reporting", async {
-                    assert_eq!(db::default_connection_for::<Sqlite>()?.name(), "reporting");
+                    assert_eq!(db::default_connection()?.name(), "reporting");
                     assert_eq!(
                         laravel::task::spawn(async { db::manager().default_connection_name() }).await?,
                         "reporting"

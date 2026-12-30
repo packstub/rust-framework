@@ -89,7 +89,7 @@ impl Outbox {
     }
 
     /// Queues `frame`. A connection whose queue is full isn't reading its messages, so the
-    /// server closes it rather than buffer without limit...
+    /// server closes it rather than buffer without limit.
     pub(super) fn send(&self, frame: Frame) {
         if let Err(mpsc::error::TrySendError::Full(_)) = self.sender.try_send(frame) {
             self.close();

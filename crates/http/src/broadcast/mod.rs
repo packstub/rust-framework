@@ -145,11 +145,12 @@ impl Channel {
     pub fn name(&self) -> &str {
         &self.name
     }
+}
 
-    #[doc(hidden)]
-    pub fn into_wire_name(self) -> String {
-        format!("{}{}", self.kind.prefix(), self.name)
-    }
+/// The channel's wire name, with its `private-` or `presence-` prefix when it has one.
+#[must_use]
+pub fn wire_name(channel: &Channel) -> String {
+    format!("{}{}", channel.kind.prefix(), channel.name)
 }
 
 /// The channels, name, and payload an event broadcasts with.
@@ -280,4 +281,99 @@ pub fn grant(
     }
 
     response
+}
+
+/// Returns the named connection, or an error when it isn't defined or its Reverb settings are
+/// invalid.
+///
+/// # Errors
+///
+/// Fails when `name` isn't configured or its Reverb settings fail validation.
+pub fn connection<'a>(
+    broadcasting: &'a crate::config::broadcasting::Broadcasting,
+    name: &str,
+) -> std::result::Result<&'a crate::config::broadcasting::ConnectionConfig, String> {
+    let connection = broadcasting
+        .connections
+        .get(name)
+        .ok_or_else(|| format!("broadcast connection `{name}` isn't configured"))?;
+    if let crate::config::broadcasting::ConnectionConfig::Reverb(settings) = connection {
+        validate_reverb(settings)?;
+    }
+
+    Ok(connection)
+}
+
+fn validate_reverb(settings: &crate::config::broadcasting::Reverb) -> std::result::Result<(), String> {
+    if settings.app_id.is_empty()
+        || !settings
+            .app_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(
+            "Reverb requires an application ID containing only ASCII letters, digits, underscores, or hyphens".into(),
+        );
+    }
+
+    if settings.key.is_empty() || settings.secret.is_empty() {
+        return Err("Reverb requires an application key and secret".into());
+    }
+
+    let endpoint = url::Url::parse(&settings.endpoint).map_err(|_| "Reverb requires a valid HTTP or HTTPS origin")?;
+    if !matches!(endpoint.scheme(), "http" | "https")
+        || endpoint.host_str().is_none()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+        || endpoint.path() != "/"
+    {
+        return Err(
+            "Reverb endpoint must be an HTTP or HTTPS origin without credentials, path, query, or fragment".into(),
+        );
+    }
+
+    if settings.timeout.is_zero() || crate::wasm::Instant::now().checked_add(*settings.timeout).is_none() {
+        return Err("Reverb requires a finite, nonzero request timeout".into());
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::config::broadcasting::Reverb;
+
+    #[test]
+    fn accepts_valid_ipv6_reverb_endpoints() {
+        let settings = Reverb::new("app-1", "key", "secret").endpoint("https://[::1]:8443");
+        assert!(validate_reverb(&settings).is_ok());
+    }
+
+    #[test]
+    fn rejects_unsafe_endpoints_and_app_ids_without_exposing_them() {
+        for endpoint in [
+            "ftp://localhost",
+            "https://key:secret@localhost",
+            "https://localhost/path",
+            "https://localhost?secret=value",
+            "https://localhost#secret",
+        ] {
+            let settings = Reverb::new("app", "key", "secret").endpoint(endpoint);
+            let error = validate_reverb(&settings).unwrap_err();
+            assert!(!error.contains(endpoint));
+        }
+
+        for app_id in ["", "../app", "app/id", "app?query", "äpp"] {
+            assert!(validate_reverb(&Reverb::new(app_id, "key", "secret")).is_err());
+        }
+
+        let mut settings = Reverb::new("app", "key", "secret");
+        settings.timeout = Duration::ZERO.into();
+        assert!(validate_reverb(&settings).is_err());
+    }
 }

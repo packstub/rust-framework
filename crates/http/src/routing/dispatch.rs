@@ -3,113 +3,174 @@ use std::sync::Arc;
 
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
-use http::{Method, StatusCode, header};
+use axum::routing::MethodRouter;
+use http::{HeaderValue, Method, StatusCode, header};
 use tower::ServiceExt;
 
 use super::domain::Domain;
+use super::table::{RouteIdentity, attach_current_route};
+use crate::error::abort;
+use crate::http::middleware::limits::Limits;
 
 pub(super) struct HostRoutes {
     pub(super) domain: Option<Domain>,
-    pub(super) paths: matchit::Router<Vec<(Method, usize)>>,
+    pub(super) methods: Vec<MethodRoutes>,
     pub(super) fallbacks: matchit::Router<usize>,
     pub(super) root_fallback: Option<usize>,
+    pub(super) fallback: MethodRouter,
+}
+
+impl HostRoutes {
+    fn match_method(&self, method: &Method, path: &str) -> Option<(usize, &axum::Router)> {
+        let lookup = |target: &Method| {
+            let entry = self.methods.iter().find(|entry| entry.method == *target)?;
+            let matched = entry.paths.at(path).ok()?;
+            Some((matched.value, &entry.router))
+        };
+
+        let found = lookup(method);
+        if *method != Method::HEAD {
+            return found.map(|(matched, router)| (matched.order, router));
+        }
+
+        // A `GET` route also answers `HEAD`, so compare both trees and keep `HEAD` on a tie...
+        let (matched, router) = match (found, lookup(&Method::GET)) {
+            (Some(head), Some(get)) if is_more_specific(&get.0.pattern, &head.0.pattern) => get,
+            (Some(head), _) => head,
+            (None, get) => get?,
+        };
+
+        Some((matched.order, router))
+    }
+}
+
+/// Whether `left` outranks `right` in `matchit` for a path both patterns match: static segments
+/// beat wildcards, longer static prefixes beat shorter ones, and `{param}` beats `{*catchall}`.
+fn is_more_specific(left: &str, right: &str) -> bool {
+    let rank = |segment: &str| match segment.find('{') {
+        None => (usize::MAX, true),
+        Some(prefix) => (prefix, !segment[prefix + 1..].starts_with('*')),
+    };
+
+    left.split('/').map(rank).gt(right.split('/').map(rank))
+}
+
+/// One method's routes, matched apart from other methods' so that a static path on one method
+/// can't hide a parameter on another.
+pub(super) struct MethodRoutes {
+    pub(super) method: Method,
+    pub(super) paths: matchit::Router<RouteMatch>,
     pub(super) router: axum::Router,
+}
+
+pub(super) struct RouteMatch {
+    pub(super) order: usize,
+    /// The path the route was registered with, such as `/posts/{post}`.
+    pub(super) pattern: Box<str>,
+    /// The route, when it's an API route, so a `405` for its path renders as JSON.
+    pub(super) api: Option<Arc<RouteIdentity>>,
 }
 
 #[derive(Clone)]
 pub(super) struct DomainParams(pub(super) Vec<(String, String)>);
 
-pub(super) fn router(mut routes: Vec<HostRoutes>) -> axum::Router {
-    if routes.len() == 1 && routes[0].domain.is_none() {
-        return routes.pop().expect("one router").router;
-    }
+pub(super) fn router(routes: Vec<HostRoutes>) -> axum::Router {
     let routes = Arc::new(routes);
     axum::Router::new().fallback_service(tower::service_fn(move |request| dispatch(request, Arc::clone(&routes))))
 }
 
 async fn dispatch(mut request: Request, routes: Arc<Vec<HostRoutes>>) -> Result<Response, Infallible> {
-    let origin = crate::http::request::origin(request.headers(), request.uri());
-    let host = crate::http::middleware::hosts::host_of(&origin);
+    // Only the generic host has no domain, so an application without domain routes never needs the host...
+    let origin = (routes.len() > 1).then(|| crate::http::request::origin(request.headers(), request.uri()));
+    let hostname = origin.as_deref().map_or("", crate::http::middleware::hosts::host_of);
+    let hosts = || {
+        routes.iter().filter_map(|host| match &host.domain {
+            Some(domain) => domain.captures(hostname).map(|params| (host, params)),
+            None => Some((host, Vec::new())),
+        })
+    };
+    let path = request.uri().path();
+    let method = request.method();
+
+    let selected = hosts()
+        .filter_map(|(host, params)| {
+            let (order, router) = host.match_method(method, path)?;
+            Some(((host.domain.is_none(), order), router, params))
+        })
+        .min_by_key(|(priority, _, _)| *priority);
+
+    if let Some((_, router, params)) = selected {
+        if !params.is_empty() {
+            request.extensions_mut().insert(DomainParams(params));
+        }
+        return router.clone().oneshot(request).await;
+    }
+
     let mut allowed = Vec::new();
-    let mut fallback = None;
-    let mut generic = None;
-    let mut selected = None;
-    for routes in routes.iter() {
-        let params = if let Some(domain) = &routes.domain {
-            match domain.captures(host) {
-                Some(params) => params,
-                None => continue,
-            }
-        } else {
-            generic = Some(routes);
-            Vec::new()
-        };
-        if let Ok(matched) = routes.paths.at(request.uri().path()) {
-            let methods = matched.value;
-            let matched_method = methods
-                .iter()
-                .find(|(method, _)| method == request.method())
-                .or_else(|| {
-                    (request.method() == Method::HEAD)
-                        .then(|| methods.iter().find(|(method, _)| method == Method::GET))
-                        .flatten()
-                });
-            if let Some((_, order)) = matched_method {
-                let priority = (routes.domain.is_none(), *order);
-                if selected.as_ref().is_none_or(|(current, _, _)| priority < *current) {
-                    selected = Some((priority, routes, params));
-                }
+    let mut refused = None;
+    for (host, params) in hosts() {
+        for entry in &host.methods {
+            let Ok(matched) = entry.paths.at(path) else {
                 continue;
-            }
-            allowed.extend(methods.iter().map(|(method, _)| method.clone()));
-            if methods.iter().any(|(method, _)| method == Method::GET) {
+            };
+            allowed.push(entry.method.clone());
+            if entry.method == Method::GET {
                 allowed.push(Method::HEAD);
             }
-        }
-        let fallback_order = routes
-            .fallbacks
-            .at(request.uri().path())
-            .ok()
-            .map(|matched| *matched.value)
-            .or(routes.root_fallback);
-        if let Some(order) = fallback_order {
-            let priority = (routes.domain.is_none(), order);
-            if fallback.as_ref().is_none_or(|(current, _, _)| priority < *current) {
-                fallback = Some((priority, routes, params));
+            let priority = (host.domain.is_none(), matched.value.api.is_none(), matched.value.order);
+            if refused.as_ref().is_none_or(|(current, _, _)| priority < *current) {
+                refused = Some((priority, matched, params.clone()));
             }
         }
     }
-
-    if let Some((_, selected, params)) = selected {
-        request.extensions_mut().insert(DomainParams(params));
-        return selected.router.clone().oneshot(request).await;
+    // An API route's `405` is JSON, but the `Allow` header includes methods from every matching host...
+    if let Some((_, matched, mut params)) = refused {
+        let options = method == Method::OPTIONS;
+        let api = matched.value.api.clone();
+        params.extend(
+            matched
+                .params
+                .iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
+        let (mut parts, _) = request.into_parts();
+        if let Some(route) = api
+            && let Some(response) = attach_current_route(&mut parts, route, params, None, Limits::default())
+        {
+            return Ok(response);
+        }
+        let mut response = if options {
+            StatusCode::OK.into_response()
+        } else {
+            abort(405).into_response()
+        };
+        response.headers_mut().insert(header::ALLOW, allow(allowed));
+        return Ok(response);
     }
 
-    if !allowed.is_empty() {
-        return Ok(method_not_allowed(request.method(), allowed));
-    }
+    let fallback = hosts()
+        .filter_map(|(host, params)| {
+            let matched = host.fallbacks.at(path).ok();
+            let order = matched.map(|matched| *matched.value).or(host.root_fallback)?;
+            Some((order, host, params))
+        })
+        .min_by_key(|(order, host, _)| (host.domain.is_none(), *order));
 
-    let (selected, params) = fallback.map_or_else(
-        || (generic.expect("a generic router is always compiled"), Vec::new()),
-        |(_, selected, params)| (selected, params),
-    );
+    let (selected, params) = match fallback {
+        Some((_, host, params)) => (host, params),
+        None => {
+            let generic = routes.iter().find(|host| host.domain.is_none());
+            (generic.expect("a generic router is always compiled"), Vec::new())
+        }
+    };
     request.extensions_mut().insert(DomainParams(params));
-    selected.router.clone().oneshot(request).await
+    selected.fallback.clone().oneshot(request).await
 }
 
-fn method_not_allowed(method: &Method, mut allowed: Vec<Method>) -> Response {
+fn allow(mut allowed: Vec<Method>) -> HeaderValue {
     allowed.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     allowed.dedup();
     let allowed = allowed.iter().map(Method::as_str).collect::<Vec<_>>().join(", ");
 
-    let mut response = if method == Method::OPTIONS {
-        StatusCode::OK.into_response()
-    } else {
-        crate::abort(405).into_response()
-    };
-    response.headers_mut().insert(
-        header::ALLOW,
-        allowed.parse().expect("HTTP methods form a valid header"),
-    );
-    response
+    allowed.parse().expect("HTTP methods form a valid header")
 }

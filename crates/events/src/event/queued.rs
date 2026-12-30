@@ -204,6 +204,8 @@ impl<L: QueuedListener> Job for Queued<L> {
 pub enum __Queued {}
 
 impl<L: QueuedListener> Listener<L::Event, __Queued> for L {
+    const __QUEUED: bool = true;
+
     fn call(&self, event: Event<L::Event>) -> impl Future<Output = Result<()>> + Send {
         push::<L>(event)
     }

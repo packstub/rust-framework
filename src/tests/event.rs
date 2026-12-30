@@ -167,7 +167,7 @@ async fn background_events_run_when_their_transaction_commits_during_shutdown() 
         })
         .create();
     app.scope(async || {
-        crate::db::default_connection_for::<crate::db::sqlx::Sqlite>()?
+        crate::db::default_connection()?
             .transaction(async |tx| {
                 tx.query("SELECT 1").statement().await?;
                 dispatch_background(Committed)?;

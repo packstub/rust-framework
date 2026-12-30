@@ -1,4 +1,3 @@
-use crate::console::ConsoleInternals as _;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -7,17 +6,18 @@ use comfy_table::Cell;
 use regex::Regex;
 
 use super::Migrations;
-use super::migrations::Migrator;
 use super::migrations::database::drop_all;
 use super::migrations::schema_dump::{self, SchemaDumps, SchemaFile};
+use super::migrations::{MigrationsInternals as _, Migrator};
 use super::seed;
-use crate::Result;
+use crate::console::ConsoleInternals as _;
 use crate::console::theme::Tone;
 use crate::console::{Commands, Console, clap};
 use crate::container::Inject;
 use crate::db::DatabaseManager;
-use crate::db::seeders::Seeders;
+use crate::db::seeders::{Seeders, SeedersInternals as _};
 use crate::str::Str;
+use crate::{ErrorContext as _, Result};
 
 pub(crate) fn register(commands: &mut Commands) {
     commands
@@ -71,8 +71,6 @@ impl Make {
                 .open(&file)?
                 .write_all(stub.contents().as_bytes())
         };
-        use crate::ErrorContext as _;
-
         write().with_context(|| format!("failed to write `{path}`"))?;
         console.success(format!("Migration created at `{path}`."));
         Ok(())
@@ -123,9 +121,9 @@ impl Stub {
         };
 
         format!(
-            "use laravel::db::AnyTransaction;
+            "use laravel::db::Transaction;
 
-pub async fn migrate({parameter}: &mut AnyTransaction<'_>) -> laravel::Result<()> {{
+pub async fn migrate({parameter}: &mut Transaction<'_>) -> laravel::Result<()> {{
 {body}
 }}
 "
@@ -208,7 +206,7 @@ impl MigrateOptions {
         console: &mut Console,
     ) -> Result<u8> {
         let seeder = self.seed.seeder(seeders)?;
-        if !confirmed(self.force, console).await? {
+        if !console.confirm_to_proceed(self.force).await? {
             return Ok(1);
         }
 
@@ -319,7 +317,7 @@ impl Status {
                 (name, (String::new(), status))
             })
             .collect();
-        // With a schema dump, a recorded migration without a file is one the dump squashed.
+        // With a schema dump, a recorded migration without a file is one the dump squashed...
         let mut squashed = 0;
         for ran in &ran {
             let status = match rows.contains_key(ran.name.as_str()) {
@@ -355,8 +353,8 @@ impl Status {
             }),
         );
         if let Some(squashed) = squashed {
-            // A blank line sets the count apart from the listing, which is a deliberate exception
-            // to keeping messages without blank lines around them.
+            // A blank line sets the count apart from the listing, which is a deliberate exception...
+            // to keeping messages without blank lines around them...
             console.blank_stderr_line();
             console.info(squashed);
         }
@@ -405,8 +403,6 @@ impl Dump {
 /// Delete the migrations that `migrations!` compiles from the directory, its top-level `.rs`
 /// files, and keep the directory in Git with a `.gitkeep` file. Returns how many it deleted.
 fn prune(directory: &std::path::Path) -> Result<usize> {
-    use crate::ErrorContext as _;
-
     let failed = || format!("failed to prune `{}`", directory.display());
     let mut pruned = 0;
     if directory.is_dir() {
@@ -510,7 +506,7 @@ fn migrator<'m>(manager: &DatabaseManager, database: Option<&str>, migrations: &
 }
 
 /// The `--database` connection, or the default one.
-fn connection(manager: &DatabaseManager, database: Option<&str>) -> Result<crate::db::AnyConnection> {
+fn connection(manager: &DatabaseManager, database: Option<&str>) -> Result<crate::db::Connection> {
     match database {
         Some(name) => manager.connection(name),
         None => manager.default_connection(),
@@ -528,22 +524,6 @@ pub(in crate::db) async fn on_database<F: Future>(
         Some(name) => manager.using_connection(name, future).await,
         None => future.await,
     }
-}
-
-pub(in crate::db) async fn confirmed(force: bool, console: &mut Console) -> Result<bool> {
-    if force || !crate::config().app.env.is_production() {
-        return Ok(true);
-    }
-
-    console.warn("The application is in production.");
-    let confirmed = console
-        .confirm("Are you sure you want to run this command?")
-        .default(false)
-        .await?;
-    if !confirmed {
-        console.info("Command cancelled.");
-    }
-    Ok(confirmed)
 }
 
 fn count(migrations: usize) -> String {

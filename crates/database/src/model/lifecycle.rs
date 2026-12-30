@@ -2,10 +2,11 @@
 
 use std::fmt;
 
+use futures_util::future::BoxFuture;
+
 use super::{Column, Entries, Model};
 use crate::Result;
 use crate::db::{IntoExpr, Value, Values};
-use futures_util::future::BoxFuture;
 
 /// Code that runs before a model's writes.
 ///

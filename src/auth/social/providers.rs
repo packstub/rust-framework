@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::drivers::{email, string};
+use super::drivers::{email, id, string};
 use super::{CLIENT, Driver, Email, Error, Profile, Tokens};
 use crate::config::Config;
 use crate::http::client::PendingRequest;
@@ -157,11 +157,7 @@ impl Driver for GitHub {
             .await
             .and_then(|profile| profile.json())
             .map_err(|error| Error::Provider(format!("couldn't fetch the GitHub profile: {error}")))?;
-        let id = match profile.get("id") {
-            Some(Value::Number(id)) => id.to_string(),
-            Some(Value::String(id)) => id.clone(),
-            _ => return Err(Error::Provider("GitHub's profile has no `id`".to_owned())),
-        };
+        let id = id(&profile, "id").ok_or_else(|| Error::Provider("GitHub's profile has no `id`".to_owned()))?;
 
         #[derive(Deserialize)]
         struct GitHubEmail {
@@ -169,10 +165,12 @@ impl Driver for GitHub {
             primary: bool,
             verified: bool,
         }
-        let emails: Option<Vec<GitHubEmail>> = match self.get(tokens, "/user/emails").send().await {
-            Ok(emails) => emails.json().ok(),
-            Err(_) => None,
-        };
+        let emails: Option<Vec<GitHubEmail>> = self
+            .get(tokens, "/user/emails")
+            .send()
+            .await
+            .ok()
+            .and_then(|emails| emails.json().ok());
         let email = emails
             .and_then(|emails| emails.into_iter().find(|email| email.primary))
             .map(|email| Email {

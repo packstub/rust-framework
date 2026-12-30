@@ -30,7 +30,7 @@ impl SesTransport {
             .get_or_init(|| async {
                 let mut loader = aws_config::defaults(BehaviorVersion::latest()).http_client(
                     aws_smithy_http_client::Builder::new()
-                        .tls_provider(Provider::Rustls(CryptoMode::Ring))
+                        .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
                         .build_https(),
                 );
                 if let Some(region) = &self.settings.region {
@@ -89,7 +89,6 @@ impl Transport for SesTransport {
             .client()
             .await
             .send_email()
-            .from_email_address(email.from().email())
             .destination(destination)
             .content(EmailContent::builder().raw(raw).build())
             .set_email_tags(Some(tags).filter(|tags| !tags.is_empty()))
@@ -100,7 +99,7 @@ impl Transport for SesTransport {
                 let message = format!("SES didn't send the email: {}", DisplayErrorContext(&error));
                 match error.raw_response().map(|response| response.status().as_u16()) {
                     Some(status) if crate::http::client::is_permanent_status(status) => {
-                        Error::new(500, crate::queue::delivery::Refused(message))
+                        Error::new(500, crate::queue::Refused::new(message))
                     }
                     _ => crate::error::fail(message),
                 }

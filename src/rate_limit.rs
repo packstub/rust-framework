@@ -1,10 +1,11 @@
 //! Rate limits for your own code, such as how many messages a user may send a minute or how many
 //! times someone may guess a password.
 //!
-//! [`attempt`] counts an attempt for a key and returns whether it was within a [`Limit`]. When you
-//! count only some attempts, such as failed logins, [`check`], [`hit`], and [`clear`] do the same
-//! work in separate steps. Counts live in the default cache store. To limit requests to a route,
-//! use the [`Throttle`](crate::http::middleware::Throttle) middleware. To learn more, check out the
+//! [`attempt`] counts an attempt for a key and returns whether it was within a [`Limit`], and
+//! [`clear`] resets the key's count. When you count only some attempts, [`check`] and [`hit`]
+//! inspect and increment the count in separate steps. Counts live in the default cache store. To
+//! limit requests to a route, use the [`Throttle`](crate::http::middleware::Throttle) middleware.
+//! To learn more, check out the
 //! [rate limiting guide](https://github.com/laravel/rust-framework/blob/0.x/docs/rate-limiting.md).
 //!
 //! ```no_run

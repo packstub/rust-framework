@@ -69,8 +69,8 @@ impl std::fmt::Display for TableName {
 
 /// Append one quoted identifier, doubling any quote character inside it, so a name never becomes SQL syntax.
 pub(crate) fn push_quoted(sql: &mut String, driver: Driver, name: &str) {
-    // SQLite reads a double-quoted name it can't resolve as a string literal, so a misspelled
-    // column would match nothing instead of failing. It never reads a backtick-quoted name that way.
+    // SQLite reads a double-quoted name it can't resolve as a string literal, so a misspelled...
+    // column would match nothing instead of failing. It never reads a backtick-quoted name that way...
     let quote = match driver {
         Driver::MySql | Driver::MariaDb | Driver::Sqlite => '`',
         Driver::Postgres => '"',

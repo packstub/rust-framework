@@ -232,22 +232,22 @@ impl Services {
             return Err(missing(type_name::<T>(), scope.map(BuildScope::product)));
         };
 
-        // Work spawned by a factory keeps its context after the build finishes, and a built service can't be part of a cycle...
-        if let Some(service) = slot.built() {
-            return Ok(downcast(&service));
-        }
-
         let service = match &slot.kind {
-            Kind::Instance(service) => Arc::clone(service),
+            Kind::Instance(service) => return Ok(downcast(service)),
             Kind::Transient(factory) => {
                 if let Some(cycle) = scope.and_then(|scope| scope.transient_cycle(&slot.product)) {
-                    return Err(self.depends_on_itself(cycle));
+                    return Err(depends_on_itself(cycle));
                 }
 
                 let scope = BuildScope::new(slot.product.clone(), Lifetime::Transient, scope.cloned());
                 self.construct(&slot, factory, scope).await?
             }
             Kind::Singleton(factory, service) => {
+                // Work spawned by a factory keeps its context, but a built singleton can't be part of a cycle...
+                if let Some(built) = service.get() {
+                    return Ok(downcast(&built));
+                }
+
                 let _waiting = match scope.and_then(BuildScope::shared_owner) {
                     Some(dependent) => Some(self.wait_for(dependent.clone(), slot.product.clone())?),
                     None => None,
@@ -300,7 +300,7 @@ impl Services {
         let mut waiting = self.0.waiting.lock().unwrap_or_else(PoisonError::into_inner);
 
         if let Some(cycle) = dependency_chain(&waiting, &dependency, &dependent) {
-            return Err(self.depends_on_itself(cycle));
+            return Err(depends_on_itself(cycle));
         }
 
         waiting.push((dependent.clone(), dependency.clone()));
@@ -309,18 +309,6 @@ impl Services {
             services: self.clone(),
             edge: (dependent, dependency),
         })
-    }
-
-    fn depends_on_itself(&self, mut cycle: Vec<Product>) -> Error {
-        let first_service = cycle
-            .iter()
-            .position(|product| matches!(product, Product::Service { .. }))
-            .unwrap_or(0);
-        cycle.rotate_left(first_service);
-
-        let names: Vec<&str> = cycle.iter().chain(cycle.first()).map(Product::name).collect();
-
-        crate::error::fail(format!("{} depends on itself: {}", cycle[0], names.join(" → ")))
     }
 
     fn construct(
@@ -343,6 +331,18 @@ impl Services {
                 .map_err(|error| error.context(format!("building `{name}`, registered by {registered_by}, failed")))
         }
     }
+}
+
+fn depends_on_itself(mut cycle: Vec<Product>) -> Error {
+    let first_service = cycle
+        .iter()
+        .position(|product| matches!(product, Product::Service { .. }))
+        .unwrap_or(0);
+    cycle.rotate_left(first_service);
+
+    let names: Vec<&str> = cycle.iter().chain(cycle.first()).map(Product::name).collect();
+
+    crate::error::fail(format!("{} depends on itself: {}", cycle[0], names.join(" → ")))
 }
 
 fn missing(name: &str, dependent: Option<&Product>) -> Error {
@@ -391,8 +391,10 @@ pub(crate) fn wait_for_work(context: &Context, work: &str) -> Result<Option<Wait
 
 impl fmt::Debug for Services {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let slots = self.0.slots.read().unwrap_or_else(PoisonError::into_inner);
-        let mut names: Vec<_> = slots.values().map(|slot| slot.product.name()).collect();
+        let mut names: Vec<_> = {
+            let slots = self.0.slots.read().unwrap_or_else(PoisonError::into_inner);
+            slots.values().map(|slot| slot.product.name().to_owned()).collect()
+        };
         names.sort_unstable();
 
         f.debug_list().entries(names).finish()

@@ -29,6 +29,9 @@ pub struct App {
     /// built outside a request, such as in a queued job, start with this URL.
     #[env(with = url_from_env, default = "http://localhost")]
     pub url: String,
+    /// The base URL for built Vite assets, read from `ASSET_URL`.
+    #[env("ASSET_URL")]
+    pub asset_url: Option<String>,
     /// The encryption key, such as `base64:...`. Run `cargo run -- key:generate` to set it.
     #[env("APP_KEY")]
     pub key: Option<String>,
@@ -39,6 +42,13 @@ pub struct App {
     /// The encryption cipher.
     #[env("APP_CIPHER", default = Cipher::Aes256Cbc)]
     pub cipher: Cipher,
+    /// The language the application speaks, such as `en` or `pt_BR`, unless
+    /// [`lang::set_locale`](crate::lang::set_locale) chooses another for a request.
+    #[env("APP_LOCALE", default = "en")]
+    pub locale: String,
+    /// The language whose translation is used when the current language has none for a text.
+    #[env("APP_FALLBACK_LOCALE", default = "en")]
+    pub fallback_locale: String,
     /// Query parameters, separated by commas, that may be added to or changed on any
     /// [signed URL](crate::url::signed_route) without invalidating it. For example, an email
     /// service might add `utm_source` to every link.
@@ -52,7 +62,9 @@ pub struct App {
     pub base_path: PathBuf,
     /// Whether the application runs on [Laravel Cloud](https://cloud.laravel.com), which sets
     /// `LARAVEL_CLOUD=1`. When it does, the application trusts Laravel Cloud's load balancers as
-    /// proxies, unless the application configures its own trusted proxies.
+    /// proxies, unless the application configures its own trusted proxies. It also trusts every
+    /// host that Laravel Cloud routes to it, unless the application configures its own trusted
+    /// hosts.
     #[env("LARAVEL_CLOUD", default = false)]
     pub laravel_cloud: bool,
 }
@@ -175,9 +187,12 @@ impl fmt::Debug for App {
             .field("env", &self.env)
             .field("debug", &self.debug)
             .field("url", &self.url)
+            .field("asset_url", &self.asset_url)
             .field("key", &self.key.as_ref().map(|_| "[redacted]"))
             .field("previous_keys", &format!("[{} redacted]", self.previous_keys.len()))
             .field("cipher", &self.cipher)
+            .field("locale", &self.locale)
+            .field("fallback_locale", &self.fallback_locale)
             .field("signed_url_ignore", &self.signed_url_ignore)
             .field("base_path", &self.base_path)
             .field("laravel_cloud", &self.laravel_cloud)

@@ -1,6 +1,7 @@
 //! The stores that keep feature values, as JSON text keyed by feature name and scope.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
@@ -235,8 +236,8 @@ impl<S: FeatureStore> ErasedStore for S {
 /// The application's feature store, whichever driver it uses.
 pub struct Store(Box<dyn ErasedStore>);
 
-impl std::fmt::Debug for Store {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Store {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Store").finish_non_exhaustive()
     }
 }
@@ -328,9 +329,20 @@ impl Drivers {
         );
         self
     }
+}
 
-    #[doc(hidden)]
-    pub fn register(mut self, app: &mut Bindings) -> Result<()> {
+/// Framework-only helpers on [`Drivers`].
+pub trait DriversInternals {
+    /// Registers the configured feature store backend.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the configured feature store isn't registered or requires an enabled feature.
+    fn register(self, app: &mut Bindings) -> Result<()>;
+}
+
+impl DriversInternals for Drivers {
+    fn register(mut self, app: &mut Bindings) -> Result<()> {
         let config = &app.config().features;
         let name = match &config.store {
             StoreKind::Memory => "memory",
@@ -378,14 +390,13 @@ impl FeatureStore for MemoryStore {
     }
 
     async fn add(&self, feature: &str, scope: &ScopeKey, value: &str) -> Result<Option<String>> {
-        let mut rows = self.rows();
-        let key = (feature.to_owned(), scope.clone());
-        if let Some(earlier) = rows.get(&key) {
-            return Ok(Some(earlier.clone()));
+        match self.rows().entry((feature.to_owned(), scope.clone())) {
+            Entry::Occupied(earlier) => Ok(Some(earlier.get().clone())),
+            Entry::Vacant(entry) => {
+                entry.insert(value.to_owned());
+                Ok(None)
+            }
         }
-        rows.insert(key, value.to_owned());
-
-        Ok(None)
     }
 
     async fn set(&self, feature: &str, scope: &ScopeKey, value: &str) -> Result<()> {
@@ -434,6 +445,12 @@ impl DatabaseStore {
     fn rows(&self) -> crate::db::Builder {
         crate::db::table(self.table.as_str()).when_some(self.connection.clone(), crate::db::Builder::connection)
     }
+
+    fn row(feature: &str, scope: &ScopeKey, value: &str) -> crate::db::Values {
+        let now = crate::now().timestamp();
+
+        values! { name: feature, scope: scope.as_str(), value: value, created_at: now, updated_at: now }
+    }
 }
 
 #[cfg(feature = "database")]
@@ -456,8 +473,7 @@ impl FeatureStore for DatabaseStore {
     async fn add(&self, feature: &str, scope: &ScopeKey, value: &str) -> Result<Option<String>> {
         // The row that won can be deleted before it's read, so try the insert again, a few times...
         for _ in 0..3 {
-            let now = crate::now().timestamp();
-            let row = values! { name: feature, scope: scope.as_str(), value: value, created_at: now, updated_at: now };
+            let row = Self::row(feature, scope, value);
             if self.rows().insert_or_ignore(row).await? > 0 {
                 return Ok(None);
             }
@@ -480,8 +496,7 @@ impl FeatureStore for DatabaseStore {
     }
 
     async fn set(&self, feature: &str, scope: &ScopeKey, value: &str) -> Result<()> {
-        let now = crate::now().timestamp();
-        let row = values! { name: feature, scope: scope.as_str(), value: value, created_at: now, updated_at: now };
+        let row = Self::row(feature, scope, value);
         self.rows()
             .upsert([row], ["name", "scope"], ["value", "updated_at"])
             .await?;

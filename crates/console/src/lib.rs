@@ -9,4 +9,8 @@ extern crate self as laravel;
 pub mod console;
 
 #[doc(hidden)]
+pub use laravel_cache::cache;
+#[doc(hidden)]
+pub use laravel_cache::rate_limit;
+#[doc(hidden)]
 pub use laravel_core::*;

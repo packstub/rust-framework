@@ -3,12 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use futures_util::{SinkExt, StreamExt};
+use laravel_facade::http::{self, Middleware, MiddlewareGroup, Next};
 use md5::{Digest, Md5};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -18,7 +20,7 @@ use tower::ServiceExt;
 
 use super::app::App;
 use super::connection::Writers;
-use super::{Log, Shared, router};
+use super::{Front, Log, Shared, router};
 use crate::config::reverb::{App as Settings, Reverb};
 use crate::crypt::hmac;
 
@@ -60,6 +62,11 @@ struct Server {
 
 impl Server {
     async fn start(configure: impl FnOnce(&mut Settings)) -> Self {
+        Self::behind(Front::default(), configure).await
+    }
+
+    /// A server with `front` in front of its routes.
+    async fn behind(front: Front, configure: impl FnOnce(&mut Settings)) -> Self {
         let mut settings = Settings::new("app", "key", SECRET);
         configure(&mut settings);
         let reverb = Reverb {
@@ -71,7 +78,7 @@ impl Server {
             shutdown: tokio::sync::watch::Sender::new(false),
             writers: Arc::new(Writers::new(1, 0)),
         });
-        let router = router(shared, &reverb);
+        let router = router(shared, &reverb, &front);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(axum::serve(listener, router.clone()).into_future());
@@ -413,7 +420,7 @@ async fn members_churning_on_a_channel_keep_one_consistent_member_list() {
             }
             browser.send(subscribe).await;
 
-            // The member list this subscription received, then each join and leave after it, must
+            // The member list this subscription received, then each join and leave after it, must...
             // add up without a member arriving twice or leaving without having arrived...
             let mut subscriptions = 0;
             let mut members: std::collections::BTreeSet<u64> = loop {
@@ -461,7 +468,7 @@ async fn members_churning_on_a_channel_keep_one_consistent_member_list() {
         .await;
     assert_eq!(users["users"].as_array().unwrap().len(), 8);
 
-    // Every member is subscribed to the channel the application publishes to, rather than to one
+    // Every member is subscribed to the channel the application publishes to, rather than to one...
     // the server forgot as it emptied...
     let (status, _) = server
         .publish(json!({ "name": "Ping", "channel": "presence-churn", "data": "{}" }))
@@ -475,7 +482,7 @@ async fn members_churning_on_a_channel_keep_one_consistent_member_list() {
 #[tokio::test]
 async fn a_connection_that_stops_reading_doesnt_hold_up_the_others() {
     let server = Server::start(|_| {}).await;
-    // The stalled browser's socket takes only a few kilobytes, so the server's writes to it soon
+    // The stalled browser's socket takes only a few kilobytes, so the server's writes to it soon...
     // have to wait...
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(4096).unwrap();
@@ -520,9 +527,18 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(
-        async move { super::serve(listener, &settings, Some(tls), Log::default(), std::future::pending()).await },
-    );
+    // The middleware reads the client's address over TLS too...
+    tokio::spawn(async move {
+        super::serve(
+            listener,
+            &settings,
+            &front(EnsureLocal),
+            Some(tls),
+            Log::default(),
+            std::future::pending(),
+        )
+        .await
+    });
 
     let mut roots = rustls::RootCertStore::empty();
     roots
@@ -555,5 +571,120 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
         tokio_tungstenite::client_async(url, TcpStream::connect(address).await.unwrap())
             .await
             .is_err()
+    );
+}
+
+/// What `reverb:start` puts in front of its routes for `middleware`, as the application builds it.
+fn front(middleware: impl Middleware) -> Front {
+    let group = MiddlewareGroup::new().with(middleware);
+
+    Front::new(move |router| group.apply_to_router(router))
+}
+
+struct Refuse;
+
+impl Middleware for Refuse {
+    async fn handle(&self, _request: http::Request, _next: Next) -> crate::Result<http::Response> {
+        Err(crate::abort(403))
+    }
+}
+
+#[tokio::test]
+async fn middleware_may_refuse_the_upgrade_and_the_api() {
+    let server = Server::behind(front(Refuse), |_| {}).await;
+
+    let refused = tokio_tungstenite::connect_async(format!("ws://{}/app/key?protocol=7", server.address)).await;
+    let Err(tokio_tungstenite::tungstenite::Error::Http(response)) = refused else {
+        panic!("expected the upgrade to be refused, got {refused:?}");
+    };
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let (status, _) = server
+        .publish(json!({ "name": "OrderShipped", "channel": "orders", "data": "{}" }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let response = server
+        .router
+        .clone()
+        .oneshot(Request::get("/up").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+/// Counts the requests it passes on.
+struct Count(Arc<AtomicUsize>);
+
+impl Middleware for Count {
+    async fn handle(&self, request: http::Request, next: Next) -> crate::Result<http::Response> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+
+        Ok(next.run(request).await)
+    }
+}
+
+#[tokio::test]
+async fn middleware_that_passes_requests_on_lets_browsers_connect_and_receive_events() {
+    let passed = Arc::new(AtomicUsize::new(0));
+    let server = Server::behind(front(Count(Arc::clone(&passed))), |_| {}).await;
+    let mut browser = server.browser().await;
+    browser.subscribe("orders", None).await;
+
+    let (status, _) = server
+        .publish(json!({ "name": "OrderShipped", "channel": "orders", "data": "{\"id\":1}" }))
+        .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        browser.receive().await,
+        json!({ "event": "OrderShipped", "channel": "orders", "data": { "id": 1 } })
+    );
+    // The upgrade and the publish, but none of the messages on the open connection...
+    assert_eq!(passed.load(Ordering::Relaxed), 2);
+}
+
+/// Refuses requests from other machines.
+struct EnsureLocal;
+
+impl Middleware for EnsureLocal {
+    async fn handle(&self, request: http::Request, next: Next) -> crate::Result<http::Response> {
+        crate::abort_unless(request.ip().is_loopback(), 403)?;
+
+        Ok(next.run(request).await)
+    }
+}
+
+#[tokio::test]
+async fn middleware_reads_the_clients_address() {
+    let settings = Reverb {
+        apps: vec![Settings::new("app", "key", SECRET)],
+        path: "reverb".into(),
+        ..Reverb::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        super::serve(
+            listener,
+            &settings,
+            &front(EnsureLocal),
+            None,
+            Log::default(),
+            std::future::pending(),
+        )
+        .await
+    });
+
+    let url = format!("ws://{address}/reverb/app/key?protocol=7");
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let established = socket.next().await.unwrap().unwrap();
+
+    assert!(
+        established
+            .to_text()
+            .unwrap()
+            .starts_with(r#"{"event":"pusher:connection_established""#),
+        "{established}"
     );
 }

@@ -4,7 +4,7 @@ use laravel::auth::{Access, Auth, Authenticatable, Authenticated, Authorizable, 
 use laravel::hash::PasswordHash;
 use laravel::routing::{Bound, RouteModel};
 use laravel::testing::prelude::*;
-use laravel::validation::{Valid, Validate};
+use laravel::validation::{Rule, Rules, Valid, Validate};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -134,14 +134,22 @@ struct UpdatePost {
 }
 
 #[derive(Deserialize, Validate)]
-#[validate(authorize(PostPolicy::move_to, route("post"), route("category")))]
+#[validate(authorize(PostPolicy::move_to, route, route("destination")))]
 struct MovePost {}
 
 #[derive(Deserialize, Validate)]
-#[validate(authenticated)]
+#[validate(authenticated, rules = Self::rules)]
 struct UpdateName {
     #[validate(required)]
     name: String,
+}
+
+impl UpdateName {
+    async fn rules(&self, request: &Request, rules: Rules) -> laravel::Result<Rules> {
+        let user = request.user::<User>().await?.expect("authorized before rules");
+
+        Ok(rules.field("name", [Rule::max_length(if user.is_admin { 50 } else { 10 })]))
+    }
 }
 
 async fn show(auth: Auth<User>, Bound(post): Bound<Post>) -> laravel::Result<String> {
@@ -183,8 +191,23 @@ fn app() -> Application {
                 route.get("/posts/{post}", show);
                 route.put("/posts/{post}", update);
                 route.delete("/posts/{post}", destroy);
-                route.put("/posts/{post}/categories/{category}", move_post);
+                route.put("/posts/{post}/categories/{destination}", move_post);
                 route.put("/name", update_name);
+                route.scope_bindings().group(|route| {
+                    route.get("/users/{user}/posts/{post}", |Bound(post): Bound<Post>| async move {
+                        format!("Post {}", post.id)
+                    });
+                    route
+                        .get(
+                            "/unscoped/users/{user}/posts/{post}",
+                            |Bound(post): Bound<Post>| async move { format!("Post {}", post.id) },
+                        )
+                        .without_scoped_bindings();
+                });
+                route.get(
+                    "/users/{user}/slug-posts/{post:slug}",
+                    |Bound(post): Bound<Post>| async move { format!("Post {}", post.id) },
+                );
             });
         })
         .create()
@@ -300,6 +323,11 @@ async fn authenticated_form_types_reject_guests_before_validating() {
         .assert_invalid(&["name"]);
     app.put("/name")
         .acting_as(&user(2))
+        .json(json!({ "name": "Taylor Otwell" }))
+        .await
+        .assert_invalid_messages(&[("name", "10 characters")]);
+    app.put("/name")
+        .acting_as(&user(2))
         .json(json!({ "name": "Taylor" }))
         .await
         .assert_ok()
@@ -363,4 +391,28 @@ async fn types_other_than_users_check_their_own_policies() {
         ProjectPolicy::create(&unlimited),
         "`before` runs when the method is called directly"
     );
+}
+
+#[tokio::test]
+async fn hand_written_route_models_reject_scoped_bindings_with_500() {
+    let app = app();
+
+    let scoped = app.get("/users/2/posts/1").await;
+    scoped.assert_internal_server_error();
+    let message = scoped.error().unwrap().to_string();
+    assert!(
+        message.contains("can't scope `{post}` to `{user}`: only a `#[model]` supports scoped bindings"),
+        "{message}"
+    );
+    assert!(message.contains("without_scoped_bindings()"), "{message}");
+
+    app.get("/unscoped/users/2/posts/1")
+        .await
+        .assert_ok()
+        .assert_see("Post 1");
+
+    let custom_field = app.get("/users/1/slug-posts/hello").await;
+    custom_field.assert_internal_server_error();
+    let message = custom_field.error().unwrap().to_string();
+    assert!(message.contains("by `slug`"), "{message}");
 }

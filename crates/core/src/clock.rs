@@ -74,6 +74,16 @@ impl Clock {
         }
     }
 
+    /// Move the time forward by `amount`, and stop it there.
+    #[track_caller]
+    pub fn travel(&self, amount: impl Into<ZonedDateTimeArithmetic>) {
+        let Ok(time) = utc(self.now()).checked_add(amount) else {
+            panic!("tests can only travel to times between 1970 and 2554");
+        };
+
+        self.stop_at(Some(time.timestamp()));
+    }
+
     #[track_caller]
     pub fn stop_at(&self, time: Option<Timestamp>) {
         let stored = match time {

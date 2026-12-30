@@ -15,10 +15,11 @@ pub(super) fn simple(status: StatusCode, message: &str) -> String {
     let reason = crate::error::reason(status);
 
     format!(
-        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{code} {reason}</title><style>body{{margin:0}}{STYLE}</style></head><body><div class="laravel-error"><div class="center"><strong>{code}</strong><span>{shown}</span></div></div></body></html>"#,
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{code} {reason}</title><style{nonce}>body{{margin:0}}{STYLE}</style></head><body><div class="laravel-error"><div class="center"><strong>{code}</strong><span>{shown}</span></div></div></body></html>"#,
         code = status.as_u16(),
         reason = escape(reason),
         shown = escape(message),
+        nonce = nonce_attribute(),
     )
 }
 
@@ -42,7 +43,16 @@ pub(super) fn debug(error: &Error, status: StatusCode, request: &Request) -> Str
         url = escape(&request.full_url()),
         diagnostics = diagnostics(error, &crate::config().app.base_path),
         context = request_context(request),
+        nonce = nonce_attribute(),
     )
+}
+
+/// The request's Content Security Policy nonce as an attribute for the page's inline tags, so a
+/// strict policy doesn't block them.
+fn nonce_attribute() -> String {
+    crate::view::current_csp_nonce()
+        .map(|nonce| format!(r#" nonce="{}""#, escape(&nonce)))
+        .unwrap_or_default()
 }
 
 fn diagnostics(error: &Error, base_path: &Path) -> String {
@@ -54,7 +64,7 @@ fn diagnostics(error: &Error, base_path: &Path) -> String {
         .flatten()
         .map(|(path, line, source)| ("Application frame", path.display().to_string(), line, Some(source)))
         .or_else(|| {
-            let (file, line) = super::origin(error)?;
+            let (file, line, _) = error.origin()?;
             let title = if error.is::<Panic>() {
                 "Panic location"
             } else {
@@ -128,23 +138,12 @@ fn request_context(request: &Request) -> String {
 /// The first frame of the backtrace in the application's own code, with the file's source.
 fn application_frame(error: &Error, base_path: &Path) -> Option<(PathBuf, u32, String)> {
     let base = base_path.canonicalize().ok()?;
-    // The framework's own crates are in `src` and `crates` when it's a path dependency inside the application...
-    let framework: Vec<PathBuf> = ["src", "crates"]
-        .iter()
-        .filter_map(|directory| {
-            // This crate is `crates/http` of the framework's repository.
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join(directory)
-                .canonicalize()
-                .ok()
-        })
-        .collect();
-    let mut trace = error.trace()?.as_ref().clone();
-    trace.resolve();
 
-    for symbol in trace.frames().iter().flat_map(backtrace::BacktraceFrame::symbols) {
-        let (Some(file), Some(line)) = (symbol.filename(), symbol.lineno()) else {
+    for frame in error.captured_frames()? {
+        if !frame.in_app {
+            continue;
+        }
+        let (Some(file), Some(line)) = (frame.file.as_deref(), frame.line) else {
             continue;
         };
         let Ok(path) = base.join(file).canonicalize() else {
@@ -153,10 +152,7 @@ fn application_frame(error: &Error, base_path: &Path) -> Option<(PathBuf, u32, S
         let Ok(relative) = path.strip_prefix(&base) else {
             continue;
         };
-        if relative.starts_with("vendor")
-            || relative.starts_with("target")
-            || framework.iter().any(|framework| path.starts_with(framework))
-        {
+        if relative.starts_with("vendor") || relative.starts_with("target") {
             continue;
         }
         if let Some(source) = read(&path).filter(|source| line > 0 && line as usize <= source.lines().count()) {

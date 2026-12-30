@@ -14,4 +14,4 @@ mod moment;
 
 pub use self::dates::{Dates, today};
 pub use self::exact::ExactDuration;
-pub use self::moment::Moment;
+pub use self::moment::{Moment, MomentInternals};

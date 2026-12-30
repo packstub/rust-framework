@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use laravel::Application;
 use laravel::config::Env;
@@ -313,6 +313,58 @@ async fn timeout_returns_the_output_in_time_and_a_504_after_the_limit() {
 }
 
 #[tokio::test]
+async fn faked_sleeps_return_at_once_and_record_their_durations() {
+    let other = app().create();
+    let app = app().create();
+    let started = Instant::now();
+
+    app.scope(async || {
+        let sleeps = task::fake_sleep();
+
+        task::sleep(1.hour()).await;
+        app.scope(async || task::sleep(500.milliseconds()).await).await;
+        assert_eq!(sleeps.slept(), [1.hour(), 500.milliseconds()]);
+
+        let work = task::spawn(async {});
+        while !work.is_finished() {
+            task::sleep(1.minute()).await;
+        }
+
+        let recorded = sleeps.slept();
+        other.scope(async || task::sleep(20.milliseconds()).await).await;
+        assert_eq!(sleeps.slept(), recorded);
+
+        drop(sleeps);
+        task::sleep(20.milliseconds()).await;
+    })
+    .await;
+
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(40), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(60), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn faked_sleeps_move_the_clock_only_when_asked() {
+    let app = app().create();
+    app.freeze_time();
+
+    app.scope(async || {
+        let started = laravel::now();
+
+        let sleeps = task::fake_sleep();
+        task::sleep(1.hour()).await;
+        assert_eq!(laravel::now(), started);
+
+        let _sleeps = sleeps.and_travel();
+        task::sleep(1.hour()).await;
+        task::sleep(5.minutes()).await;
+        assert_eq!(laravel::now(), started.checked_add(65.minutes()).unwrap());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn map_limits_concurrency_preserves_order_and_avoids_head_of_line_blocking() {
     let running = AtomicUsize::new(0);
     let peak = AtomicUsize::new(0);
@@ -323,8 +375,8 @@ async fn map_limits_concurrency_preserves_order_and_avoids_head_of_line_blocking
         let now = running.fetch_add(1, Ordering::SeqCst) + 1;
         peak.fetch_max(now, Ordering::SeqCst);
 
-        // Page 1 blocks until pages 2..=7 have all finished through the remaining 2 slots,
-        // proving there is no head-of-line blocking and results still return in input order.
+        // Page 1 blocks until pages 2..=7 have all finished through the remaining 2 slots...
+        // proving there is no head-of-line blocking and results still return in input order...
         if page == 1 {
             gate.notified().await;
         } else {

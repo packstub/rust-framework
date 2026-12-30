@@ -1,13 +1,14 @@
 //! Typed columns, such as `User::email` as a `Column<User, String>`.
 
+use std::borrow::Borrow;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 use super::Model;
 use crate::db::{
-    Builder, Condition, Decode, Direction, Expr, InOrderOfColumn, IntoColumn, IntoExpr, Json, JsonElement, Order,
-    OrderColumn, Selection, Value, Vector, col,
+    Builder, Condition, Decode, Direction, Expr, InOrderOfColumn, IntoColumn, IntoExpr, IntoVector, Json, JsonElement,
+    Order, OrderColumn, Selection, Value, Vector, borrowed_exprs, col,
 };
 use crate::time::{Timestamp, ZonedDateTime, civil};
 
@@ -169,6 +170,20 @@ impl<M, T> Column<M, T> {
             Some(typed) => condition.typed(Arc::new(typed)),
             None => condition,
         }
+    }
+
+    /// Matches the supplied value with [`eq`](Self::eq), or skips the filter for `None`.
+    ///
+    /// ```
+    /// # use laravel::model::model;
+    /// # #[model] pub struct Post { pub id: i64, pub published: bool }
+    /// let posts = Post::query().filter(Post::published.eq_if_some(Some(false)));
+    /// ```
+    pub fn eq_if_some(self, value: Option<impl ComparableTo<T>>) -> Option<Condition>
+    where
+        T: Send + Sync + 'static,
+    {
+        value.map(|value| self.eq(value))
     }
 
     /// Matches rows where the column doesn't equal `value`.
@@ -433,6 +448,18 @@ impl<M, T: __Text> Column<M, T> {
     pub fn contains(self, text: impl AsRef<str>) -> Condition {
         self.expr().like_text("%", text.as_ref(), "%")
     }
+
+    /// Matches literal text with [`contains`](Self::contains) when supplied, or skips the filter for `None`.
+    ///
+    /// ```
+    /// # use laravel::model::model;
+    /// # #[model] pub struct Post { pub id: i64, pub title: String }
+    /// let search = Some(String::from("100%"));
+    /// let posts = Post::query().filter(Post::title.contains_if_some(&search));
+    /// ```
+    pub fn contains_if_some<S: AsRef<str>>(self, text: impl Borrow<Option<S>>) -> Option<Condition> {
+        self.expr().contains_if_some(text)
+    }
 }
 
 /// A column type that has a calendar date (`date`, `year`, `month`, and `day`).
@@ -536,7 +563,7 @@ impl<M, T: __Vector> Column<M, T> {
     /// Returns the cosine distance between this vector column and `embedding`, as
     /// [`Expr::cosine_distance`].
     #[must_use]
-    pub fn cosine_distance(self, embedding: &[f32]) -> Expr {
+    pub fn cosine_distance(self, embedding: impl IntoVector) -> Expr {
         self.expr().cosine_distance(embedding)
     }
 }
@@ -546,6 +573,8 @@ impl<M, T> IntoExpr for Column<M, T> {
         self.expr()
     }
 }
+
+borrowed_exprs!([M, T] Column<M, T>);
 
 impl<M, T> IntoColumn for Column<M, T> {
     fn into_column(self) -> Expr {
@@ -618,8 +647,8 @@ pub trait ComparableTo<T>: IntoExpr {
     }
 }
 
-// `Decode` holds for every column type and not for `Builder`, which lets a subquery compare with
-// every column.
+// `Decode` holds for every column type and not for `Builder`, which lets a subquery compare...
+// with every column...
 impl<T: IntoExpr + Clone + Decode> ComparableTo<T> for T {
     fn __typed(&self) -> Option<T> {
         Some(self.clone())

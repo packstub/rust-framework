@@ -62,7 +62,7 @@
 //! | `sqs` | The `sqs` and `cloud` queue drivers |
 //! | `ses` | The `ses` mail transport |
 //! | `opentelemetry` | Trace export over OTLP, configured by the `OTEL_*` variables |
-//! | `reverb` | The `reverb:start` command, which runs a Reverb server for local development |
+//! | `reverb` | The `reverb:start` command, which runs a Reverb server for local development, configured in `laravel::reverb` |
 //! | `search` | Full-text search over models, in `laravel::search`. It needs a database driver feature too |
 //!
 //! Enabling `database` without a driver feature is a compile error, so enable a driver feature
@@ -72,16 +72,8 @@
 
 extern crate self as laravel;
 
-#[cfg(all(
-    feature = "database",
-    not(any(
-        feature = "database-sqlite",
-        feature = "database-postgres",
-        feature = "database-mysql"
-    ))
-))]
-compile_error!("enable a database driver feature: `database-sqlite`, `database-postgres` or `database-mysql`");
-
+#[cfg(feature = "ai")]
+pub mod ai;
 pub mod auth;
 pub mod broadcast;
 pub mod cache;
@@ -103,6 +95,7 @@ pub mod head;
 pub mod http;
 #[cfg(feature = "inertia")]
 pub mod inertia;
+pub mod lang;
 pub mod lottery;
 pub mod mail;
 #[cfg(feature = "database")]
@@ -116,6 +109,8 @@ pub mod queue;
 pub mod rate_limit;
 #[cfg(feature = "redis")]
 pub mod redis;
+#[cfg(feature = "reverb")]
+pub mod reverb;
 pub mod routing;
 pub mod schedule;
 #[cfg(feature = "search")]
@@ -148,7 +143,7 @@ pub(crate) use laravel_core::*;
 pub use crate::config::config;
 #[doc(inline)]
 pub use laravel_core::{
-    Error, ErrorContext, OrAbort, Result, abort, abort_if, abort_unless, abort_with, now, once, once_for, report,
+    Enum, Error, ErrorContext, OrAbort, Result, abort, abort_if, abort_unless, abort_with, now, once, once_for, report,
     resolve,
 };
 #[cfg(feature = "database")]
@@ -275,6 +270,20 @@ pub use laravel_rust_queue_macros::notification;
 /// its Serde name, so `rename`, `rename_all`, and `alias` apply. Validation rules such as `one_of`
 /// and `distinct` compare a variant by its Serde name, whichever alias the request sent. With the
 /// `database` feature, the enum also binds in queries and decodes from a text column.
+///
+/// Variants convert to [`validation::RuleValue`] by their Serde name. You can pass one variant
+/// or an array of alternatives to a conditional rule. The [`Enum`](trait@Enum) trait lists every
+/// variant in declaration order:
+///
+/// ```
+/// use laravel::prelude::*;
+///
+/// #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, laravel::Enum)]
+/// enum Status { Pending, OnHold }
+///
+/// assert_eq!(Status::VARIANTS, [Status::Pending, Status::OnHold]);
+/// let rule = laravel::validation::Rule::required_if("status", [Status::Pending, Status::OnHold]);
+/// ```
 ///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {

@@ -2,7 +2,7 @@
 //! fusion of a text ranking with a semantic one.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use super::engine::Hits;
 use super::index::Index;
 use crate::Result;
 use crate::context::{Context, Internals as _};
-use crate::db::Vector;
+use crate::db::{TextEmbedder, Vector};
 use crate::error::ErrorContext as _;
 
 /// How many texts Laravel passes the embedder at once.
@@ -32,9 +32,11 @@ const RANK_CONSTANT: f64 = 60.0;
 
 type Embed = dyn Fn(Vec<String>) -> BoxFuture<'static, Result<Vec<Vector>>> + Send + Sync;
 
-/// The application's embedder, which `app.search().embed_with(..)` registers.
 #[derive(Clone)]
-pub(crate) struct Embedder(Arc<Embed>);
+pub(crate) enum Embedder {
+    Custom(Arc<Embed>),
+    Ai(TextEmbedder),
+}
 
 impl fmt::Debug for Embedder {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -48,39 +50,47 @@ impl Embedder {
         F: Fn(Vec<String>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<Vector>>> + Send + 'static,
     {
-        Self(Arc::new(move |texts| Box::pin(embed(texts))))
+        Self::Custom(Arc::new(move |texts| Box::pin(embed(texts))))
     }
 
-    /// The current application's embedder.
-    pub(crate) fn current() -> Option<Self> {
-        Context::current()?.part::<super::Engines>().embedder()
+    fn current() -> Option<Self> {
+        let context = Context::current()?;
+        context
+            .part::<super::Engines>()
+            .embedder()
+            .or_else(|| context.try_part::<TextEmbedder>().cloned().map(Self::Ai))
     }
 }
 
 /// The error of a search or a sync of `model`, as `what` describes, that needs embeddings when
 /// the application has no embedder.
-pub(crate) fn no_embedder(what: &str, model: &str) -> crate::Error {
+fn no_embedder(what: &str, model: &str) -> crate::Error {
     crate::error::fail(format!(
-        "a {what} of `{model}` needs embeddings, and the application has no embedder; register one with \
-         `app.search().embed_with(..)` that calls your embedding provider"
+        "a {what} of `{model}` needs embeddings, and the application has no embedder; enable the `ai` feature on \
+         `laravel-rust` or register one with `app.search().embed_with(..)`"
     ))
 }
 
-/// The embeddings of `texts` from the application's embedder, at most [`BATCH`] at a time, after
-/// checking that there's one for each text with the dimensions that `index`'s model declares.
-pub(crate) async fn embed(index: &Index, model: &str, what: &str, texts: Vec<String>) -> Result<Vec<Vector>> {
-    let Some(embedder) = Embedder::current() else {
-        return Err(no_embedder(what, model));
-    };
-    let Some(dimensions) = index.dimensions else {
-        return Err(no_embedding_field(what, model));
-    };
+/// The embeddings of `texts` from the application's embedder (or the AI SDK's default embedder
+/// when the `ai` feature is enabled), at most [`BATCH`] at a time, after checking that there's
+/// one for each text with the dimensions that `index`'s model declares.
+pub(crate) async fn embed(index: &Index, what: &str, texts: Vec<String>, for_query: bool) -> Result<Vec<Vector>> {
+    let model = index.model;
+    let embedder = Embedder::current().ok_or_else(|| no_embedder(what, model))?;
+    let dimensions = index.dimensions.ok_or_else(|| no_embedding_field(what, model))?;
+
     let mut all = Vec::with_capacity(texts.len());
     for batch in texts.chunks(BATCH) {
         let count = batch.len();
-        let vectors = (embedder.0)(batch.to_vec())
-            .await
-            .with_context(|| format!("embedding {count} texts for `{model}`"))?;
+        let vectors = match &embedder {
+            Embedder::Custom(embed) => embed(batch.to_vec()).await,
+            Embedder::Ai(ai) => ai
+                .embed(batch.to_vec(), Some(dimensions), for_query)
+                .await
+                .map(|vectors| vectors.into_iter().map(Vector::from).collect()),
+        }
+        .with_context(|| format!("embedding {count} texts for `{model}`"))?;
+
         if vectors.len() != count {
             return Err(crate::error::fail(format!(
                 "the embedder returned {} embeddings for {count} texts of `{model}`; return one embedding for each \
@@ -120,10 +130,9 @@ pub(crate) fn no_embedding_field(what: &str, model: &str) -> crate::Error {
 /// [`FUSED`] keys, and a key that repeats within one ranking counts once. The fused list holds at
 /// most [`FUSED`] keys, so a window past them is empty and still reports the total.
 pub(crate) fn fuse(rankings: &[(&[Json], f64)], offset: u64, limit: Option<u64>) -> Hits {
-    let mut scores: HashMap<String, f64> = HashMap::new();
-    let mut keys: Vec<(String, Json)> = Vec::new();
+    let mut scored: HashMap<String, (Json, f64)> = HashMap::new();
     for (ranking, weight) in rankings {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut rank = 0.0;
         for key in ranking.iter().take(FUSED) {
             let text = key.to_string();
@@ -131,15 +140,13 @@ pub(crate) fn fuse(rankings: &[(&[Json], f64)], offset: u64, limit: Option<u64>)
                 continue;
             }
             rank += 1.0;
-            if !scores.contains_key(&text) {
-                keys.push((text.clone(), key.clone()));
-            }
-            *scores.entry(text).or_default() += weight / (RANK_CONSTANT + rank);
+            scored.entry(text).or_insert_with(|| (key.clone(), 0.0)).1 += weight / (RANK_CONSTANT + rank);
         }
     }
-    keys.sort_by(|(a_text, a), (b_text, b)| {
-        scores[b_text]
-            .partial_cmp(&scores[a_text])
+    let mut keys: Vec<(Json, f64)> = scored.into_values().collect();
+    keys.sort_by(|(a, a_score), (b, b_score)| {
+        b_score
+            .partial_cmp(a_score)
             .unwrap_or(Ordering::Equal)
             .then_with(|| compare_keys(b, a))
     });
@@ -149,7 +156,7 @@ pub(crate) fn fuse(rankings: &[(&[Json], f64)], offset: u64, limit: Option<u64>)
     let limit = limit.map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
 
     Hits::new(
-        keys.into_iter().skip(offset).take(limit).map(|(_, key)| key).collect(),
+        keys.into_iter().skip(offset).take(limit).map(|(key, _)| key).collect(),
         total,
     )
 }

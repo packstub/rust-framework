@@ -34,8 +34,8 @@ use crate::foundation::telemetry::MAIL_TARGET;
 ///
 /// The email arrives rendered and checked, and Laravel has already read its storage and local
 /// attachments. Laravel wraps each call in a `mail.send` span, so a transport needs no tracing of
-/// its own. If an error carries an HTTP client response with a 4xx status other than 408, 409, or
-/// 429, a queued email fails without another attempt.
+/// its own. If an error carries a [`Refused`](crate::queue::Refused), or an HTTP client response
+/// with a 4xx status other than 408, 409, or 429, a queued email fails without another attempt.
 pub trait Transport: Send + Sync + 'static {
     /// Send the email and report the provider's message ID, if the provider returns one.
     ///
@@ -73,7 +73,7 @@ impl std::fmt::Debug for Mailer {
 }
 
 impl Mailer {
-    /// Read the email's storage and local attachments, then send it...
+    /// Read the email's storage and local attachments, then send it.
     pub(super) async fn deliver(&self, mut email: Email) -> Result<SentMessage> {
         let span = self.span(&email);
         let sent = async {
@@ -102,7 +102,7 @@ impl Mailer {
         sent
     }
 
-    /// Send an email whose attachments are already read, as a failover mailer does...
+    /// Send an email whose attachments are already read, as a failover mailer does.
     pub(super) async fn send(&self, email: &Email) -> Result<SentMessage> {
         let span = self.span(email);
         let sent = self.transport.send(email).instrument(span.clone()).await;
@@ -116,6 +116,8 @@ impl Mailer {
             target: MAIL_TARGET,
             "mail",
             otel.name = "mail.send",
+            sentry.name = "mail.send",
+            sentry.op = "mail.send",
             otel.kind = "client",
             otel.status_code = tracing::field::Empty,
             mail.mailer = %self.name,
@@ -180,7 +182,7 @@ impl Transport for SesUnavailable {
     async fn send(&self, _: &Email) -> Result<SentMessage> {
         Err(crate::Error::new(
             500,
-            crate::queue::delivery::Refused(format!("mailer `{}` needs the `ses` feature", self.0)),
+            crate::queue::Refused::new(format!("mailer `{}` needs the `ses` feature", self.0)),
         ))
     }
 }

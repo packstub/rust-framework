@@ -2,9 +2,9 @@
 //! and order a search on an engine that isn't SQL. `laravel` doesn't export these traits.
 
 use super::expr::{ConditionKind, ExprKind, List, Operator};
-use super::{Builder, Condition, Direction, Expr, Order};
+use super::{Builder, Condition, Direction, Expr, Order, Values};
 use crate::Result;
-use crate::db::{Driver, Value};
+use crate::db::{Driver, FromRow, Value};
 
 /// A condition on one column, such as `Post::published.eq(true)`.
 #[derive(Debug, Clone)]
@@ -68,34 +68,40 @@ pub trait BuilderInternals {
     ///
     /// Fails when the connection isn't configured.
     fn driver(&self) -> Result<Driver>;
+
+    /// Update matching rows and return the first updated row as `T`, or `None` when no row
+    /// matched. Only PostgreSQL and SQLite support `UPDATE ... RETURNING`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the driver doesn't support `UPDATE ... RETURNING`, when the query fails, or when
+    /// the returned row doesn't map into `T`.
+    fn update_returning_first<T: FromRow>(&self, values: Values) -> impl Future<Output = Result<Option<T>>> + Send;
+
+    /// The same query as an untyped row query, dropping model eager loads so a subsystem can
+    /// project columns for a subquery.
+    fn untyped(&self) -> Builder;
 }
 
 impl ConditionInternals for Condition {
     fn column_test(&self) -> Option<ColumnTest<'_>> {
-        let (column, test) = match &self.0 {
-            ConditionKind::Typed(condition, _) => return condition.column_test(),
-            ConditionKind::Compare(column, operator, Expr(ExprKind::Value(value))) => {
+        let (condition, negated) = match &self.0 {
+            ConditionKind::Not(condition) => (&**condition, true),
+            _ => (self, false),
+        };
+        let (column, test) = match &condition.0 {
+            ConditionKind::Typed(condition, _) if !negated => return condition.column_test(),
+            ConditionKind::Compare(column, operator, Expr(ExprKind::Value(value))) if !negated => {
                 (column, Test::Compare(*operator, value))
             }
-            ConditionKind::Null(column) => (column, Test::Null { negated: false }),
+            ConditionKind::Null(column) => (column, Test::Null { negated }),
             ConditionKind::In(column, List::Items(items)) => (
                 column,
                 Test::In {
                     values: values(items)?,
-                    negated: false,
+                    negated,
                 },
             ),
-            ConditionKind::Not(condition) => match &condition.0 {
-                ConditionKind::Null(column) => (column, Test::Null { negated: true }),
-                ConditionKind::In(column, List::Items(items)) => (
-                    column,
-                    Test::In {
-                        values: values(items)?,
-                        negated: true,
-                    },
-                ),
-                _ => return None,
-            },
             _ => return None,
         };
         let (qualifiers, column) = named(column)?;
@@ -127,6 +133,15 @@ impl<M> BuilderInternals for Builder<M> {
 
     fn driver(&self) -> Result<Driver> {
         Ok(self.on.connection()?.driver())
+    }
+
+    #[track_caller]
+    fn update_returning_first<T: FromRow>(&self, values: Values) -> impl Future<Output = Result<Option<T>>> + Send {
+        Builder::update_returning_first(self, values)
+    }
+
+    fn untyped(&self) -> Builder {
+        self.retyped::<()>()
     }
 }
 

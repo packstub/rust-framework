@@ -29,7 +29,7 @@ async fn laravel_cloud_buckets_stream_transfer_paginate_and_sign() {
     let root = tempfile::tempdir().unwrap();
     let manager = StorageManager::new(&config, root.path());
     let disk = manager.disk("cloud").unwrap();
-    let prefix = format!("laravel-{}", ulid::Ulid::new().to_string().to_lowercase());
+    let prefix = format!("laravel-{}", ulid::Ulid::generate().to_string().to_lowercase());
     let path = |name: &str| format!("{prefix}/{name}");
 
     assert!(!disk.exists(&path("missing")).await.unwrap());

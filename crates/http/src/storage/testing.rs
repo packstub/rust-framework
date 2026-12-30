@@ -21,6 +21,7 @@ pub struct FakeDisk(pub(super) Disk);
 
 impl Deref for FakeDisk {
     type Target = Disk;
+
     fn deref(&self) -> &Disk {
         &self.0
     }
@@ -40,6 +41,7 @@ impl FakeDisk {
             "expected storage file `{path}` to exist"
         );
     }
+
     /// Asserts that a file is missing.
     ///
     /// # Panics
@@ -53,6 +55,7 @@ impl FakeDisk {
             "expected storage file `{path}` to be missing"
         );
     }
+
     /// Asserts that a file's contents are exactly `expected`. Reads up to 8 MiB.
     ///
     /// # Panics

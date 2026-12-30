@@ -19,6 +19,7 @@ use super::{Field, InputValue, Number, RuleError, ValidationRule};
 /// attributes:
 ///
 /// - `decimal(2, 4)` is [`Rule::decimal_between`].
+/// - `distinct(email)` is `Rule::distinct_by("email")`.
 /// - A bare `url` is `Rule::url(["http", "https"])`, and a bare `uuid` is `Rule::uuid(None)`.
 /// - [`Rule::regex`], [`Rule::not_regex`], and [`Rule::date_format`] return a `Result`, because a
 ///   pattern can be invalid. The attributes check their patterns at compile time.
@@ -42,15 +43,86 @@ pub struct Rule {
     message: Option<String>,
 }
 
+/// A string or enum variant accepted by [`Rule::one_of`] and [`Rule::not_one_of`].
+///
+/// ```
+/// use laravel::validation::Rule;
+///
+/// #[derive(serde::Serialize, serde::Deserialize, laravel::Enum)]
+/// #[serde(rename_all = "snake_case")]
+/// enum Status { Draft, Published, Archived }
+///
+/// let rule = Rule::one_of([Status::Draft, Status::Published]);
+/// ```
+pub trait IntoRuleChoice {
+    /// Returns the text to compare with the submitted value.
+    fn into_rule_choice(self) -> String;
+}
+
+impl IntoRuleChoice for String {
+    fn into_rule_choice(self) -> String {
+        self
+    }
+}
+
+impl IntoRuleChoice for &str {
+    fn into_rule_choice(self) -> String {
+        self.to_owned()
+    }
+}
+
+impl IntoRuleChoice for Cow<'_, str> {
+    fn into_rule_choice(self) -> String {
+        self.into_owned()
+    }
+}
+
+impl<T: Clone + IntoRuleChoice> IntoRuleChoice for &T {
+    fn into_rule_choice(self) -> String {
+        self.clone().into_rule_choice()
+    }
+}
+
 /// A value that conditional and membership rules compare with, such as the `"ship"` in
 /// `Rule::required_if("delivery", "ship")`. Booleans, numbers, strings, JSON values, lists, and
 /// `Option`s convert into it.
 #[derive(Clone, Debug)]
-pub struct RuleValue(InputValue);
+pub struct RuleValue(RuleCondition);
+
+#[derive(Clone, Debug)]
+pub(super) enum RuleCondition {
+    Value(InputValue),
+    Any(Vec<InputValue>),
+}
+
+impl RuleCondition {
+    pub(super) fn matches(&self, actual: &super::decoded::Decoded<'_>) -> bool {
+        match self {
+            Self::Value(value) => actual.matches_condition(value),
+            Self::Any(values) => values.iter().any(|value| actual.matches_condition(value)),
+        }
+    }
+
+    pub(super) fn display(&self) -> String {
+        use super::messages::display_value;
+
+        match self {
+            Self::Value(value) => display_value(value),
+            Self::Any(values) => values.iter().map(display_value).collect::<Vec<_>>().join(", "),
+        }
+    }
+}
 
 impl RuleValue {
+    fn list(values: impl IntoIterator<Item = impl Into<Self>>) -> Self {
+        Self(RuleCondition::Any(values.into_iter().map(Self::into_input).collect()))
+    }
+
     fn into_input(value: impl Into<Self>) -> InputValue {
-        value.into().0
+        match value.into().0 {
+            RuleCondition::Value(value) => value,
+            RuleCondition::Any(values) => InputValue::array(values),
+        }
     }
 }
 
@@ -58,7 +130,7 @@ macro_rules! rule_values {
     ($($type:ty),+ $(,)?) => { $(
         impl From<$type> for RuleValue {
             fn from(value: $type) -> Self {
-                Self(InputValue::from(Value::from(value)))
+                Self::from(InputValue::from(Value::from(value)))
             }
         }
     )+ };
@@ -71,19 +143,19 @@ rule_values!(
 
 impl From<i128> for RuleValue {
     fn from(value: i128) -> Self {
-        Self(InputValue::Number(crate::http::input::InputNumber::from(value)))
+        Self::from(InputValue::number(crate::http::input::InputNumber::from(value)))
     }
 }
 
 impl From<u128> for RuleValue {
     fn from(value: u128) -> Self {
-        Self(InputValue::Number(crate::http::input::InputNumber::from(value)))
+        Self::from(InputValue::number(crate::http::input::InputNumber::from(value)))
     }
 }
 
 impl From<InputValue> for RuleValue {
     fn from(value: InputValue) -> Self {
-        Self(value)
+        Self(RuleCondition::Value(value))
     }
 }
 
@@ -95,43 +167,37 @@ impl<T: Clone + Into<RuleValue>> From<&T> for RuleValue {
 
 impl From<&str> for RuleValue {
     fn from(value: &str) -> Self {
-        Self(InputValue::from(value))
+        Self::from(InputValue::from(value))
     }
 }
 
 impl From<Cow<'_, str>> for RuleValue {
     fn from(value: Cow<'_, str>) -> Self {
-        Self(InputValue::String(value.into_owned()))
+        Self::from(InputValue::from_owned_string(value.into_owned()))
     }
 }
 
 impl<T: Into<RuleValue>> From<Vec<T>> for RuleValue {
     fn from(values: Vec<T>) -> Self {
-        Self(InputValue::Array(
-            values.into_iter().map(|value| value.into().0).collect(),
-        ))
+        Self::list(values)
     }
 }
 
 impl<T: Into<RuleValue>, const N: usize> From<[T; N]> for RuleValue {
     fn from(values: [T; N]) -> Self {
-        Self(InputValue::Array(
-            values.into_iter().map(|value| value.into().0).collect(),
-        ))
+        Self::list(values)
     }
 }
 
 impl<T: Clone + Into<RuleValue>> From<&[T]> for RuleValue {
     fn from(values: &[T]) -> Self {
-        Self(InputValue::Array(
-            values.iter().map(|value| RuleValue::from(value).0).collect(),
-        ))
+        Self::list(values)
     }
 }
 
 impl<T: Into<RuleValue>> From<Option<T>> for RuleValue {
     fn from(value: Option<T>) -> Self {
-        Self(value.map_or(InputValue::Null, |value| value.into().0))
+        value.map_or_else(|| Self::from(InputValue::null()), Into::into)
     }
 }
 
@@ -148,16 +214,16 @@ enum Kind {
     Accepted,
     Declined,
     Prohibits(Vec<String>),
-    RequiredIf(String, InputValue),
-    AcceptedIf(String, InputValue),
-    DeclinedIf(String, InputValue),
-    PresentIf(String, InputValue),
-    MissingIf(String, InputValue),
-    ProhibitedIf(String, InputValue),
-    RequiredUnless(String, InputValue),
-    PresentUnless(String, InputValue),
-    MissingUnless(String, InputValue),
-    ProhibitedUnless(String, InputValue),
+    RequiredIf(String, RuleCondition),
+    AcceptedIf(String, RuleCondition),
+    DeclinedIf(String, RuleCondition),
+    PresentIf(String, RuleCondition),
+    MissingIf(String, RuleCondition),
+    ProhibitedIf(String, RuleCondition),
+    RequiredUnless(String, RuleCondition),
+    PresentUnless(String, RuleCondition),
+    MissingUnless(String, RuleCondition),
+    ProhibitedUnless(String, RuleCondition),
     RequiredIfAccepted(String),
     RequiredIfDeclined(String),
     ProhibitedIfAccepted(String),
@@ -253,6 +319,7 @@ enum Kind {
     Contains(Vec<InputValue>),
     DoesntContain(Vec<InputValue>),
     Distinct,
+    DistinctBy(String),
 
     File,
     Image,
@@ -323,13 +390,19 @@ impl Rule {
     }
 
     /// Requires a scalar whose text representation is one of these choices.
-    pub fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        Self::new(Kind::OneOf(values.into_iter().map(Into::into).collect()))
+    /// Pass strings or variants of an enum that derives `Enum`. Each variant uses its Serde name.
+    pub fn one_of(values: impl IntoIterator<Item = impl IntoRuleChoice>) -> Self {
+        Self::new(Kind::OneOf(
+            values.into_iter().map(IntoRuleChoice::into_rule_choice).collect(),
+        ))
     }
 
     /// Rejects scalars whose text representation is one of these choices.
-    pub fn not_one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        Self::new(Kind::NotOneOf(values.into_iter().map(Into::into).collect()))
+    /// Choices compare as for [`Rule::one_of`].
+    pub fn not_one_of(values: impl IntoIterator<Item = impl IntoRuleChoice>) -> Self {
+        Self::new(Kind::NotOneOf(
+            values.into_iter().map(IntoRuleChoice::into_rule_choice).collect(),
+        ))
     }
 
     /// Requires the same value in `<name>_confirmation`, such as `password_confirmation` for
@@ -683,6 +756,10 @@ impl Rule {
     /// [`Rule::datetime`] accepts. Timestamps compare as instants, to the nanosecond. Comparing a
     /// calendar date with a timestamp fails. A value that's neither fails with the `date` message.
     ///
+    /// A field with [`Rule::date_format`] is read in its own formats instead, which may also
+    /// describe a time of day, or a date and time without an offset. When only this field has
+    /// formats, the other field may use them too.
+    ///
     /// The argument always names a field, never a literal date, and resolves relative to the
     /// current object. The comparison fails when the other field is missing, null, or malformed.
     ///
@@ -708,8 +785,9 @@ impl Rule {
 
     /// Requires a date after today. Today is the current date in UTC, as
     /// [`laravel::time::today`](crate::time::today) returns it. A timestamp that
-    /// [`Rule::datetime`] accepts compares by its date in UTC. A value that's neither a date nor a
-    /// timestamp fails with the `date` message.
+    /// [`Rule::datetime`] accepts compares by its date in UTC, and a field with
+    /// [`Rule::date_format`] is read in its own formats. A value without a date fails with the
+    /// `date` message.
     ///
     /// ```
     /// use laravel::validation::{Rule, Rules};
@@ -985,12 +1063,6 @@ impl Rule {
         Self::new(Kind::Declined)
     }
 
-    /// A rule that queries the database, such as the `unique` and `exists` rules.
-    #[doc(hidden)]
-    pub fn __database(rule: impl DatabaseRule) -> Self {
-        Self::new(Kind::Database(Arc::new(rule)))
-    }
-
     /// Requires the logged-in user's password, such as on a form that changes it. Guests fail.
     ///
     /// The rule checks the session guard's user, so it reads the request. Validate input with this
@@ -1086,6 +1158,9 @@ impl Rule {
     }
 
     /// Requires a nonempty value when another field has a given value.
+    ///
+    /// An array, vector, or slice matches any of its values. For example, `[1, 2]` matches
+    /// either number. Use `serde_json::json!([1, 2])` to compare the entire array.
     ///
     /// A string matches only the exact same string. A boolean or number also matches input that
     /// the request decoder reads as that value, such as `"1"` for `1`. The rule passes when the
@@ -1260,6 +1335,40 @@ impl Rule {
         Self::new(Kind::Distinct)
     }
 
+    /// Requires a field to differ across the items of a submitted array or object, such as the email
+    /// address of each invitee. Each duplicate gets an error under its own path, such as
+    /// `invitees.1.email`. A value that isn't an array or object fails with the `array` message.
+    ///
+    /// Name the field as the request sends it, with dots to reach a nested field. Values compare as
+    /// for [`Rule::distinct`]. The rule ignores items whose field is missing, null, or blank. A set
+    /// drops equal items before this rule compares the rest.
+    ///
+    /// ```
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::validation::{Rule, Rules, ValidationError};
+    /// use serde_json::json;
+    ///
+    /// let rules = Rules::new().field("invitees", [Rule::distinct_by("email")]);
+    ///
+    /// let input = serde_json::from_value(json!({
+    ///     "invitees": [{ "email": "a@example.com" }, { "email": "a@example.com" }],
+    /// }))?;
+    ///
+    /// let Err(ValidationError::Invalid(errors)) = rules.validate(&input).await else {
+    ///     unreachable!();
+    /// };
+    ///
+    /// assert_eq!(
+    ///     errors.errors()["invitees.1.email"],
+    ///     ["The invitees.1.email field has a duplicate value."],
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn distinct_by(field: impl Into<String>) -> Self {
+        Self::new(Kind::DistinctBy(field.into()))
+    }
+
     /// Requires a submitted array or object to contain every one of these values.
     ///
     /// The values compare as for [`Rule::distinct`]: typed items by their decoded values, untyped
@@ -1415,30 +1524,43 @@ impl Rule {
         self.kind.is_format_or_type_rule()
     }
 
-    /// The messages of the field's failures: one for most rules, and one per missed requirement for
-    /// a password's strength unless a custom message is attached.
-    pub(super) async fn failures(&self, field: &Field<'_>) -> crate::Result<Vec<String>> {
+    /// Whether this rule reports its failures on the fields of a list's items, rather than on the list.
+    pub(super) const fn reports_on_items(&self) -> bool {
+        matches!(self.kind, Kind::DistinctBy(_))
+    }
+
+    /// The path and message of each failure: one for most rules, one per missed requirement for a
+    /// password's strength unless a custom message is attached, and one per duplicate for
+    /// [`distinct_by`](Self::distinct_by).
+    pub(super) async fn failures(&self, field: &Field<'_>) -> crate::Result<Vec<(String, String)>> {
         let field = Field {
             message_override: self.message.as_deref().or(field.message_override),
             ..*field
         };
+        let on_field = |message| (field.name.to_owned(), message);
+        if let Kind::DistinctBy(path) = &self.kind {
+            return Ok(super::collections::distinct_by(&field, path));
+        }
         if let Kind::StrongPassword(rule) = &self.kind {
             let failures = super::passwords::strength(&field, *rule).boxed().await?;
             if field.message_override.is_some() {
-                let mut iter = failures.into_iter();
-                if let Some(mut combined) = iter.next() {
-                    for extra in iter {
-                        combined.extend_replacements(extra);
-                    }
-                    return Ok(vec![field.message(&combined)]);
-                }
-                return Ok(Vec::new());
+                let combined = failures.into_iter().reduce(|mut combined, failure| {
+                    combined.extend_replacements(failure);
+                    combined
+                });
+                return Ok(combined
+                    .iter()
+                    .map(|failure| on_field(field.message(failure)))
+                    .collect());
             }
-            return Ok(failures.iter().map(|failure| field.message(failure)).collect());
+            return Ok(failures
+                .iter()
+                .map(|failure| on_field(field.message(failure)))
+                .collect());
         }
         match self.kind.validate(&field).await {
             Ok(()) => Ok(Vec::new()),
-            Err(RuleError::Invalid(message)) => Ok(vec![message]),
+            Err(RuleError::Invalid(message)) => Ok(vec![on_field(message)]),
             Err(RuleError::Failed(error)) => Err(error),
         }
     }
@@ -1447,8 +1569,34 @@ impl Rule {
         matches!(self.kind, Kind::Database(_))
     }
 
+    pub(super) fn date_formats(&self) -> Option<&[String]> {
+        match &self.kind {
+            Kind::DateFormat(formats) => Some(formats),
+            _ => None,
+        }
+    }
+
+    pub(super) const fn item_limit(&self) -> Option<usize> {
+        match self.kind {
+            Kind::MaxItems(max) => Some(max),
+            _ => None,
+        }
+    }
+
     pub(super) fn stops_on_failure(&self) -> bool {
-        !matches!(self.kind, Kind::Custom(_)) && ValidationRule::implicit(self)
+        !matches!(self.kind, Kind::Custom(_)) && self.kind.implicit()
+    }
+}
+
+/// Framework-only [`Rule`] operations, unexported by `laravel`.
+pub trait RuleInternals {
+    /// Wraps a database rule, such as `unique` or `exists`.
+    fn database(rule: impl DatabaseRule) -> Self;
+}
+
+impl RuleInternals for Rule {
+    fn database(rule: impl DatabaseRule) -> Self {
+        Self::new(Kind::Database(Arc::new(rule)))
     }
 }
 
@@ -1688,6 +1836,12 @@ impl Kind {
             Self::Contains(values) => collections::contains(field, values),
             Self::DoesntContain(values) => collections::doesnt_contain(field, values),
             Self::Distinct => collections::distinct(field),
+            Self::DistinctBy(path) => {
+                return match collections::distinct_by(field, path).into_iter().next() {
+                    Some((_, message)) => Err(RuleError::invalid(message)),
+                    None => Ok(()),
+                };
+            }
 
             Self::File => files::file(field),
             Self::Image => files::image(field),
@@ -1804,6 +1958,7 @@ impl Kind {
             | Self::Contains(_)
             | Self::DoesntContain(_)
             | Self::Distinct
+            | Self::DistinctBy(_)
             | Self::File
             | Self::Image
             | Self::Mimes(_)
@@ -1833,8 +1988,8 @@ impl<T: ValidationRule + 'static> ErasedRule for T {
     }
 }
 
-impl std::fmt::Debug for CustomRule {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for CustomRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("CustomRule(..)")
     }
 }

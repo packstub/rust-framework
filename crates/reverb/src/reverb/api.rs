@@ -156,8 +156,8 @@ pub(super) async fn batch_events(signed: Signed) -> Result<Response, Refusal> {
         }
     };
     let empty = Map::new();
-    let items: Vec<&Map<String, Value>> = batch.iter().map(|item| item.as_object().unwrap_or(&empty)).collect();
-    for (index, item) in items.iter().enumerate() {
+    for (index, item) in batch.iter().enumerate() {
+        let item = item.as_object().unwrap_or(&empty);
         let prefix = format!("batch.{index}");
         errors.require_string(item, "name", &format!("{prefix}.name"));
         errors.require_string(item, "data", &format!("{prefix}.data"));
@@ -178,20 +178,16 @@ pub(super) async fn batch_events(signed: Signed) -> Result<Response, Refusal> {
     errors.respond()?;
 
     let mut results = Vec::new();
-    for item in items {
+    for item in batch {
         let channel = item["channel"].as_str().unwrap_or_default().to_owned();
-        let channels = [channel];
         signed.app.publish(
             item["name"].as_str().unwrap_or_default(),
             item["data"].as_str().unwrap_or_default(),
-            &channels,
+            std::slice::from_ref(&channel),
             item.get("socket_id").and_then(Value::as_str),
         );
-        results.push(item.get("info").and_then(Value::as_str).map(|info| {
-            let mut details = signed.app.info(&channels, &Info::parse(info));
-
-            details.remove(&channels[0]).unwrap_or_else(|| json!({}))
-        }));
+        let info = item.get("info").and_then(Value::as_str);
+        results.push(info.map(|info| signed.app.channel_info(&channel, &Info::parse(info))));
     }
 
     if results.iter().all(Option::is_none) {
@@ -221,9 +217,7 @@ pub(super) async fn channels(signed: Signed) -> Response {
 /// `GET /apps/{app}/channels/{channel}`: one channel's details.
 pub(super) async fn channel(Path((_, channel)): Path<(String, String)>, signed: Signed) -> Response {
     let info = Info::parse(signed.query.get("info").map(String::as_str).unwrap_or_default()).with("occupied");
-    let mut details = signed.app.info(std::slice::from_ref(&channel), &info);
-
-    Json(details.remove(&channel).unwrap_or_else(|| json!({}))).into_response()
+    Json(signed.app.channel_info(&channel, &info)).into_response()
 }
 
 /// `GET /apps/{app}/channels/{channel}/users`: the user IDs subscribed to a presence channel.

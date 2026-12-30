@@ -23,4 +23,4 @@ pub use laravel_http::http::middleware::{
 #[doc(inline)]
 pub use laravel_http::routing::{ValidateSignature, ValidateSignatureIgnoring};
 #[doc(inline)]
-pub use laravel_http::session::PreventRequestForgery;
+pub use laravel_http::session::{PreventRequestForgery, TokenMismatch};

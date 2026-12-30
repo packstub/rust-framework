@@ -31,6 +31,16 @@ pub struct Server {
     /// they use.
     #[env("SERVER_MAX_CONNECTIONS", default = 8192)]
     pub max_connections: usize,
+    /// How long the server waits for a request before it closes the connection, or `0` to wait
+    /// forever, read from `SERVER_IDLE_TIMEOUT`. The wait starts when a connection opens and after
+    /// each response, and it also limits how long a request's headers may take to arrive. Keep it
+    /// above the idle timeout of the proxy in front of the server.
+    #[env("SERVER_IDLE_TIMEOUT", seconds, default = 75)]
+    pub idle_timeout: ExactDuration,
+    /// How long the server waits, on average, for each 16 KB of a request's body before reading it
+    /// fails with a `408` response, or `0` to disable, read from `SERVER_BODY_TIMEOUT`.
+    #[env("SERVER_BODY_TIMEOUT", seconds, default = 60)]
+    pub body_timeout: ExactDuration,
     /// How many files one request may upload. The body limit caps the total size of the files
     /// but not their number, and the server writes each upload to a temporary file. A request
     /// with more files fails with a `413` response.

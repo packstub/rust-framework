@@ -8,7 +8,7 @@ use laravel::config::Env;
 use laravel::config::cache::StoreConfig;
 use laravel::foundation::StartupError;
 
-use crate::logging::Lines;
+use crate::support::Lines;
 
 const MINUTE: Duration = Duration::from_secs(60);
 

@@ -10,6 +10,8 @@ use laravel::container::Registrar;
 use laravel::foundation::{ApplicationBuilder, ServiceProvider, StartupError};
 use laravel::testing::MakesHttpRequests;
 
+use crate::support::Lines;
+
 const MINUTE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Default)]
@@ -499,7 +501,7 @@ async fn memoized_many_reads_only_what_it_hasnt_seen() -> laravel::Result<()> {
 #[tokio::test]
 async fn memoized_values_are_logged_when_read_from_the_store() -> laravel::Result<()> {
     let (app, _stub) = memo_app();
-    let (lines, _guard) = crate::logging::Lines::capture();
+    let (lines, _guard) = Lines::capture();
 
     app.scope(async || {
         cache::put("user", "Taylor", MINUTE).await?;

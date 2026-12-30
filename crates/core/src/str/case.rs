@@ -101,14 +101,10 @@ pub(super) fn headline(value: &str) -> String {
     };
 
     parts
-        .iter()
-        .map(|part| title(part))
-        .flat_map(|part| {
-            part.split(['-', '_'])
-                .filter(|word| !word.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
+        .into_iter()
+        .flat_map(|part| part.split(['-', '_']))
+        .filter(|word| !word.is_empty())
+        .map(title)
         .collect::<Vec<_>>()
         .join(" ")
 }

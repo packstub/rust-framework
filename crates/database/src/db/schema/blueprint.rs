@@ -4,7 +4,7 @@
 use crate::db::identifier::TableName;
 #[cfg(doc)]
 use crate::db::schema::Schema;
-use crate::db::{Condition, Expr, IntoExpr};
+use crate::db::{Condition, Expr, IntoExpr, SqlSafeStr, SqlStr};
 use crate::str::Str as _;
 
 /// The columns, indexes, and constraints of a table that [`Schema::create`] creates, or the changes
@@ -13,7 +13,7 @@ use crate::str::Str as _;
 /// Each column method returns the new column, so you may chain modifiers onto it.
 ///
 /// ```no_run
-/// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+/// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
 /// use laravel::db::col;
 ///
 /// tx.schema().create("posts", |table| {
@@ -277,8 +277,8 @@ impl Blueprint {
         )
     }
 
-    /// Add a time of day column with a time zone on PostgreSQL. On other databases, it is the same
-    /// as [`Self::time`].
+    /// Add a time of day column with a time zone on PostgreSQL, where a value reads as its time in
+    /// UTC. On other databases, it is the same as [`Self::time`].
     pub fn time_tz(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
         self.column(
             name,
@@ -300,6 +300,20 @@ impl Blueprint {
             name,
             Type::Timestamp {
                 precision: self.time_precision,
+                time_zone: false,
+            },
+        )
+    }
+
+    /// Add a timestamp column with a time zone, which is `timestamp with time zone` on PostgreSQL,
+    /// such as for a table that another application also uses. On other databases, it is the same
+    /// as [`Self::timestamp`].
+    pub fn timestamp_tz(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
+        self.column(
+            name,
+            Type::Timestamp {
+                precision: self.time_precision,
+                time_zone: true,
             },
         )
     }
@@ -308,7 +322,7 @@ impl Blueprint {
     /// time precision.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().create("events", |table| {
     ///     table.id();
     ///     table.timestamps().precision(3);
@@ -316,13 +330,20 @@ impl Blueprint {
     /// # Ok(()) }
     /// ```
     pub fn timestamps(&mut self) -> Timestamps<'_> {
+        let start = self.columns.len();
         self.timestamp("created_at").nullable();
         self.timestamp("updated_at").nullable();
-        self.last_two()
+        Timestamps {
+            columns: &mut self.columns[start..],
+        }
     }
 
-    fn last_two(&mut self) -> Timestamps<'_> {
-        let start = self.columns.len() - 2;
+    /// Add nullable `created_at` and `updated_at` columns, as [`Self::timestamps`] does, with the
+    /// type of [`Self::timestamp_tz`].
+    pub fn timestamps_tz(&mut self) -> Timestamps<'_> {
+        let start = self.columns.len();
+        self.timestamp_tz("created_at").nullable();
+        self.timestamp_tz("updated_at").nullable();
         Timestamps {
             columns: &mut self.columns[start..],
         }
@@ -332,6 +353,12 @@ impl Blueprint {
     /// setting the column instead of deleting the row.
     pub fn soft_deletes(&mut self) -> &mut ColumnDefinition {
         self.timestamp("deleted_at").nullable()
+    }
+
+    /// Add a nullable `deleted_at` column, as [`Self::soft_deletes`] does, with the type of
+    /// [`Self::timestamp_tz`].
+    pub fn soft_deletes_tz(&mut self) -> &mut ColumnDefinition {
+        self.timestamp_tz("deleted_at").nullable()
     }
 
     /// Add a year column, which is `year` on MySQL and MariaDB and an integer on other databases.
@@ -382,7 +409,7 @@ impl Blueprint {
         self.ulid(name)
     }
 
-    /// Add a column for an IPv4 or IPv6 address, as `varchar(45)` text. An
+    /// Add an IPv4 or IPv6 address column, `inet` on PostgreSQL and text elsewhere. An
     /// [`IpAddr`](std::net::IpAddr) reads and writes the column on every database.
     pub fn ip_address(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
         self.column(name, Type::IpAddress)
@@ -410,6 +437,24 @@ impl Blueprint {
     /// Calling [`ColumnDefinition::index`] on the column adds a vector index.
     pub fn vector(&mut self, name: impl Into<String>, dimensions: u32) -> &mut ColumnDefinition {
         self.column(name, Type::Vector(dimensions))
+    }
+
+    /// Add a column whose type is the SQL in `definition`, such as `ltree` or `numrange`, for a type
+    /// that has no method of its own.
+    ///
+    /// Laravel writes `definition` into the statement as is, so it takes a string literal. Wrap SQL you
+    /// build at runtime in [`AssertSqlSafe`](crate::db::AssertSqlSafe).
+    ///
+    /// ```no_run
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
+    /// tx.schema().create("categories", |table| {
+    ///     table.id();
+    ///     table.raw_column("path", "ltree").unique();
+    /// }).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn raw_column(&mut self, name: impl Into<String>, definition: impl SqlSafeStr) -> &mut ColumnDefinition {
+        self.column(name, Type::Raw(definition.into_sql_str()))
     }
 
     /// Add `{name}_type` and `{name}_id` columns, and an index on both, for a reference to a row of
@@ -455,9 +500,11 @@ impl Blueprint {
     }
 
     fn push_index(&mut self, kind: IndexKind, columns: Vec<String>) -> &mut IndexDefinition {
-        self.commands.push(Command::Index(IndexDefinition::new(kind, columns)));
-        match self.commands.last_mut() {
-            Some(Command::Index(index)) => index,
+        match self
+            .commands
+            .push_mut(Command::Index(IndexDefinition::new(kind, columns)))
+        {
+            Command::Index(index) => index,
             _ => unreachable!("an index was just added"),
         }
     }
@@ -501,7 +548,7 @@ impl Blueprint {
     /// [`ColumnDefinition::constrained`] instead.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().create("line_items", |table| {
     ///     table.string("order_number");
     ///     table.integer("line");
@@ -553,13 +600,12 @@ impl Blueprint {
 
     /// Drop one or more columns, and the indexes on them.
     pub fn drop_column(&mut self, columns: impl IntoColumns) -> &mut DropColumns {
-        self.commands.push(Command::DropColumns(DropColumns {
+        match self.commands.push_mut(Command::DropColumns(DropColumns {
             columns: columns.into_columns(),
             instant: false,
             lock: None,
-        }));
-        match self.commands.last_mut() {
-            Some(Command::DropColumns(drop)) => drop,
+        })) {
+            Command::DropColumns(drop) => drop,
             _ => unreachable!("a drop was just added"),
         }
     }
@@ -589,8 +635,9 @@ impl Blueprint {
 
     /// Drop the `{name}_type` and `{name}_id` columns of [`Self::morphs`] and their index.
     pub fn drop_morphs(&mut self, name: &str) {
-        self.drop_index([format!("{name}_type"), format!("{name}_id")]);
-        self.drop_column([format!("{name}_type"), format!("{name}_id")]);
+        let columns = [format!("{name}_type"), format!("{name}_id")];
+        self.drop_index(&columns);
+        self.drop_column(columns);
     }
 
     /// On MySQL and MariaDB, place the columns that the `columns` closure adds after `column`, in
@@ -598,7 +645,7 @@ impl Blueprint {
     /// position.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().alter("users", |table| {
     ///     table.after("password", |table| {
     ///         table.string("address_line1");
@@ -666,7 +713,7 @@ impl Blueprint {
     /// conventional name, and then drop the column.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().alter("posts", |table| {
     ///     table.drop_constrained_foreign_id("user_id");
     /// }).await?;
@@ -805,7 +852,7 @@ impl ColumnDefinition {
     /// `db::raw!("lower('ABC')")`, becomes an expression default.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// use laravel::db;
     ///
     /// tx.schema().create("flights", |table| {
@@ -892,7 +939,7 @@ impl ColumnDefinition {
     /// every row, as `binary`, such as 16 bytes for a UUID.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().create("devices", |table| {
     ///     table.binary("uuid").length(16).fixed();
     /// }).await?;
@@ -910,7 +957,7 @@ impl ColumnDefinition {
     /// column keeps, up to 6. On a float column, set the number of bits of its mantissa instead.
     pub fn precision(&mut self, digits: u8) -> &mut Self {
         match &mut self.kind {
-            Type::DateTime { precision } | Type::Time { precision, .. } | Type::Timestamp { precision } => {
+            Type::DateTime { precision } | Type::Time { precision, .. } | Type::Timestamp { precision, .. } => {
                 *precision = digits;
             }
             Type::Float(precision) => *precision = digits,
@@ -956,7 +1003,7 @@ impl ColumnDefinition {
     /// databases ignore this setting.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().alter("users", |table| {
     ///     table.string("nickname").nullable().instant();
     /// }).await?;
@@ -1020,7 +1067,7 @@ impl ColumnDefinition {
     /// should keep. The indexes on the column stay.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().alter("users", |table| {
     ///     table.string("name").length(50).nullable().change();
     /// }).await?;
@@ -1049,7 +1096,7 @@ impl ColumnDefinition {
     /// Add a foreign key that references the `id` column of `table`.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().create("posts", |table| {
     ///     table.foreign_id("author_id").nullable().references("users").null_on_delete();
     /// }).await?;
@@ -1098,6 +1145,7 @@ pub(crate) enum Type {
     },
     Timestamp {
         precision: u8,
+        time_zone: bool,
     },
     Year,
     Binary {
@@ -1111,6 +1159,7 @@ pub(crate) enum Type {
     Geometry,
     Geography,
     Vector(u32),
+    Raw(SqlStr),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1174,6 +1223,7 @@ impl Type {
             Self::Geometry => "geometry",
             Self::Geography => "geography",
             Self::Vector(_) => "vector",
+            Self::Raw(_) => "raw",
         }
     }
 }
@@ -1247,7 +1297,7 @@ impl IndexDefinition {
     /// this setting.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().alter("products", |table| {
     ///     table.index("attributes").algorithm("gin");
     /// }).await?;
@@ -1262,11 +1312,11 @@ impl IndexDefinition {
     /// the index builds.
     ///
     /// PostgreSQL can't build an index concurrently inside a transaction, so run the change on a
-    /// connection, such as in a migration that takes `&AnyConnection`. Other databases ignore this
+    /// connection, such as in a migration that takes `&Connection`. Other databases ignore this
     /// setting.
     ///
     /// ```no_run
-    /// # async fn example(db: &laravel::db::AnyConnection) -> laravel::Result<()> {
+    /// # async fn example(db: &laravel::db::Connection) -> laravel::Result<()> {
     /// db.schema().alter("users", |table| {
     ///     table.index("email").online();
     /// }).await?;
@@ -1281,7 +1331,7 @@ impl IndexDefinition {
     /// index may take. Other databases ignore this setting.
     ///
     /// ```no_run
-    /// # async fn example(db: &laravel::db::AnyConnection) -> laravel::Result<()> {
+    /// # async fn example(db: &laravel::db::Connection) -> laravel::Result<()> {
     /// use laravel::db::schema::Lock;
     ///
     /// db.schema().alter("users", |table| {
@@ -1308,9 +1358,8 @@ impl<'b> ForeignColumns<'b> {
     /// Reference `columns` of `table`.
     pub fn references(self, table: impl Into<String>, columns: impl IntoColumns) -> &'b mut ForeignKeyDefinition {
         let foreign = ForeignKeyDefinition::new(self.columns, TableName::parse(&table.into()), columns.into_columns());
-        self.blueprint.commands.push(Command::Foreign(foreign));
-        match self.blueprint.commands.last_mut() {
-            Some(Command::Foreign(foreign)) => foreign,
+        match self.blueprint.commands.push_mut(Command::Foreign(foreign)) {
+            Command::Foreign(foreign) => foreign,
             _ => unreachable!("a foreign key was just added"),
         }
     }
@@ -1345,7 +1394,7 @@ impl DropColumns {
     /// Other databases ignore this setting.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().alter("users", |table| {
     ///     table.drop_column("legacy_flags").instant();
     /// }).await?;
@@ -1461,7 +1510,7 @@ impl ForeignKeyDefinition {
     /// Reference `column` instead of `id`.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().create("posts", |table| {
     ///     table.foreign_uuid("author_uuid").references("users").column("uuid");
     /// }).await?;
@@ -1540,7 +1589,7 @@ impl ForeignKeyDefinition {
     /// MariaDB ignore this setting.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().alter("employees", |table| {
     ///     table.foreign_id("manager_id").references("employees").initially_deferred();
     /// }).await?;
@@ -1620,67 +1669,81 @@ impl<T: AsRef<str>> IntoColumns for &Vec<T> {
     label = "expected an index name or a list of its columns",
     note = "pass a name such as `\"users_email_unique\"`, or the columns such as `[\"email\"]`"
 )]
-pub trait IntoIndexName {
-    #[doc(hidden)]
-    fn into_index(self) -> IndexRef;
-}
+pub trait IntoIndexName: private::IntoIndex {}
 
-/// An index, named either directly or by its columns.
-#[doc(hidden)]
-#[derive(Debug)]
-pub enum IndexRef {
-    Name(String),
-    Columns(Vec<String>),
-}
+pub(super) use self::private::IndexRef;
 
-impl IndexRef {
-    /// The index's name, by convention `{table}_{columns}_{suffix}` when it's named by its columns.
-    pub(crate) fn name(self, table: &str, suffix: &str) -> String {
-        match self {
-            Self::Name(name) => name,
-            Self::Columns(columns) => index_name(table, &columns, suffix),
+mod private {
+    use super::{IntoColumns, index_name};
+
+    /// An index, named either directly or by its columns.
+    #[derive(Debug)]
+    pub enum IndexRef {
+        Name(String),
+        Columns(Vec<String>),
+    }
+
+    impl IndexRef {
+        /// The index's name, by convention `{table}_{columns}_{suffix}` when it's named by its columns.
+        pub(crate) fn name(self, table: &str, suffix: &str) -> String {
+            match self {
+                Self::Name(name) => name,
+                Self::Columns(columns) => index_name(table, &columns, suffix),
+            }
+        }
+    }
+
+    pub trait IntoIndex {
+        fn into_index(self) -> IndexRef;
+    }
+
+    impl IntoIndex for &str {
+        fn into_index(self) -> IndexRef {
+            IndexRef::Name(self.to_owned())
+        }
+    }
+
+    impl IntoIndex for String {
+        fn into_index(self) -> IndexRef {
+            IndexRef::Name(self)
+        }
+    }
+
+    impl<T: Into<String>, const N: usize> IntoIndex for [T; N] {
+        fn into_index(self) -> IndexRef {
+            IndexRef::Columns(self.into_columns())
+        }
+    }
+
+    impl<T: Into<String>> IntoIndex for Vec<T> {
+        fn into_index(self) -> IndexRef {
+            IndexRef::Columns(self.into_columns())
+        }
+    }
+
+    impl<T: AsRef<str>> IntoIndex for &[T] {
+        fn into_index(self) -> IndexRef {
+            IndexRef::Columns(self.into_columns())
+        }
+    }
+
+    impl<T: AsRef<str>, const N: usize> IntoIndex for &[T; N] {
+        fn into_index(self) -> IndexRef {
+            IndexRef::Columns(self.into_columns())
+        }
+    }
+
+    impl<T: AsRef<str>> IntoIndex for &Vec<T> {
+        fn into_index(self) -> IndexRef {
+            IndexRef::Columns(self.into_columns())
         }
     }
 }
 
-impl IntoIndexName for &str {
-    fn into_index(self) -> IndexRef {
-        IndexRef::Name(self.to_owned())
-    }
-}
-
-impl IntoIndexName for String {
-    fn into_index(self) -> IndexRef {
-        IndexRef::Name(self)
-    }
-}
-
-impl<T: Into<String>, const N: usize> IntoIndexName for [T; N] {
-    fn into_index(self) -> IndexRef {
-        IndexRef::Columns(self.into_columns())
-    }
-}
-
-impl<T: Into<String>> IntoIndexName for Vec<T> {
-    fn into_index(self) -> IndexRef {
-        IndexRef::Columns(self.into_columns())
-    }
-}
-
-impl<T: AsRef<str>> IntoIndexName for &[T] {
-    fn into_index(self) -> IndexRef {
-        IndexRef::Columns(self.into_columns())
-    }
-}
-
-impl<T: AsRef<str>, const N: usize> IntoIndexName for &[T; N] {
-    fn into_index(self) -> IndexRef {
-        IndexRef::Columns(self.into_columns())
-    }
-}
-
-impl<T: AsRef<str>> IntoIndexName for &Vec<T> {
-    fn into_index(self) -> IndexRef {
-        IndexRef::Columns(self.into_columns())
-    }
-}
+impl IntoIndexName for &str {}
+impl IntoIndexName for String {}
+impl<T: Into<String>, const N: usize> IntoIndexName for [T; N] {}
+impl<T: Into<String>> IntoIndexName for Vec<T> {}
+impl<T: AsRef<str>> IntoIndexName for &[T] {}
+impl<T: AsRef<str>, const N: usize> IntoIndexName for &[T; N] {}
+impl<T: AsRef<str>> IntoIndexName for &Vec<T> {}

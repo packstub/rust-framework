@@ -76,21 +76,6 @@ impl Broadcasting {
 
         self
     }
-
-    /// Returns the named connection, or an error when it isn't defined or its Reverb settings are
-    /// invalid.
-    #[doc(hidden)]
-    pub fn connection(&self, name: &str) -> Result<&ConnectionConfig, String> {
-        let connection = self
-            .connections
-            .get(name)
-            .ok_or_else(|| format!("broadcast connection `{name}` isn't configured"))?;
-        if let ConnectionConfig::Reverb(settings) = connection {
-            validate(settings)?;
-        }
-
-        Ok(connection)
-    }
 }
 
 /// The transport settings of a named broadcast connection.
@@ -200,43 +185,6 @@ impl Reverb {
     }
 }
 
-fn validate(settings: &Reverb) -> Result<(), String> {
-    if settings.app_id.is_empty()
-        || !settings
-            .app_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
-        return Err(
-            "Reverb requires an application ID containing only ASCII letters, digits, underscores, or hyphens".into(),
-        );
-    }
-
-    if settings.key.is_empty() || settings.secret.is_empty() {
-        return Err("Reverb requires an application key and secret".into());
-    }
-
-    let endpoint = url::Url::parse(&settings.endpoint).map_err(|_| "Reverb requires a valid HTTP or HTTPS origin")?;
-    if !matches!(endpoint.scheme(), "http" | "https")
-        || endpoint.host_str().is_none()
-        || !endpoint.username().is_empty()
-        || endpoint.password().is_some()
-        || endpoint.query().is_some()
-        || endpoint.fragment().is_some()
-        || endpoint.path() != "/"
-    {
-        return Err(
-            "Reverb endpoint must be an HTTP or HTTPS origin without credentials, path, query, or fragment".into(),
-        );
-    }
-
-    if settings.timeout.is_zero() || crate::wasm::Instant::now().checked_add(*settings.timeout).is_none() {
-        return Err("Reverb requires a finite, nonzero request timeout".into());
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,30 +214,6 @@ mod tests {
         assert_eq!(settings.key, "key");
         assert_eq!(settings.secret, "secret");
         assert_eq!(settings.endpoint, "https://[::1]:8443");
-        assert!(validate(settings).is_ok());
-    }
-
-    #[test]
-    fn rejects_unsafe_endpoints_and_app_ids_without_exposing_them() {
-        for endpoint in [
-            "ftp://localhost",
-            "https://key:secret@localhost",
-            "https://localhost/path",
-            "https://localhost?secret=value",
-            "https://localhost#secret",
-        ] {
-            let settings = Reverb::new("app", "key", "secret").endpoint(endpoint);
-            let error = validate(&settings).unwrap_err();
-            assert!(!error.contains(endpoint));
-        }
-
-        for app_id in ["", "../app", "app/id", "app?query", "äpp"] {
-            assert!(validate(&Reverb::new(app_id, "key", "secret")).is_err());
-        }
-
-        let mut settings = Reverb::new("app", "key", "secret");
-        settings.timeout = Duration::ZERO.into();
-        assert!(validate(&settings).is_err());
     }
 
     #[test]

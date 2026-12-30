@@ -33,9 +33,7 @@ impl Lottery {
     }
 
     fn random(self) -> bool {
-        let mut bytes = [0; 4];
-
-        self.out_of > 0 && getrandom::fill(&mut bytes).is_ok() && u32::from_le_bytes(bytes) % self.out_of < self.wins
+        self.out_of > 0 && getrandom::u32().is_ok_and(|draw| draw % self.out_of < self.wins)
     }
 
     /// Make every draw in the application win, whatever its odds, until

@@ -1,7 +1,9 @@
 //! Aggregates of a model's related rows.
 //!
-//! A relation's count can filter and order a query. The `with_count` method and its relatives
-//! load counts, sums, maximums, minimums, and averages into a relation field.
+//! A relation's count, sum, minimum, maximum, or average can filter and order a query. The
+//! `with_count` method and its relatives load the same values into a relation field.
+
+use std::marker::PhantomData;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -9,19 +11,19 @@ use serde::de::DeserializeOwned;
 use super::ComparableTo;
 use super::loaded::Aggregates;
 use crate::Result;
-use crate::db::{AnyRow, Condition, Decode, Direction, Expr, IntoExpr, Order};
+use crate::db::{Condition, Decode, Direction, Expr, IntoExpr, Order, Row};
 use crate::numeric::Decimal;
 use crate::time::Timestamp;
 use crate::time::civil::{Date, DateTime, Time};
 
 /// The alias of the computed value in the query that `with_count` and its relatives run.
-const AGGREGATE: &str = "laravel_aggregate";
+pub(super) const AGGREGATE: &str = "laravel_aggregate";
 
-/// The number of a model's related rows, such as `User::posts.count()`, which a query computes
-/// for each row it reads.
+/// A value computed over a model's related rows, such as `User::posts.count()` or
+/// `User::posts.sum(Post::votes)`, which a query computes for each row it reads.
 ///
-/// Compare the count with a number to filter a query by it, or call `asc` or `desc` to order by
-/// it:
+/// Compare it with a value of type `T` to filter a query by it, or call `asc` or `desc` to order
+/// by it:
 ///
 /// ```no_run
 /// # use laravel::model::{HasMany, Relation, model};
@@ -32,13 +34,13 @@ const AGGREGATE: &str = "laravel_aggregate";
 ///
 /// let popular = User::query()
 ///     .filter(User::posts.count_where(Post::votes.gt(10)).ge(3) | User::admin.eq(true))
-///     .order_by(User::posts.count().desc())
+///     .order_by(User::posts.sum(Post::votes).desc())
 ///     .get()
 ///     .await?;
 /// # Ok(()) }
 /// ```
 ///
-/// A comparison only accepts a whole number:
+/// A comparison only accepts a value of the aggregate's type, such as a whole number for a count:
 ///
 /// ```compile_fail
 /// # use laravel::model::{HasMany, Relation, model};
@@ -46,79 +48,94 @@ const AGGREGATE: &str = "laravel_aggregate";
 /// # #[model] pub struct Post { pub id: i64, pub user_id: i64 }
 /// let condition = User::posts.count().ge("3");
 /// ```
+///
+/// A minimum, maximum, or average is NULL for a model without related values. NULL meets no
+/// comparison, and the database decides whether it sorts first or last.
 #[derive(Clone, Debug)]
-#[must_use = "a count does nothing until a query compares or orders by it"]
-pub struct RelationCount(Expr);
+#[must_use = "an aggregate does nothing until a query compares or orders by it"]
+pub struct RelationAggregate<T> {
+    subquery: Expr,
+    value: PhantomData<fn() -> T>,
+}
 
-impl RelationCount {
+impl<T> RelationAggregate<T> {
     pub(super) const fn new(subquery: Expr) -> Self {
-        Self(subquery)
+        Self {
+            subquery,
+            value: PhantomData,
+        }
     }
 
-    /// Matches rows whose count equals `count`.
-    pub fn eq(self, count: impl ComparableTo<u64>) -> Condition {
-        self.0.eq(count.into_expr())
+    /// Matches rows whose aggregate equals `value`.
+    pub fn eq(self, value: impl ComparableTo<T>) -> Condition {
+        self.subquery.eq(value.into_expr())
     }
 
-    /// Matches rows whose count doesn't equal `count`.
-    pub fn ne(self, count: impl ComparableTo<u64>) -> Condition {
-        self.0.ne(count.into_expr())
+    /// Matches rows whose aggregate doesn't equal `value`.
+    pub fn ne(self, value: impl ComparableTo<T>) -> Condition {
+        self.subquery.ne(value.into_expr())
     }
 
-    /// Matches rows whose count is less than `count`.
-    pub fn lt(self, count: impl ComparableTo<u64>) -> Condition {
-        self.0.lt(count.into_expr())
+    /// Matches rows whose aggregate is less than `value`.
+    pub fn lt(self, value: impl ComparableTo<T>) -> Condition {
+        self.subquery.lt(value.into_expr())
     }
 
-    /// Matches rows whose count is less than or equal to `count`.
-    pub fn le(self, count: impl ComparableTo<u64>) -> Condition {
-        self.0.le(count.into_expr())
+    /// Matches rows whose aggregate is less than or equal to `value`.
+    pub fn le(self, value: impl ComparableTo<T>) -> Condition {
+        self.subquery.le(value.into_expr())
     }
 
-    /// Matches rows whose count is greater than `count`.
-    pub fn gt(self, count: impl ComparableTo<u64>) -> Condition {
-        self.0.gt(count.into_expr())
+    /// Matches rows whose aggregate is greater than `value`.
+    pub fn gt(self, value: impl ComparableTo<T>) -> Condition {
+        self.subquery.gt(value.into_expr())
     }
 
-    /// Matches rows whose count is greater than or equal to `count`.
-    pub fn ge(self, count: impl ComparableTo<u64>) -> Condition {
-        self.0.ge(count.into_expr())
+    /// Matches rows whose aggregate is greater than or equal to `value`.
+    pub fn ge(self, value: impl ComparableTo<T>) -> Condition {
+        self.subquery.ge(value.into_expr())
     }
 
-    /// Matches rows whose count is between `low` and `high`, including both ends.
-    pub fn between(self, low: impl ComparableTo<u64>, high: impl ComparableTo<u64>) -> Condition {
-        self.0.between(low.into_expr(), high.into_expr())
+    /// Matches rows whose aggregate is between `low` and `high`, including both ends.
+    pub fn between(self, low: impl ComparableTo<T>, high: impl ComparableTo<T>) -> Condition {
+        self.subquery.between(low.into_expr(), high.into_expr())
     }
 
-    /// Orders by the count, smallest first.
+    /// Orders by the aggregate, smallest first.
     pub fn asc(self) -> Order {
-        self.0.order(Direction::Asc)
+        self.subquery.order(Direction::Asc)
     }
 
-    /// Orders by the count, largest first.
+    /// Orders by the aggregate, largest first.
     pub fn desc(self) -> Order {
-        self.0.order(Direction::Desc)
+        self.subquery.order(Direction::Desc)
     }
 }
 
-impl IntoExpr for RelationCount {
+impl<T> IntoExpr for RelationAggregate<T> {
     fn into_expr(self) -> Expr {
-        self.0
+        self.subquery
     }
 }
 
-impl From<RelationCount> for Order {
-    fn from(count: RelationCount) -> Self {
-        count.asc()
+impl<T> IntoExpr for &RelationAggregate<T> {
+    fn into_expr(self) -> Expr {
+        self.subquery.clone()
     }
 }
 
-/// A column type that `with_sum` adds up and `with_avg` averages.
+impl<T> From<RelationAggregate<T>> for Order {
+    fn from(aggregate: RelationAggregate<T>) -> Self {
+        aggregate.asc()
+    }
+}
+
+/// A column type that `sum` and `with_sum` add up, and `avg` and `with_avg` average.
 ///
 /// Integers, floats, and `Decimal` implement it, as do a `Newtype`
 /// over one of them and an `Option` of any of these.
 #[diagnostic::on_unimplemented(
-    message = "`with_sum` and `with_avg` can't compute over a `{Self}` column",
+    message = "a `{Self}` column can't be summed or averaged",
     label = "expected a column of numbers",
     note = "sum and average a column of integers, floats, or `Decimal`s"
 )]
@@ -128,12 +145,12 @@ pub trait Numeric {
     type Sum: Decode + Serialize + DeserializeOwned + Default + Send + 'static;
 }
 
-/// A column type that `with_max` and `with_min` pick a value from.
+/// A column type that `max`, `min`, `with_max`, and `with_min` pick a value from.
 ///
 /// Numbers, text, dates, and times implement it, as do a `Newtype`
 /// over one of them and an `Option` of any of these.
 #[diagnostic::on_unimplemented(
-    message = "`with_max` and `with_min` can't compare `{Self}` values",
+    message = "a `{Self}` column has no largest or smallest value",
     label = "expected a column of numbers, text, dates, or times",
     note = "pick the largest or smallest value of a column of numbers, text, dates, or times"
 )]
@@ -232,9 +249,9 @@ pub enum Aggregate {
         /// The column's name, without its table.
         name: &'static str,
         column: Expr,
-        /// Decodes the value from a parent's grouped row, or from `None` when the parent has no
-        /// related rows.
-        decode: fn(Option<&AnyRow>) -> Result<serde_json::Value>,
+        /// Decodes the value from a parent's aggregate row under the given alias, or from `None`
+        /// when the parent has no related rows.
+        decode: fn(Option<&Row>, &str) -> Result<serde_json::Value>,
     },
 }
 
@@ -267,19 +284,50 @@ impl Aggregate {
         }
     }
 
-    /// Returns the value to select from each parent's related rows, under the alias
-    /// [`AGGREGATE`].
-    pub(super) fn select(&self) -> crate::db::Selection {
-        let value = match self {
-            Self::Count | Self::Exists => crate::db::col("*").count(),
+    /// Returns the aggregate expression computed over a parent's related rows.
+    pub(super) fn expr(&self) -> Expr {
+        match self {
+            Self::Count => crate::db::col("*").count(),
+            Self::Exists => crate::db::col("*").count().gt(0).into_expr(),
             Self::Column { function, column, .. } => match function {
                 Function::Sum => column.clone().sum(),
                 Function::Max => column.clone().max(),
                 Function::Min => column.clone().min(),
                 Function::Avg => column.clone().avg(),
             },
-        };
-        value.alias(AGGREGATE)
+        }
+    }
+
+    /// Returns the value to select from each parent's related rows, under the alias
+    /// [`AGGREGATE`].
+    pub(super) fn select(&self) -> crate::db::Selection {
+        self.expr().alias(AGGREGATE)
+    }
+
+    /// Returns the column that the aggregate reads, or `None` when it only counts rows.
+    pub(super) const fn column_mut(&mut self) -> Option<&mut Expr> {
+        match self {
+            Self::Count | Self::Exists => None,
+            Self::Column { column, .. } => Some(column),
+        }
+    }
+
+    /// Returns the column and ordering direction for a `max` or `min` aggregate, or `None` for any
+    /// other aggregate.
+    pub(super) fn extreme_column(&self) -> Option<(&Expr, Direction)> {
+        match self {
+            Self::Column {
+                function: Function::Max,
+                column,
+                ..
+            } => Some((column, Direction::Desc)),
+            Self::Column {
+                function: Function::Min,
+                column,
+                ..
+            } => Some((column, Direction::Asc)),
+            _ => None,
+        }
     }
 
     /// Returns whether `aggregates` already hold the value that this aggregate computes.
@@ -291,16 +339,30 @@ impl Aggregate {
         }
     }
 
-    /// Puts the value computed for one parent into its relation field. The `row` is the parent's
-    /// grouped row, or `None` when the parent has no related rows.
-    pub(super) fn put(&self, aggregates: &mut Aggregates, row: Option<&AnyRow>) -> Result<()> {
-        let count = || -> Result<u64> { row.map_or(Ok(0), |row| row.try_get(AGGREGATE)) };
+    /// Returns whether `self` and `other` populate the same aggregate slot on a relation field.
+    pub(super) fn same_slot(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Count, Self::Count) | (Self::Exists, Self::Exists) => true,
+            (
+                Self::Column {
+                    function: a, name: an, ..
+                },
+                Self::Column {
+                    function: b, name: bn, ..
+                },
+            ) => a == b && an == bn,
+            _ => false,
+        }
+    }
+
+    /// Reads the aggregate under `alias`, using its default when the parent has no related rows.
+    pub(super) fn put_from(&self, aggregates: &mut Aggregates, row: Option<&Row>, alias: &str) -> Result<()> {
         match self {
-            Self::Count => aggregates.count = Some(count()?),
-            Self::Exists => aggregates.exists = Some(count()? > 0),
+            Self::Count => aggregates.count = Some(row.map_or(Ok(0), |row| row.try_get(alias))?),
+            Self::Exists => aggregates.exists = Some(row.map_or(Ok(false), |row| row.try_get(alias))?),
             Self::Column {
                 function, name, decode, ..
-            } => aggregates.set_value(*function, name, decode(row)?),
+            } => aggregates.set_value(*function, name, decode(row, alias)?),
         }
 
         Ok(())
@@ -308,18 +370,18 @@ impl Aggregate {
 }
 
 /// Decodes a sum. The sum is 0 when no row has a value, rather than SQL's NULL.
-fn decode_sum<S: Decode + Serialize + Default>(row: Option<&AnyRow>) -> Result<serde_json::Value> {
+fn decode_sum<S: Decode + Serialize + Default>(row: Option<&Row>, alias: &str) -> Result<serde_json::Value> {
     let sum = match row {
-        Some(row) => row.try_get::<Option<S>>(AGGREGATE)?.unwrap_or_default(),
+        Some(row) => row.try_get::<Option<S>>(alias)?.unwrap_or_default(),
         None => S::default(),
     };
     Ok(serde_json::to_value(sum)?)
 }
 
 /// Decodes a maximum, minimum, or average. The value is null when no row has a value.
-fn decode_value<V: Decode + Serialize>(row: Option<&AnyRow>) -> Result<serde_json::Value> {
+fn decode_value<V: Decode + Serialize>(row: Option<&Row>, alias: &str) -> Result<serde_json::Value> {
     let value = match row {
-        Some(row) => row.try_get::<Option<V>>(AGGREGATE)?,
+        Some(row) => row.try_get::<Option<V>>(alias)?,
         None => None,
     };
     Ok(serde_json::to_value(value)?)

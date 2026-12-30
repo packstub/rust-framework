@@ -63,13 +63,19 @@ impl Colors {
 
     /// The colors a stream supports. Captured, redirected, `NO_COLOR`, and `TERM=dumb` output is plain.
     pub fn detect(terminal: &console::Term, styled: bool) -> Self {
-        let allowed = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
-            && std::env::var_os("TERM").is_none_or(|value| value != "dumb");
-        if !styled || !allowed {
+        if !styled || std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+            return Self::Plain;
+        }
+
+        let term = std::env::var_os("TERM");
+        if term.as_deref() == Some(std::ffi::OsStr::new("dumb")) {
             Self::Plain
         } else if terminal.features().true_colors_supported() {
             Self::Rgb
-        } else if std::env::var("TERM").is_ok_and(|term| term.contains("256color")) {
+        } else if term
+            .and_then(|value| value.into_string().ok())
+            .is_some_and(|term| term.contains("256color"))
+        {
             Self::Indexed
         } else {
             Self::Ansi

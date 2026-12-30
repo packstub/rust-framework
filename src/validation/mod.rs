@@ -125,8 +125,8 @@
 //!
 //! These rules read the request, such as its route parameters or its logged-in user:
 //!
-//! - `unique` with `ignore = user` or `ignore = route::<Team>("team")`.
-//! - `unique` and `exists` with a `filter` that reads `route::<Project>("project")`.
+//! - `unique` with `ignore = user`, `ignore = route`, or `ignore = route("team")`.
+//! - `unique` and `exists` with a `filter` that reads `route::<Project>("project")` or `route::<Project>()`.
 //! - `current_password`.
 //!
 //! [`Validate::validate`] and [`Rules::validate`] have no request, so these rules fail there with a
@@ -142,9 +142,9 @@ pub use laravel_http::validation::invalid;
 pub(crate) use laravel_http::validation::*;
 #[doc(inline)]
 pub use laravel_http::validation::{
-    Field, FromInput, InputNumber, InputObject, InputValue, IntoRules, InvalidInput, Message, Number, PasswordRule,
-    Rule, RuleError, RuleValue, Rules, Sometimes, Valid, ValidRequest, Validate, ValidatesRequest, ValidationError,
-    ValidationRule, regex,
+    Field, FromInput, InputNumber, InputObject, InputValue, IntoRuleChoice, IntoRules, InvalidInput, Message, Number,
+    PasswordRule, Rule, RuleError, RuleValue, Rules, Sometimes, Valid, ValidRequest, Validate, ValidatesRequest,
+    ValidationError, ValidationRule, regex,
 };
 
 /// Derives [`Validate`] from `#[validate(..)]` attributes on a named struct's fields.
@@ -158,14 +158,15 @@ pub use laravel_http::validation::{
 ///
 /// Every field's type must be one that validation can read: text, numbers, `bool`, `Decimal`, the
 /// `jiff` date and time types, `Uuid`, `Ulid`, IP addresses, `Password`, `UploadedFile`,
-/// `serde_json::Value`, a type that derives `Validate`, `Enum`, `Newtype`, or `db::Json`,
-/// or one of the containers above holding them. Any other field type, such as a tuple, fails to
-/// compile with an error that names the derive to add.
+/// `serde_json::Value`, a type that derives `Validate`, `Enum`, or `Newtype`, an enum or tuple
+/// struct that derives `db::Json`, or one of the containers above holding them. Any other field
+/// type, such as a tuple, fails to compile with an error that names the derive to add.
 ///
 /// These attributes go on the struct itself:
 ///
 /// - `#[validate(anyone)]`, `#[validate(authenticated)]`, and `#[validate(authorize(..))]`
-///   implement [`ValidatesRequest`].
+///   implement [`ValidatesRequest`]. Add `rules = Self::rules` to any of them to supply
+///   [`ValidatesRequest::rules`] without writing the trait implementation.
 /// - `#[validate(form = "login")]` sets [`Validate::form`].
 ///
 /// ```
@@ -263,7 +264,7 @@ pub use self::database::{DatabaseRules, Exists, Unique};
 pub mod __private {
     pub use laravel_http::validation::__private::{
         Children, Decoded, DecodedStructBuilder, FieldNav, FieldPath, Project, ProjectContext, TextTransform,
-        TransformText, UnvalidatedChildren, ValidateFields, ValidatedChildren, field_path, project_confirm,
+        TransformText, UnvalidatedChildren, ValidateFields, ValidatedChildren, project_confirm,
         project_confirm_transformed, project_enum, project_json, serde, submitted_field_raw, value,
     };
     pub use laravel_http::validation::{Lenient, Schema};

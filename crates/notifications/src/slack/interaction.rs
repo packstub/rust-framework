@@ -148,6 +148,7 @@ impl Interaction {
         // The URL is a secret, so neither error holds the HTTP client's error, which names it...
         let response = CLIENT
             .post(url)
+            .redact_url()
             .json(body)
             .timeout(crate::config().slack.timeout)
             .send()
@@ -229,10 +230,8 @@ pub async fn interactions(headers: HeaderMap, body: Bytes) -> Result<StatusCode>
     }
     let form: Form = serde_urlencoded::from_bytes(&body).map_err(|_| malformed())?;
     let payload: Payload = serde_json::from_str(&form.payload).map_err(|_| malformed())?;
-    let dispatch = payload
-        .into_action()?
-        .and_then(|(registration, value, interaction)| (registration.dispatch)(&value, interaction));
-    if let Some(dispatch) = dispatch {
+
+    if let Some(dispatch) = payload.into_dispatch()? {
         dispatch.await?;
     }
 
@@ -243,7 +242,7 @@ fn malformed() -> crate::Error {
     crate::abort_with(400, "the Slack interaction payload is malformed")
 }
 
-/// Check Slack's `v0` signature over the timestamp and the body...
+/// Check Slack's `v0` signature over the timestamp and the body.
 fn verify(secret: &str, headers: &HeaderMap, body: &[u8]) -> Result<()> {
     let unsigned = || crate::abort_with(401, "the request isn't signed by Slack");
     let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
@@ -268,7 +267,7 @@ fn verify(secret: &str, headers: &HeaderMap, body: &[u8]) -> Result<()> {
         .ok_or_else(unsigned)
 }
 
-/// The parts of a `block_actions` payload that actions use...
+/// The parts of a `block_actions` payload that actions use.
 #[derive(Deserialize)]
 struct Payload {
     #[serde(rename = "type")]
@@ -287,7 +286,7 @@ struct Id {
     team_id: Option<String>,
 }
 
-/// Where the element is: a message, for every element a [`Message`] holds...
+/// Where the element is: a message, for every element a [`Message`] holds.
 #[derive(Deserialize)]
 struct Container {
     channel_id: Option<String>,
@@ -310,13 +309,14 @@ struct Picked {
     value: String,
 }
 
+type Dispatch = BoxFuture<'static, Result<()>>;
+
 impl Payload {
-    /// The registered action behind the element that was used, with its encoded value, or an
-    /// error when the payload doesn't say which message holds the element...
-    fn into_action(self) -> Result<Option<(&'static __Registration, String, Interaction)>> {
+    fn into_dispatch(self) -> Result<Option<Dispatch>> {
         if self.kind != "block_actions" {
             return Ok(None);
         }
+
         let Some(used) = self.actions.into_iter().next() else {
             return Ok(None);
         };
@@ -330,14 +330,16 @@ impl Payload {
             );
             return Ok(None);
         };
+
         let value = match used.kind.as_str() {
-            "users_select" | "conversations_select" => Some(rest.to_owned()),
-            "static_select" | "overflow" => used.selected_option.map(|option| option.value),
-            _ => used.value,
+            "users_select" | "conversations_select" => Some(rest),
+            "static_select" | "overflow" => used.selected_option.as_ref().map(|option| option.value.as_str()),
+            _ => used.value.as_deref(),
         };
         let Some(value) = value else {
             return Ok(None);
         };
+
         let container = self.container.ok_or_else(malformed)?;
         let interaction = Interaction {
             team_id: self.team.map(|team| team.id).or(self.user.team_id),
@@ -349,11 +351,11 @@ impl Payload {
             selected_conversation: used.selected_conversation,
         };
 
-        Ok(Some((registration, value, interaction)))
+        Ok((registration.dispatch)(value, interaction))
     }
 }
 
-/// An action's name with its JSON, as a button or menu carries it...
+/// An action's name with its JSON, as a button or menu carries it.
 #[derive(Debug, Clone)]
 pub(super) struct Encoded {
     pub(super) name: &'static str,
@@ -381,7 +383,7 @@ impl Encoded {
     }
 
     /// An action ID that names the action and differs between elements in one block, which
-    /// Slack requires, as an FNV-1a hash of the element's kind and what it carries...
+    /// Slack requires, as an FNV-1a hash of the element's kind and what it carries.
     pub(super) fn id(name: &str, kind: &str, carried: &str) -> String {
         let hash = kind
             .bytes()
@@ -395,7 +397,7 @@ impl Encoded {
     }
 }
 
-/// The queued job that runs an action...
+/// The queued job that runs an action.
 #[doc(hidden)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
@@ -425,7 +427,7 @@ impl<A: Action> Job for __Handle<A> {
 #[derive(Debug)]
 pub struct __Registration {
     name: &'static str,
-    dispatch: fn(&str, Interaction) -> Option<BoxFuture<'static, Result<()>>>,
+    dispatch: fn(&str, Interaction) -> Option<Dispatch>,
 }
 
 impl __Registration {
@@ -440,7 +442,7 @@ impl __Registration {
 
 inventory::collect!(__Registration);
 
-fn dispatch<A: Action>(value: &str, interaction: Interaction) -> Option<BoxFuture<'static, Result<()>>> {
+fn dispatch<A: Action>(value: &str, interaction: Interaction) -> Option<Dispatch> {
     let action: A = match serde_json::from_str(value) {
         Ok(action) => action,
         Err(error) => {

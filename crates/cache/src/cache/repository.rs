@@ -10,6 +10,7 @@ use serde::de::DeserializeOwned;
 use tracing::Instrument;
 
 use super::lock::Lock;
+use super::memo::Memos;
 use super::store::ErasedStore;
 use crate::clock::exact_duration;
 use crate::context::{Context, Internals};
@@ -121,7 +122,7 @@ impl Repository {
             return Ok(None);
         };
 
-        Ok(Some(self.decode_read(&span, key, &value)?))
+        Ok(Some(self.decode(&span, key, &value)?))
     }
 
     /// Whether a key has a value that hasn't expired.
@@ -165,7 +166,7 @@ impl Repository {
         values
             .into_iter()
             .zip(&keys)
-            .map(|(value, key)| value.map(|value| self.decode_read(&span, key, &value)).transpose())
+            .map(|(value, key)| value.map(|value| self.decode(&span, key, &value)).transpose())
             .collect()
     }
 
@@ -580,18 +581,16 @@ impl Repository {
     {
         let (fresh, stale) = (exact_duration(fresh), exact_duration(stale));
         let keys = [key.to_owned(), flexible_created_key(key)];
-        let mut found = self.read_many(&keys, |read| read == key).await?.0.into_iter();
-        let (value, created) = (found.next().flatten(), found.next().flatten());
+        let (found, _) = self.read_many(&keys, |read| read == key).await?;
 
-        if let (Some(value), Some(created)) = (value, created)
-            && let Ok(value) = serde_json::from_str::<T>(&value)
+        if let [Some(value), Some(created)] = found.as_slice()
+            && let Ok(value) = serde_json::from_str::<T>(value)
         {
-            let created: i64 = serde_json::from_str(&created)?;
-            if milliseconds_now() < created.saturating_add(milliseconds(fresh)) {
-                return Ok(value);
+            let created: i64 = serde_json::from_str(created)?;
+            if milliseconds_now() >= created.saturating_add(milliseconds(fresh)) {
+                self.refresh_flexible(key, created, stale, callback);
             }
 
-            self.refresh_flexible(key, created, stale, callback);
             return Ok(value);
         }
 
@@ -628,7 +627,7 @@ impl Repository {
         let started = Instant::now();
         let span = self.span("cache.flush", None);
         self.trace(&span, self.store.flush()).await?;
-        context.local::<crate::cache::Memos>().clear(self.id);
+        context.local::<Memos>().clear(self.id);
 
         span.in_scope(|| {
             tracing::debug!(
@@ -696,20 +695,13 @@ impl Repository {
     }
 
     /// Decode a value read in `span`, failing the span when the value can't be decoded.
-    fn decode_read<T: DeserializeOwned>(&self, span: &tracing::Span, key: &str, value: &str) -> Result<T> {
-        let decoded = self.decode(key, value);
-        if decoded.is_err() {
+    fn decode<T: DeserializeOwned>(&self, span: &tracing::Span, key: &str, value: &str) -> Result<T> {
+        serde_json::from_str(value).map_err(|error| {
             crate::foundation::telemetry::fail(
                 span,
                 &crate::foundation::telemetry::Summary::new("decode", "cache decode failed"),
             );
-        }
 
-        decoded
-    }
-
-    fn decode<T: DeserializeOwned>(&self, key: &str, value: &str) -> Result<T> {
-        serde_json::from_str(value).map_err(|error| {
             Error::from(error).context(format!(
                 "the cached value of `{key}` in cache store `{}` can't be read",
                 self.name
@@ -744,46 +736,51 @@ impl Repository {
         keys: &[String],
         logged: impl Fn(&str) -> bool,
     ) -> Result<(Vec<Option<String>>, tracing::Span)> {
-        let prefixed: Vec<String> = keys.iter().map(|key| self.key(key)).collect();
         let memos = self.memos();
-        let mut values: Vec<Option<Option<String>>> = prefixed
-            .iter()
-            .map(|key| memos.as_ref().and_then(|memos| memos.get(self.id, key)))
-            .collect();
-
-        let missing: Vec<usize> = (0..keys.len()).filter(|&index| values[index].is_none()).collect();
-        let mut read_span = tracing::Span::none();
-        if !missing.is_empty() {
-            let unread: Vec<String> = missing.iter().map(|&index| prefixed[index].clone()).collect();
-            let started = Instant::now();
-            let span = self.span("cache.get", None);
-            let read = self.trace(&span, self.store.many(&unread)).await?;
-            let duration = started.elapsed();
-
-            for (&index, value) in missing.iter().zip(read) {
-                if logged(&keys[index]) {
-                    span.in_scope(|| self.retrieved(&keys[index], value.is_some(), duration));
-                }
-                if let Some(memos) = &memos {
-                    memos.remember(self.id, prefixed[index].clone(), value.clone());
-                }
-                values[index] = Some(value);
+        let mut values = vec![None; keys.len()];
+        let mut unread = Vec::new();
+        let mut positions = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            let prefixed = self.key(key);
+            if let Some(value) = memos.as_ref().and_then(|memos| memos.get(self.id, &prefixed)) {
+                values[index] = value;
+            } else {
+                unread.push(prefixed);
+                positions.push(index);
             }
-            read_span = span;
         }
 
-        Ok((values.into_iter().map(Option::flatten).collect(), read_span))
+        if unread.is_empty() {
+            return Ok((values, tracing::Span::none()));
+        }
+
+        let started = Instant::now();
+        let span = self.span("cache.get", None);
+        let read = self.trace(&span, self.store.many(&unread)).await?;
+        let duration = started.elapsed();
+
+        for ((index, prefixed), value) in positions.into_iter().zip(unread).zip(read) {
+            if logged(&keys[index]) {
+                span.in_scope(|| self.retrieved(&keys[index], value.is_some(), duration));
+            }
+            if let Some(memos) = &memos {
+                memos.remember(self.id, prefixed, value.clone());
+            }
+            values[index] = value;
+        }
+
+        Ok((values, span))
     }
 
-    fn memos(&self) -> Option<Arc<crate::cache::Memos>> {
+    fn memos(&self) -> Option<Arc<Memos>> {
         // Find the context even without a memo, so every read panics outside an application...
         let context = context();
 
-        self.memoized.then(|| context.local::<crate::cache::Memos>())
+        self.memoized.then(|| context.local::<Memos>())
     }
 
     fn forget_memoized<'a>(&self, context: &Context, keys: impl IntoIterator<Item = &'a str>) {
-        context.local::<crate::cache::Memos>().forget(self.id, keys);
+        context.local::<Memos>().forget(self.id, keys);
     }
 
     fn span(&self, operation: &'static str, key: Option<&str>) -> tracing::Span {
@@ -792,6 +789,8 @@ impl Repository {
             "cache",
             otel.name = operation,
             otel.kind = "client",
+            sentry.name = operation,
+            sentry.op = operation,
             otel.status_code = tracing::field::Empty,
             cache.store = %self.name,
             cache.key = key,
@@ -902,7 +901,7 @@ fn milliseconds_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
 
-    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+    milliseconds(elapsed)
 }
 
 fn milliseconds(duration: Duration) -> i64 {

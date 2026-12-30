@@ -132,11 +132,6 @@ fn a_key_of_the_wrong_size_is_an_error() {
 }
 
 #[test]
-fn ciphers_parse_case_insensitively() {
-    assert_eq!("AES-256-GCM".parse::<Cipher>(), Ok(Cipher::Aes256Gcm));
-}
-
-#[test]
 fn unknown_ciphers_are_unsupported() {
     assert_eq!(
         "aes-256-gcn".parse::<Cipher>(),

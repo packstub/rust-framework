@@ -1,12 +1,13 @@
 //! The console's global options, and the clap code that parses them across subcommands, stops
 //! commands from redefining them, and renders parse errors and help.
 
-use super::ConsoleInternals as _;
 use std::ffi::OsString;
 
 use clap::error::{ContextKind, ContextValue};
+use clap::parser::ValueSource;
 
-use super::{Console, Verbosity};
+use super::{Console, ConsoleInternals as _, Verbosity};
+use crate::errors::cloud::redact;
 
 /// The global options every command accepts, as long and short names.
 const GLOBAL_OPTIONS: [(&str, char); 3] = [("no-interaction", 'n'), ("quiet", 'q'), ("verbose", 'v')];
@@ -127,19 +128,24 @@ pub(super) fn validate_global_options(command: &clap::Command) -> Result<(), Str
     Ok(())
 }
 
-fn is_reserved_option(argument: &clap::Arg) -> bool {
-    let reserved_long = |long: &str| GLOBAL_OPTIONS.iter().any(|(name, _)| *name == long);
-    let reserved_short = |short: char| GLOBAL_OPTIONS.iter().any(|(_, flag)| *flag == short);
+fn is_global_long(name: &str) -> bool {
+    GLOBAL_OPTIONS.iter().any(|(long, _)| *long == name)
+}
 
-    reserved_long(argument.get_id().as_str())
-        || argument.get_long().is_some_and(reserved_long)
-        || argument.get_short().is_some_and(reserved_short)
-        || argument.get_all_aliases().into_iter().flatten().any(reserved_long)
+fn is_global_short(flag: char) -> bool {
+    GLOBAL_OPTIONS.iter().any(|(_, short)| *short == flag)
+}
+
+fn is_reserved_option(argument: &clap::Arg) -> bool {
+    is_global_long(argument.get_id().as_str())
+        || argument.get_long().is_some_and(is_global_long)
+        || argument.get_short().is_some_and(is_global_short)
+        || argument.get_all_aliases().into_iter().flatten().any(is_global_long)
         || argument
             .get_all_short_aliases()
             .into_iter()
             .flatten()
-            .any(reserved_short)
+            .any(is_global_short)
 }
 
 pub(super) fn with_local_verbosity(mut command: clap::Command) -> clap::Command {
@@ -150,15 +156,7 @@ pub(super) fn with_local_verbosity(mut command: clap::Command) -> clap::Command 
         command.arg(verbose_option().global(false))
     };
 
-    let children: Vec<_> = command
-        .get_subcommands()
-        .map(|child| child.get_name().to_owned())
-        .collect();
-    for name in children {
-        command = command.mut_subcommand(name, with_local_verbosity);
-    }
-
-    command
+    command.mut_subcommands(with_local_verbosity)
 }
 
 fn without_display_actions(mut command: clap::Command) -> clap::Command {
@@ -202,15 +200,7 @@ fn without_display_actions(mut command: clap::Command) -> clap::Command {
         command = command.mut_arg(id, |arg| arg.action(clap::ArgAction::SetTrue));
     }
 
-    let children: Vec<_> = command
-        .get_subcommands()
-        .map(|child| child.get_name().to_owned())
-        .collect();
-    for name in children {
-        command = command.mut_subcommand(name, without_display_actions);
-    }
-
-    command
+    command.mut_subcommands(without_display_actions)
 }
 
 fn verbose_option() -> clap::Arg {
@@ -223,20 +213,105 @@ fn verbose_option() -> clap::Arg {
         .action(clap::ArgAction::Count)
 }
 
+/// The command line, rebuilt from what clap parsed rather than redacted in place, so it can't disagree
+/// with clap about which argument a value belongs to.
+pub(super) fn command_line(definition: &clap::Command, matches: &clap::ArgMatches, redacts: &[String]) -> String {
+    let mut line = vec![definition.get_bin_name().unwrap_or("app").to_owned()];
+    let mut level = Some((definition, matches));
+
+    while let Some((command, matches)) = level {
+        let subcommand = matches.subcommand();
+        let mut words = Vec::new();
+        for argument in command.get_arguments() {
+            let id = argument.get_id().as_str();
+            // Clap copies a global option to the subcommand's matches, which show it instead...
+            if matches.value_source(id) != Some(ValueSource::CommandLine)
+                || (argument.is_global_set() && subcommand.is_some())
+            {
+                continue;
+            }
+            words.extend(words_of(argument, matches, is_redacted(argument, redacts)));
+        }
+        words.sort_by_key(|(index, _)| *index);
+        line.extend(words.into_iter().map(|(_, word)| word));
+
+        // An external subcommand has no definition to redact its arguments by, so only its name shows...
+        level = subcommand.and_then(|(name, matches)| {
+            line.push(quote(name));
+            Some((command.find_subcommand(name)?, matches))
+        });
+    }
+
+    line.join(" ")
+}
+
+/// Each word comes with its position on the command line.
+fn words_of(argument: &clap::Arg, matches: &clap::ArgMatches, redacted: bool) -> Vec<(usize, String)> {
+    let id = argument.get_id().as_str();
+    let mut indices = matches.indices_of(id).into_iter().flatten();
+    let mut index = || indices.next().unwrap_or(usize::MAX);
+    let flag = match (argument.get_long(), argument.get_short()) {
+        (Some(long), _) => format!("--{long}"),
+        (None, Some(short)) => format!("-{short}"),
+        (None, None) => String::new(),
+    };
+
+    if !argument.get_action().takes_values() {
+        let times = match argument.get_action() {
+            clap::ArgAction::Count => matches.get_count(id).into(),
+            _ => 1,
+        };
+        return vec![(index(), vec![flag; times].join(" "))];
+    }
+
+    let mut words = Vec::new();
+    for values in matches.get_raw_occurrences(id).into_iter().flatten() {
+        let mut values = values.peekable();
+        if values.peek().is_none() {
+            words.push((index(), flag.clone()));
+        }
+        for value in values {
+            let value = value.to_string_lossy();
+            let value = if redacted { redact(&value) } else { quote(&value) };
+            let word = if flag.is_empty() {
+                value
+            } else {
+                format!("{flag}={value}")
+            };
+            words.push((index(), word));
+        }
+    }
+
+    words
+}
+
+fn quote(word: &str) -> String {
+    shlex::try_quote(word).map_or_else(|_| word.to_owned(), std::borrow::Cow::into_owned)
+}
+
+/// Either spelling matches, since the `api_token` field is the `--api-token` option.
+fn is_redacted(argument: &clap::Arg, redacts: &[String]) -> bool {
+    let normalize = |name: &str| name.replace('-', "_").to_ascii_lowercase();
+    let names: Vec<_> = std::iter::once(argument.get_id().as_str())
+        .chain(argument.get_long())
+        .chain(argument.get_all_aliases().into_iter().flatten())
+        .map(normalize)
+        .collect();
+
+    redacts.iter().any(|redact| names.contains(&normalize(redact)))
+}
+
 pub fn is_global_option(argument: &std::ffi::OsStr) -> bool {
     let Some(argument) = argument.to_str() else {
         return false;
     };
 
     if let Some(long) = argument.strip_prefix("--") {
-        return GLOBAL_OPTIONS.iter().any(|(name, _)| *name == long);
+        return is_global_long(long);
     }
-    argument.strip_prefix('-').is_some_and(|flags| {
-        !flags.is_empty()
-            && flags
-                .chars()
-                .all(|flag| GLOBAL_OPTIONS.iter().any(|(_, short)| *short == flag))
-    })
+    argument
+        .strip_prefix('-')
+        .is_some_and(|flags| !flags.is_empty() && flags.chars().all(is_global_short))
 }
 
 /// A parse error as console error text, with Laravel's headline and without clap's tips.
@@ -327,15 +402,10 @@ fn parser_message(error: &clap::Error) -> Option<String> {
             argument(Context::InvalidArg)?,
         ),
         Kind::TooFewValues | Kind::WrongNumberOfValues => {
-            let expected = number(if error.kind() == Kind::TooFewValues {
-                Context::MinValues
+            let (expected, minimum) = if error.kind() == Kind::TooFewValues {
+                (number(Context::MinValues)?, "at least ")
             } else {
-                Context::ExpectedNumValues
-            })?;
-            let minimum = if error.kind() == Kind::TooFewValues {
-                "at least "
-            } else {
-                ""
+                (number(Context::ExpectedNumValues)?, "")
             };
             let unit = if *expected == 1 { "value" } else { "values" };
             format!(
@@ -388,5 +458,86 @@ fn placeholderless(argument: &str) -> String {
             .trim_end_matches("...")
             .to_owned(),
         None => format!("<{}>", argument.trim_matches(['[', ']', '<', '>', '.'])),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_line_shows_what_was_given_and_redacts_values_by_any_name() {
+        #[expect(dead_code, reason = "only the definitions matter")]
+        #[derive(clap::Parser)]
+        #[command(name = "app")]
+        struct App {
+            #[command(subcommand)]
+            command: Commands,
+        }
+        #[expect(dead_code, reason = "only the definitions matter")]
+        #[derive(clap::Subcommand)]
+        enum Commands {
+            #[command(name = "keys")]
+            Keys {
+                #[arg(short = 'k', long = "api-key", visible_alias = "credential")]
+                api_key: Vec<String>,
+                #[arg(short)]
+                owner: Option<String>,
+                #[arg(long, num_args = 0..=1, require_equals = true)]
+                force: Option<Option<String>>,
+                #[arg(long, default_value = "s3")]
+                disk: String,
+                #[command(subcommand)]
+                action: Option<Action>,
+            },
+        }
+        #[expect(dead_code, reason = "only the definitions matter")]
+        #[derive(clap::Subcommand)]
+        enum Action {
+            Set {
+                secret: Vec<String>,
+            },
+            #[command(external_subcommand)]
+            Other(Vec<String>),
+        }
+
+        let line = |input: &str, redacts: &[&str]| {
+            let command = <App as clap::CommandFactory>::command().args(global_options());
+            let mut root = with_local_verbosity(command);
+            let matches = root.try_get_matches_from_mut(input.split(' ')).unwrap();
+            command_line(
+                &root,
+                &matches,
+                &redacts.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            )
+        };
+
+        for (input, redacts, expected) in [
+            ("app keys", &[][..], "app keys"),
+            (
+                "app keys -k abc -o Ann --api-key defg",
+                &[],
+                "app keys --api-key=abc -o=Ann --api-key=defg",
+            ),
+            ("app -n keys -vv", &[], "app keys --no-interaction --verbose --verbose"),
+            ("app keys --force", &[], "app keys --force"),
+            ("app keys --force=x --disk s3", &[], "app keys --force=x --disk=s3"),
+            ("app keys -k abc", &["api_key"], "app keys --api-key=[3 bytes redacted]"),
+            ("app keys -k abc", &["API-KEY"], "app keys --api-key=[3 bytes redacted]"),
+            (
+                "app keys --credential a",
+                &["credential"],
+                "app keys --api-key=[1 byte redacted]",
+            ),
+            ("app keys -k abc", &["key"], "app keys --api-key=abc"),
+            (
+                "app keys set abc defg",
+                &["secret"],
+                "app keys set [3 bytes redacted] [4 bytes redacted]",
+            ),
+            ("app keys rotate --secret=abc", &["secret"], "app keys rotate"),
+        ] {
+            assert_eq!(line(input, redacts), expected, "{input} {redacts:?}");
+        }
     }
 }

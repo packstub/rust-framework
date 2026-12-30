@@ -5,6 +5,17 @@
 
 extern crate self as laravel;
 
+// Cargo builds this crate before every other crate with a `database` feature, so this is the only error.
+#[cfg(all(
+    feature = "database",
+    not(any(
+        feature = "database-sqlite",
+        feature = "database-postgres",
+        feature = "database-mysql"
+    ))
+))]
+compile_error!("enable a database driver feature: `database-sqlite`, `database-postgres` or `database-mysql`");
+
 #[doc(hidden)]
 pub mod auth;
 #[doc(hidden)]
@@ -20,6 +31,8 @@ pub mod crypt;
 pub mod db;
 pub mod embed;
 #[doc(hidden)]
+pub mod enums;
+#[doc(hidden)]
 pub mod error;
 #[doc(hidden)]
 pub mod errors;
@@ -32,6 +45,7 @@ pub mod hash;
 pub mod html;
 #[doc(hidden)]
 pub mod http;
+pub mod lang;
 pub mod lottery;
 #[doc(hidden)]
 pub mod mail;
@@ -60,6 +74,7 @@ pub use crate::clock::now;
 pub use crate::config::config;
 pub use crate::container::resolve;
 pub use crate::context::{once, once_for};
+pub use crate::enums::Enum;
 pub use crate::error::{Error, ErrorContext, OrAbort, Result, abort, abort_if, abort_unless, abort_with, report};
 
 /// The framework's version, which every crate of the framework shares.

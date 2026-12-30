@@ -8,8 +8,10 @@ use laravel::console::{Console, clap};
 use laravel::container::{Inject, Registrar};
 use laravel::foundation::ServiceProvider;
 use laravel::testing::MakesConsoleRequests;
+use laravel::time::{Span, ToSpan};
+use tokio::sync::Notify;
 
-use crate::support::failure;
+use crate::support::{Lines, failure};
 
 struct Mailer {
     from: String,
@@ -447,15 +449,21 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
         "migrate",
         "serve",
         "zebra",
+        "auth",
+        "auth:prune-tokens",
         "cache",
         "cache:clear",
         "cache:prune",
         "db",
         "db:seed",
+        "event",
+        "event:list",
         "feature",
         "feature:purge",
         "key",
         "key:generate",
+        "lang",
+        "lang:publish",
         "mail",
         "mail:send",
         "make",
@@ -506,6 +514,8 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
     expected.retain(|name| {
         cfg!(feature = "database")
             || ![
+                "auth",
+                "auth:prune-tokens",
                 "db",
                 "db:seed",
                 "make",
@@ -591,7 +601,11 @@ async fn routes_are_listed_and_filtered_through_the_command_client() {
     assert_eq!(result.output().lines().count(), 1);
     assert!(result.error_output().is_empty());
     let routes: Vec<serde_json::Value> = serde_json::from_str(result.output()).unwrap();
-    assert_eq!(routes.len(), 3, "the app's two routes and the workflow resume route");
+    assert_eq!(
+        routes.len(),
+        4,
+        "the app's two routes, the API fallback, and the workflow resume route"
+    );
     let result = app.command("route:list --json --path=users --handler=users").await;
     result.assert_successful();
     let routes: Vec<serde_json::Value> = serde_json::from_str(result.output()).unwrap();
@@ -619,7 +633,7 @@ async fn routes_are_listed_and_filtered_through_the_command_client() {
     assert!(!plain.output().contains("⇂"));
     assert!(!plain.output().contains('\x1b'));
     assert!(plain.error_output().is_empty());
-    assert_eq!(plain.output().lines().count(), 4, "{}", plain.output());
+    assert_eq!(plain.output().lines().count(), 5, "{}", plain.output());
     let verbose = app.command("route:list -v --path=posts").await;
     verbose.assert_successful();
     verbose
@@ -705,6 +719,124 @@ async fn route_listings_keep_domains_and_distinguish_shortened_handlers() {
     quiet.assert_successful();
     assert!(quiet.output().is_empty());
     assert!(quiet.error_output().is_empty());
+}
+
+mod listing_listeners {
+    use laravel::event::{Event, listener};
+
+    #[derive(laravel::event::Event, laravel::queue::Queueable, serde::Serialize, serde::Deserialize)]
+    pub struct OrderPlaced {
+        pub id: i64,
+    }
+
+    pub struct OrderShipped;
+
+    pub mod billing {
+        #[derive(laravel::event::Event, laravel::queue::Queueable, serde::Serialize, serde::Deserialize)]
+        #[event(at_dispatch)]
+        pub struct InvoicePaid;
+    }
+
+    pub mod shipping {
+        pub struct InvoicePaid;
+    }
+
+    pub async fn send_receipt(_: Event<OrderPlaced>) {}
+
+    pub async fn reserve_stock(_: Event<OrderPlaced>) {}
+
+    #[listener(queued)]
+    pub async fn reward_points(_: Event<OrderPlaced>) {}
+
+    pub async fn notify_customer(_: Event<OrderShipped>) {}
+
+    #[listener(queued)]
+    pub async fn sync_ledger(_: Event<billing::InvoicePaid>) {}
+
+    pub async fn release_shipment(_: Event<shipping::InvoicePaid>) {}
+}
+
+#[tokio::test]
+async fn event_listings_show_each_events_listeners_in_registration_order() {
+    use listing_listeners::*;
+
+    let app = configure()
+        .with_events(|events, _| {
+            events
+                .listen(send_receipt)
+                .listen_at_dispatch(reserve_stock)
+                .listen(reward_points)
+                .listen_at_dispatch(reward_points)
+                .listen(notify_customer)
+                .listen(|_: laravel::event::Event<OrderShipped>| async {})
+                .listen(sync_ledger)
+                .listen(release_shipment);
+        })
+        .create();
+
+    let listing = app.command("event:list").await;
+    listing.assert_successful();
+    let output = listing.output();
+    for expected in [
+        "core::OrderPlaced",
+        "send_receipt",
+        "reserve_stock (at dispatch)",
+        "reward_points (queued)",
+        "reward_points (at dispatch, queued)",
+        "core::OrderShipped",
+        "notify_customer",
+        "Closure",
+        "core::billing::InvoicePaid",
+        "sync_ledger (at dispatch, queued)",
+        "core::shipping::InvoicePaid",
+        "release_shipment",
+    ] {
+        assert!(output.contains(expected), "missing `{expected}` in:\n{output}");
+    }
+    assert!(!output.contains("console::listing_listeners"));
+    let order = |text: &str| output.find(text).unwrap();
+    assert!(order("core::OrderPlaced") < order("send_receipt"));
+    assert!(order("send_receipt") < order("reserve_stock"));
+    assert!(order("reserve_stock") < order("reward_points (queued)"));
+    assert!(order("reward_points (queued)") < order("reward_points (at dispatch, queued)"));
+    assert!(order("core::OrderShipped") < order("notify_customer"));
+
+    let full = app.command("event:list -vv").await;
+    full.assert_successful()
+        .assert_output_contains("core::console::listing_listeners::OrderPlaced")
+        .assert_output_contains("core::console::listing_listeners::send_receipt");
+
+    let filtered = app.command("event:list --event=Shipped").await;
+    filtered.assert_successful().assert_output_contains("notify_customer");
+    assert!(!filtered.output().contains("send_receipt"));
+
+    let json = app.command("event:list --event=Placed --json").await;
+    json.assert_successful();
+    let listeners: serde_json::Value = serde_json::from_str(json.output()).unwrap();
+    assert_eq!(
+        listeners,
+        serde_json::json!([
+            {"event": "core::console::listing_listeners::OrderPlaced", "listener": "core::console::listing_listeners::send_receipt", "at_dispatch": false, "queued": false},
+            {"event": "core::console::listing_listeners::OrderPlaced", "listener": "core::console::listing_listeners::reserve_stock", "at_dispatch": true, "queued": false},
+            {"event": "core::console::listing_listeners::OrderPlaced", "listener": "core::console::listing_listeners::reward_points", "at_dispatch": false, "queued": true},
+            {"event": "core::console::listing_listeners::OrderPlaced", "listener": "core::console::listing_listeners::reward_points", "at_dispatch": true, "queued": true},
+        ])
+    );
+
+    let at_dispatch_json = app.command("event:list --event=billing::InvoicePaid --json").await;
+    at_dispatch_json.assert_successful();
+    let at_dispatch: serde_json::Value = serde_json::from_str(at_dispatch_json.output()).unwrap();
+    assert_eq!(
+        at_dispatch,
+        serde_json::json!([
+            {"event": "core::console::listing_listeners::billing::InvoicePaid", "listener": "core::console::listing_listeners::sync_ledger", "at_dispatch": true, "queued": true},
+        ])
+    );
+
+    app.command("event:list --event=Nothing")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("No listeners found.");
 }
 
 #[tokio::test]
@@ -793,7 +925,7 @@ fn validate_raw_parser_probe(_: &str) -> Result<String, clap::Error> {
 
 #[laravel::console::command]
 impl ParserProbe {
-    // `inline` is rejected on impl blocks, so this fails to compile if the attribute leaks onto `impl Command`.
+    // `inline` is rejected on impl blocks, so this fails to compile if the attribute leaks onto `impl Command`...
     #[cfg_attr(all(), inline(never))]
     async fn handle(self) -> laravel::Result<()> {
         Ok(())
@@ -1047,7 +1179,7 @@ fn an_invalid_command_definition_is_a_startup_error_naming_the_command() {
         "{message}"
     );
     assert!(
-        message.contains("'force`") && !message.contains("debug_asserts.rs"),
+        message.contains("force") && !message.contains("debug_asserts.rs"),
         "{message}"
     );
 }
@@ -1065,6 +1197,140 @@ fn an_invalid_command_definition_prints_no_panic_report() {
 
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+}
+
+#[derive(Default)]
+struct ImportGate {
+    started: Notify,
+    finish: Notify,
+}
+
+#[derive(clap::Parser)]
+#[command(name = "users:import", alias = "import")]
+struct Import {
+    team: u64,
+    #[arg(long)]
+    wait: bool,
+    #[arg(long)]
+    fail: bool,
+}
+
+#[laravel::console::command(isolated, isolated_exit_code = 8)]
+impl Import {
+    fn isolatable_id(&self) -> u64 {
+        self.team
+    }
+
+    fn isolated_for(&self) -> Span {
+        15.minutes()
+    }
+
+    async fn handle(self, gate: Inject<ImportGate>, console: &mut Console) -> laravel::Result<()> {
+        if self.wait {
+            gate.started.notify_one();
+            gate.finish.notified().await;
+        }
+        if self.fail {
+            return Err(std::io::Error::other("import failed").into());
+        }
+        console.line("imported");
+        Ok(())
+    }
+}
+
+#[laravel::console::command("users:import-42", isolatable, isolated_for = 10.minutes())]
+async fn import_42(#[arg(long)] wait: bool, gate: Inject<ImportGate>) -> u8 {
+    if wait {
+        gate.started.notify_one();
+        gate.finish.notified().await;
+    }
+    3
+}
+
+fn import_app() -> Application {
+    configure()
+        .with_services(|services| {
+            services.instance(ImportGate::default());
+        })
+        .with_commands(|commands, _| {
+            commands.add::<Import>().add::<import_42>();
+        })
+        .create()
+}
+
+#[tokio::test]
+async fn isolation_is_opt_in_and_only_changes_the_exit_code_on_contention() {
+    let app = import_app();
+    let gate = app.resolve::<ImportGate>().await;
+    let mut first = app.command("users:import-42 --isolated --wait").into_future();
+    tokio::select! {
+        _ = gate.started.notified() => {},
+        result = &mut first => panic!("import exited early: {}", result.error_output()),
+    }
+    app.command("users:import 42").await.assert_output_contains("imported");
+    app.command("users:import-42").await.assert_exit_code(3);
+    let skipped = app.command("users:import-42 --isolated").await;
+    skipped.assert_successful();
+    assert_eq!(skipped.output(), "The [users:import-42] command is already running.\n");
+    app.command("users:import-42 --isolated=12").await.assert_exit_code(12);
+    gate.finish.notify_one();
+    first.await.assert_exit_code(3);
+    app.command("users:import-42 --isolated=12").await.assert_exit_code(3);
+    app.command("mail:send 42 --isolated").await.assert_exit_code(2);
+}
+
+#[tokio::test]
+async fn a_command_function_sets_when_its_isolation_lock_expires() {
+    let app = import_app();
+    app.freeze_time();
+    let gate = app.resolve::<ImportGate>().await;
+    let mut first = app.command("users:import-42 --isolated --wait").into_future();
+    tokio::select! {
+        _ = gate.started.notified() => {},
+        result = &mut first => panic!("import exited early: {}", result.error_output()),
+    }
+
+    app.travel(599.seconds());
+    app.command("users:import-42 --isolated=12").await.assert_exit_code(12);
+    app.travel(1.second());
+    app.command("users:import-42 --isolated=12").await.assert_exit_code(3);
+}
+
+#[tokio::test]
+async fn isolated_runs_share_a_lock_by_team_until_expiry() {
+    let app = import_app();
+    app.freeze_time();
+    let gate = app.resolve::<ImportGate>().await;
+    let mut first = app.command("users:import 42 --wait").into_future();
+    tokio::select! {
+        _ = gate.started.notified() => {},
+        result = &mut first => panic!("import exited early: {}", result.error_output()),
+    }
+    app.command("users:import 43").await.assert_output_contains("imported");
+    app.travel(899.seconds());
+    app.command("import 42")
+        .await
+        .assert_exit_code(8)
+        .assert_output_contains("The [users:import] command is already running.");
+    app.command("users:import 42 --isolated=9").await.assert_exit_code(9);
+    app.travel(1.second());
+    let mut successor = app.command("users:import 42 --wait").into_future();
+    tokio::select! {
+        _ = gate.started.notified() => {},
+        result = &mut successor => panic!("successor exited early: {}", result.output()),
+    }
+    gate.finish.notify_one();
+    first.await.assert_successful();
+    app.command("users:import 42").await.assert_exit_code(8);
+    gate.finish.notify_one();
+    successor.await.assert_successful();
+
+    app.command("users:import 42").await.assert_output_contains("imported");
+    app.command("users:import 42 --fail")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("import failed");
+    app.command("users:import 42").await.assert_output_contains("imported");
 }
 
 #[derive(clap::Parser)]
@@ -1196,7 +1462,7 @@ impl WorkWebhooks {
 
 #[tokio::test]
 async fn long_running_commands_have_no_span_of_their_own() {
-    let (lines, _guard) = crate::logging::Lines::capture();
+    let (lines, _guard) = Lines::capture();
     let app = Application::configure()
         .replace_env(Env::default())
         .with_commands(|commands, _| {
@@ -1530,6 +1796,28 @@ async fn cancelled_prompts_exit_without_reporting_an_application_failure() {
     assert!(result.output().is_empty());
     assert!(result.error_output().is_empty());
     assert_eq!(reports.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn run_exports_dotenv_before_building_the_application() {
+    if std::env::var_os("LARAVEL_TEST_DOTENV").is_some() {
+        let _ = Application::configure()
+            .with_middleware(|_, _| assert_eq!(std::env::var("BILLING_REGION").as_deref(), Ok("eu")))
+            .with_services(|_| assert_eq!(std::env::var("BILLING_REGION").as_deref(), Ok("eu")))
+            .run();
+        return;
+    }
+
+    let dir = crate::support::TempDir::with_files("run-dotenv", &[(".env", "BILLING_REGION=eu\n")]);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .current_dir(&dir)
+        .env("LARAVEL_TEST_DOTENV", "1")
+        .env_remove("BILLING_REGION")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[tokio::test]

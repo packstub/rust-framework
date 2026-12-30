@@ -48,7 +48,7 @@ pub(crate) fn expand(function: ItemFn) -> syn::Result<TokenStream> {
 
     // rustc checks the bounds at the call and again at the `.await`, and reports them once per span...
     let span = syntax::output_span(signature);
-    // A closure rather than a nested function, so the body can still name the impl's `Self`.
+    // A closure rather than a nested function, so the body can still name the impl's `Self`...
     let call = if bindings.is_empty() {
         quote_spanned!(span=> ::laravel::once(async || #output #body).await)
     } else {

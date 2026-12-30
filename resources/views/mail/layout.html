@@ -3,7 +3,7 @@
     blocks. Colors are Tailwind's zinc scale as hex, since mail clients don't read OKLCH.
 -#}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="{{ mail_locale() }}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -16,8 +16,8 @@ body { margin: 0; padding: 0; background-color: #ffffff; }
 .content h2 { margin: 32px 0 16px; color: #09090b; font-size: 20px; font-weight: 600; line-height: 1.3; letter-spacing: -0.01em; }
 .content h3 { margin: 24px 0 12px; color: #09090b; font-size: 16px; font-weight: 600; line-height: 1.4; }
 .content p { margin: 0 0 16px; }
-.content a { color: #09090b; text-decoration: underline; }
-.fine-print a { color: #71717b; text-decoration: underline; }
+.content a { color: #09090b; text-decoration: underline; word-wrap: break-word; overflow-wrap: anywhere; }
+.fine-print a { color: #71717b; text-decoration: underline; word-wrap: break-word; overflow-wrap: anywhere; }
 .content strong, .content b { color: #09090b; font-weight: 600; }
 .content ul, .content ol { margin: 0 0 16px; padding-left: 24px; }
 .content li { margin: 0 0 4px; }

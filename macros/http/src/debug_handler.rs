@@ -1,7 +1,7 @@
 use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
 use syn::spanned::Spanned;
-use syn::{FnArg, ItemFn, ReturnType};
+use syn::{ItemFn, ReturnType};
 
 use crate::syntax;
 
@@ -13,21 +13,11 @@ pub(crate) fn expand(function: ItemFn) -> syn::Result<TokenStream> {
         "`debug_handler` requires a safe async function without generic parameters",
     )?;
 
-    let mut types = Vec::new();
-    for input in &signature.inputs {
-        let FnArg::Typed(argument) = input else {
-            return Err(syn::Error::new_spanned(
-                input,
-                "`debug_handler` requires a function without `self`",
-            ));
-        };
-        types.push(&*argument.ty);
-    }
+    let types = crate::argument_types(signature, "`debug_handler` requires a function without `self`")?;
 
     let debug = quote!(::laravel::routing::__debug);
-    let last = types.len().checked_sub(1);
     let arguments = types.iter().enumerate().map(|(index, ty)| {
-        if Some(index) == last {
+        if index + 1 == types.len() {
             quote_spanned!(ty.span()=> #debug::last_argument::<#ty, _>();)
         } else {
             quote_spanned!(ty.span()=> #debug::argument::<#ty>();)

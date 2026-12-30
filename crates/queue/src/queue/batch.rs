@@ -32,13 +32,19 @@ use self::unsupported::Store;
 pub struct BatchId(uuid::Uuid);
 
 impl BatchId {
-    #[doc(hidden)]
-    pub fn generate() -> Self {
-        Self(crate::str::uuid7())
-    }
-
     pub(crate) const fn into_uuid(self) -> uuid::Uuid {
         self.0
+    }
+}
+
+/// Framework-only constructors on [`BatchId`].
+pub trait BatchIdInternals: Sized {
+    fn generate() -> Self;
+}
+
+impl BatchIdInternals for BatchId {
+    fn generate() -> Self {
+        Self(crate::str::uuid7())
     }
 }
 
@@ -100,6 +106,15 @@ impl BatchSpec {
         self.jobs.iter().flat_map(Chain::member_ids).collect()
     }
 
+    pub(crate) fn inherit_routing(&mut self, connection: Option<&str>, queue: Option<&str>) {
+        if self.options.connection.is_none() {
+            self.options.connection = connection.map(str::to_owned);
+        }
+        if self.options.queue.is_none() {
+            self.options.queue = queue.map(str::to_owned);
+        }
+    }
+
     pub(crate) async fn dispatch_after_commit(
         self,
         context: Context,
@@ -122,7 +137,9 @@ impl BatchSpec {
         Box::pin(async move {
             let manager = QueueManager::of(context.services());
             let id = self.id;
-            let continues = continuation.is_some();
+            if let Some((chain, _)) = &continuation {
+                self.inherit_routing(chain.connection.as_deref(), chain.queue.as_deref());
+            }
             self.options.continuation = continuation.map(|(chain, member_of)| Continuation { chain, member_of });
             if manager.fakes.record_batch(&self) {
                 return Ok(id);
@@ -145,16 +162,14 @@ impl BatchSpec {
                 Created::Pending => {}
             }
 
-            let options = self.options.clone();
-            match push(&manager, &store, id, &options, self.jobs, &context, &values).await {
-                Err(error) if continues => {
-                    if let Some(continuation) = &options.continuation {
-                        continuation.chain.call_catch(&error, &context).await;
-                    }
-                    context.report(error);
-                }
-                pushed => pushed?,
+            if let Err(error) = push(&manager, &store, id, &self.options, self.jobs, &context, &values).await {
+                let Some(continuation) = &self.options.continuation else {
+                    return Err(error);
+                };
+                continuation.chain.call_catch(&error, &context).await;
+                context.report(error);
             }
+
             Ok(id)
         })
     }
@@ -182,12 +197,16 @@ async fn push(
 
         let chain = match chain.into_bulk_payload(manager, values, Some(id)) {
             Ok(Ok((payload, connection, queue))) => {
-                if manager.fakes.record(&payload, &connection, &queue, Duration::ZERO) {
+                if manager
+                    .fakes
+                    .record(&payload, &connection, &queue, Duration::ZERO)
+                    .is_faked()
+                {
                     continue;
                 }
                 if !bulk.goes_to(&connection, &queue) {
                     if let Err((error, unpushed)) = bulk.flush(context).await {
-                        return skip(store, id, error, [unpushed, members], jobs, context).await;
+                        return skip(store, id, error, [unpushed, members].concat(), jobs, context).await;
                     }
                     bulk = Bulk::new(connection, queue);
                 }
@@ -197,12 +216,12 @@ async fn push(
             Ok(Err(chain)) => chain,
             Err(error) => {
                 let waiting = std::mem::take(&mut bulk.members);
-                return skip(store, id, error, [waiting, members], jobs, context).await;
+                return skip(store, id, error, [waiting, members].concat(), jobs, context).await;
             }
         };
 
         if let Err((error, unpushed)) = bulk.flush(context).await {
-            return skip(store, id, error, [unpushed, members], jobs, context).await;
+            return skip(store, id, error, [unpushed, members].concat(), jobs, context).await;
         }
         let connection = chain
             .connection
@@ -216,12 +235,12 @@ async fn push(
             continue;
         }
 
-        return skip(store, id, error, [members, Vec::new()], jobs, context).await;
+        return skip(store, id, error, members, jobs, context).await;
     }
 
     match bulk.flush(context).await {
         Ok(()) => Ok(()),
-        Err((error, unpushed)) => skip(store, id, error, [unpushed, Vec::new()], jobs, context).await,
+        Err((error, unpushed)) => skip(store, id, error, unpushed, jobs, context).await,
     }
 }
 
@@ -229,16 +248,15 @@ async fn skip(
     store: &Store,
     id: BatchId,
     error: Error,
-    unpushed: [Vec<uuid::Uuid>; 2],
+    mut unpushed: Vec<uuid::Uuid>,
     rest: impl Iterator<Item = Chain>,
     context: &Context,
 ) -> Result<()> {
     store.cancel(id).await?;
-    let unpushed: Vec<_> = unpushed
-        .into_iter()
-        .flatten()
-        .chain(rest.flat_map(|chain| chain.member_ids().collect::<Vec<_>>()))
-        .collect();
+    for chain in rest {
+        unpushed.extend(chain.member_ids());
+    }
+
     if let Some((first, rest)) = unpushed.split_first() {
         record(
             id,
@@ -415,11 +433,15 @@ async fn fire(id: BatchId, reached: Reached, error: Option<&Error>, context: &Co
                     continuation.chain.call_catch(error, context).await;
                 }
             }
-            for callback in options.then.iter().filter(|_| then) {
-                callback.call(Point::Then(&batch), context).await;
+            if then {
+                for callback in &options.then {
+                    callback.call(Point::Then(&batch), context).await;
+                }
             }
-            for callback in options.finally.iter().filter(|_| finally) {
-                callback.call(Point::Finally(&batch), context).await;
+            if finally {
+                for callback in &options.finally {
+                    callback.call(Point::Finally(&batch), context).await;
+                }
             }
         }
         Ok(None) => {}
@@ -544,9 +566,20 @@ pub struct Batch {
     finished_at: Option<Timestamp>,
 }
 
-impl Batch {
-    #[doc(hidden)]
-    pub fn new(
+/// Framework-only constructors on [`Batch`].
+pub trait BatchInternals: Sized {
+    fn new(
+        id: BatchId,
+        name: Option<String>,
+        counts: (u64, u64, u64),
+        created_at: Timestamp,
+        cancelled_at: Option<Timestamp>,
+        finished_at: Option<Timestamp>,
+    ) -> Self;
+}
+
+impl BatchInternals for Batch {
+    fn new(
         id: BatchId,
         name: Option<String>,
         (total_jobs, pending_jobs, failed_jobs): (u64, u64, u64),
@@ -573,12 +606,14 @@ impl Batch {
             finished_at,
         }
     }
+}
 
+impl Batch {
     fn pending(spec: &BatchSpec, cancelled: bool) -> Self {
         let total = u64::try_from(spec.member_ids().len()).unwrap_or(u64::MAX);
-        let now = Timestamp::try_from(crate::clock::system_now()).unwrap_or(Timestamp::UNIX_EPOCH);
+        let now = crate::clock::system_timestamp();
 
-        Self::new(
+        <Self as BatchInternals>::new(
             spec.id,
             spec.name.clone(),
             (total, total, 0),
@@ -679,28 +714,24 @@ impl Batch {
 /// [`queue::batch`](super::batch) and [`Attempt::add_to_batch`](super::Attempt::add_to_batch)
 /// accept this trait. A generic helper forwards the inferred `Kind` with a bound such as
 /// `impl IntoBatchJobs<Kind>`.
-pub trait IntoBatchJobs<Kind = ()>: Sealed<Kind> {
-    /// Encode the jobs, each as a chain.
-    #[doc(hidden)]
-    fn into_chains(self) -> Result<Vec<Chain>>;
-}
+pub trait IntoBatchJobs<Kind = ()>: private::SealedJobs<Kind> {}
 
 /// One job of a batch, which is either a job or a chain of jobs.
-pub trait IntoBatchJob: Sealed {
-    /// Encode the job as a chain.
-    #[doc(hidden)]
-    fn into_chain(self) -> Result<Chain>;
+pub trait IntoBatchJob: private::SealedJob {}
+
+pub(super) mod private {
+    use super::{Chain, Result};
+
+    pub trait SealedJobs<Kind = ()> {
+        fn into_chains(self) -> Result<Vec<Chain>>;
+    }
+
+    pub trait SealedJob {
+        fn into_chain(self) -> Result<Chain>;
+    }
 }
 
-mod private {
-    pub trait Sealed<Kind = ()> {}
-}
-
-use private::Sealed;
-
-impl<J: Job> Sealed for J {}
-
-impl<J: Job> IntoBatchJob for J {
+impl<J: Job> private::SealedJob for J {
     fn into_chain(self) -> Result<Chain> {
         Ok(Chain {
             jobs: vec![Link::new(self)?],
@@ -709,45 +740,43 @@ impl<J: Job> IntoBatchJob for J {
     }
 }
 
-impl Sealed for super::PendingChain {}
+impl<J: Job> IntoBatchJob for J {}
 
-impl IntoBatchJob for super::PendingChain {
+impl private::SealedJob for super::PendingChain {
     fn into_chain(self) -> Result<Chain> {
         Self::into_chain(self)
     }
 }
 
-impl<J: Job> IntoBatchJobs for J {
+impl IntoBatchJob for super::PendingChain {}
+
+impl<B: IntoBatchJob> private::SealedJobs for B {
     fn into_chains(self) -> Result<Vec<Chain>> {
-        Ok(vec![IntoBatchJob::into_chain(self)?])
+        Ok(vec![self.into_chain()?])
     }
 }
 
-impl IntoBatchJobs for super::PendingChain {
+impl<B: IntoBatchJob> IntoBatchJobs for B {}
+
+impl<I: IntoIterator<Item: IntoBatchJob>> private::SealedJobs<Iterable> for I {
     fn into_chains(self) -> Result<Vec<Chain>> {
-        Ok(vec![IntoBatchJob::into_chain(self)?])
+        self.into_iter().map(private::SealedJob::into_chain).collect()
     }
 }
 
-impl<I: IntoIterator<Item: IntoBatchJob>> Sealed<Iterable> for I {}
-
-impl<I: IntoIterator<Item: IntoBatchJob>> IntoBatchJobs<Iterable> for I {
-    fn into_chains(self) -> Result<Vec<Chain>> {
-        self.into_iter().map(IntoBatchJob::into_chain).collect()
-    }
-}
+impl<I: IntoIterator<Item: IntoBatchJob>> IntoBatchJobs<Iterable> for I {}
 
 macro_rules! tuple_batch_jobs {
     ($($name:ident),+) => {
-        impl<$($name: IntoBatchJob),+> Sealed for ($($name,)+) {}
-
-        impl<$($name: IntoBatchJob),+> IntoBatchJobs for ($($name,)+) {
+        impl<$($name: IntoBatchJob),+> private::SealedJobs for ($($name,)+) {
             #[expect(non_snake_case, reason = "the bindings reuse the type parameters' names")]
             fn into_chains(self) -> Result<Vec<Chain>> {
                 let ($($name,)+) = self;
                 Ok(vec![$($name.into_chain()?),+])
             }
         }
+
+        impl<$($name: IntoBatchJob),+> IntoBatchJobs for ($($name,)+) {}
     };
 }
 
@@ -907,16 +936,16 @@ impl IntoFuture for PendingBatch {
     }
 }
 
-impl super::chain::sealed::Sealed for PendingBatch {}
-
-/// A batch can be a step of a chain, and the chain continues once every job of the batch has run.
-impl IntoJobs for PendingBatch {
+impl super::chain::sealed::Sealed for PendingBatch {
     fn into_links(self) -> Result<Vec<Link>> {
         Ok(vec![Link::Batch {
             batch: Box::new(self.spec?),
         }])
     }
 }
+
+/// A batch can be a step of a chain, and the chain continues once every job of the batch has run.
+impl IntoJobs for PendingBatch {}
 
 #[cfg(not(feature = "database"))]
 mod unsupported {

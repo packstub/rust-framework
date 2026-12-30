@@ -1,4 +1,3 @@
-use super::failed::{not_kept, retry_job};
 use crate::Result;
 use crate::console::markup::clean;
 use crate::console::{Commands, Console, clap};
@@ -6,6 +5,7 @@ use crate::container::Inject;
 use crate::queue::QueueManager;
 use crate::queue::batch::BatchId;
 use crate::queue::batch::store::{Prune, Store};
+use crate::queue::retry::{not_kept, retry_job};
 
 pub(super) fn register(commands: &mut Commands) {
     commands.add::<RetryBatch>().add::<PruneBatches>();

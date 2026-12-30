@@ -6,10 +6,74 @@
 
 use std::collections::HashMap;
 
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as _};
+use serde::ser::SerializeStruct as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::Model;
 use crate::Result;
+
+/// The stored form of one queued model: its key, plus the connection to reload it from when that
+/// differs from the connection its queries use by default (`{"key": 42, "connection": "tenant"}`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct QueuedKey<K> {
+    pub key: K,
+    pub connection: Option<String>,
+}
+
+impl<K: Clone> QueuedKey<K> {
+    pub fn of<M: Model<Key = K>>(model: &M) -> Self {
+        let connection = model.__connection().name().and_then(|name| {
+            let is_default = match M::META.connection {
+                Some(default) => name == default,
+                None => name == crate::db::manager().configured_default_connection_name(),
+            };
+            (!is_default).then(|| name.to_owned())
+        });
+
+        Self {
+            key: M::META.key.get(model).clone(),
+            connection,
+        }
+    }
+}
+
+impl<K: Serialize> Serialize for QueuedKey<K> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let Some(connection) = &self.connection else {
+            return self.key.serialize(serializer);
+        };
+        let mut stored = serializer.serialize_struct("QueuedKey", 2)?;
+        stored.serialize_field("key", &self.key)?;
+        stored.serialize_field("connection", connection)?;
+        stored.end()
+    }
+}
+
+impl<'de, K: DeserializeOwned> Deserialize<'de> for QueuedKey<K> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let stored = serde_json::Value::deserialize(deserializer)?;
+        // Try `{key, connection}` first; an object key with those fields fails inner `K` decode and falls through...
+        if let serde_json::Value::Object(fields) = &stored
+            && fields.len() == 2
+            && let Some(serde_json::Value::String(connection)) = fields.get("connection")
+            && let Some(key) = fields.get("key")
+            && let Ok(key) = K::deserialize(key)
+        {
+            return Ok(Self {
+                key,
+                connection: Some(connection.clone()),
+            });
+        }
+
+        Ok(Self {
+            key: K::deserialize(stored).map_err(D::Error::custom)?,
+            connection: None,
+        })
+    }
+}
+
+type Found<M> = HashMap<QueuedKey<<M as Model>::Key>, M>;
 
 /// A field of a queued job or event that holds models of one type.
 #[expect(private_bounds, reason = "sealed: only the three shapes below hold models")]
@@ -38,10 +102,10 @@ pub trait __Models: Sized + Sealed + 'static {
     fn store(&self, key: impl FnMut(&Self::Model) -> Result<serde_json::Value>) -> Result<serde_json::Value>;
 
     /// Returns the keys whose rows the queue reads to restore the field.
-    fn keys(keys: &Self::Keys) -> Vec<<Self::Model as Model>::Key>;
+    fn keys(keys: &Self::Keys) -> Vec<QueuedKey<<Self::Model as Model>::Key>>;
 
     /// Rebuilds the field from its stored keys and the rows the queue found for them.
-    fn restore(keys: Self::Keys, found: &HashMap<<Self::Model as Model>::Key, Self::Model>) -> Self;
+    fn restore(keys: Self::Keys, found: &Found<Self::Model>) -> Self;
 }
 
 trait Sealed {}
@@ -50,7 +114,7 @@ impl<M: Model> Sealed for M {}
 impl<M: Model> Sealed for Option<M> {}
 impl<M: Model> Sealed for Vec<M> {}
 
-fn found<M: Model>(key: &M::Key, found: &HashMap<M::Key, M>) -> M {
+fn found<M: Model>(key: &QueuedKey<M::Key>, found: &Found<M>) -> M {
     found
         .get(key)
         .cloned()
@@ -59,7 +123,7 @@ fn found<M: Model>(key: &M::Key, found: &HashMap<M::Key, M>) -> M {
 
 impl<M: Model> __Models for M {
     type Model = M;
-    type Keys = M::Key;
+    type Keys = QueuedKey<M::Key>;
 
     const REQUIRED: bool = true;
     const OPTIONAL: bool = false;
@@ -72,18 +136,18 @@ impl<M: Model> __Models for M {
         key(self)
     }
 
-    fn keys(key: &M::Key) -> Vec<M::Key> {
+    fn keys(key: &QueuedKey<M::Key>) -> Vec<QueuedKey<M::Key>> {
         vec![key.clone()]
     }
 
-    fn restore(key: M::Key, rows: &HashMap<M::Key, M>) -> Self {
+    fn restore(key: QueuedKey<M::Key>, rows: &Found<M>) -> Self {
         found(&key, rows)
     }
 }
 
 impl<M: Model> __Models for Option<M> {
     type Model = M;
-    type Keys = Option<M::Key>;
+    type Keys = Option<QueuedKey<M::Key>>;
 
     const REQUIRED: bool = true;
     const OPTIONAL: bool = true;
@@ -96,18 +160,18 @@ impl<M: Model> __Models for Option<M> {
         self.as_ref().map_or(Ok(serde_json::Value::Null), &mut key)
     }
 
-    fn keys(key: &Option<M::Key>) -> Vec<M::Key> {
+    fn keys(key: &Option<QueuedKey<M::Key>>) -> Vec<QueuedKey<M::Key>> {
         key.iter().cloned().collect()
     }
 
-    fn restore(key: Option<M::Key>, rows: &HashMap<M::Key, M>) -> Self {
+    fn restore(key: Option<QueuedKey<M::Key>>, rows: &Found<M>) -> Self {
         key.map(|key| found(&key, rows))
     }
 }
 
 impl<M: Model> __Models for Vec<M> {
     type Model = M;
-    type Keys = Vec<M::Key>;
+    type Keys = Vec<QueuedKey<M::Key>>;
 
     const REQUIRED: bool = false;
     const OPTIONAL: bool = false;
@@ -123,11 +187,40 @@ impl<M: Model> __Models for Vec<M> {
             .map(serde_json::Value::Array)
     }
 
-    fn keys(keys: &Vec<M::Key>) -> Vec<M::Key> {
+    fn keys(keys: &Vec<QueuedKey<M::Key>>) -> Vec<QueuedKey<M::Key>> {
         keys.clone()
     }
 
-    fn restore(keys: Vec<M::Key>, rows: &HashMap<M::Key, M>) -> Self {
+    fn restore(keys: Vec<QueuedKey<M::Key>>, rows: &Found<M>) -> Self {
         keys.iter().filter_map(|key| rows.get(key).cloned()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
+
+    use super::QueuedKey;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    struct ObjectKey {
+        key: i64,
+        connection: String,
+    }
+
+    #[test]
+    fn a_key_whose_json_looks_like_the_stored_form_reads_as_a_bare_key() {
+        let stored: QueuedKey<ObjectKey> = serde_json::from_value(json!({"key": 1, "connection": "legacy"})).unwrap();
+        assert_eq!(
+            stored,
+            QueuedKey {
+                key: ObjectKey {
+                    key: 1,
+                    connection: "legacy".to_owned(),
+                },
+                connection: None,
+            }
+        );
     }
 }

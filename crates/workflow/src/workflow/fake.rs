@@ -1,5 +1,5 @@
 use std::any::type_name;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
 
@@ -63,10 +63,17 @@ impl WorkflowFake {
     ///
     /// Panics if a run's input doesn't decode as `W`.
     pub fn started<W: Workflow>(&self) -> Vec<W> {
-        self.recording
+        let starts: Vec<Arc<Start>> = self
+            .recording
             .starts()
             .iter()
             .filter(|start| start.workflow == W::NAME)
+            .cloned()
+            .collect();
+
+        // Decode outside the lock, since deserialization may run application code...
+        starts
+            .into_iter()
             .map(|start| {
                 W::__assemble(start.input.clone(), &start.rows).unwrap_or_else(|error| {
                     panic!(
@@ -167,7 +174,7 @@ impl Fakes {
 }
 
 #[derive(Debug, Default)]
-pub struct Recording(Mutex<Vec<Start>>);
+pub struct Recording(Mutex<Vec<Arc<Start>>>);
 
 #[derive(Debug)]
 struct Start {
@@ -187,16 +194,16 @@ impl Recording {
         connection: String,
         queue: String,
     ) {
-        self.starts().push(Start {
+        self.starts().push(Arc::new(Start {
             workflow,
             input,
             rows,
             connection,
             queue,
-        });
+        }));
     }
 
-    fn starts(&self) -> MutexGuard<'_, Vec<Start>> {
+    fn starts(&self) -> MutexGuard<'_, Vec<Arc<Start>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

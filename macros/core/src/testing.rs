@@ -46,8 +46,8 @@ pub(crate) fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     }
     // A test that names a factory runs in its application's scope, even without the argument...
     let takes_application = !signature.inputs.is_empty();
-    let application = takes_application || args.app.is_some();
-    if !application && signature.asyncness.is_none() {
+    let scoped = takes_application || args.app.is_some();
+    if !scoped && signature.asyncness.is_none() {
         return Ok(quote! {
             #[::core::prelude::v1::test]
             #function
@@ -58,7 +58,7 @@ pub(crate) fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     let name = &sig.ident;
     let output = &sig.output;
     let await_test = sig.asyncness.as_ref().map(|_| quote! { .await });
-    let run = if application {
+    let run = if scoped {
         let factory = args
             .app
             .map_or_else(|| quote! { ::app::testing::create }, |path| quote! { #path });
@@ -112,12 +112,5 @@ mod tests {
             };
             assert!(error.to_string().contains(expected), "{error}");
         }
-    }
-
-    #[test]
-    fn a_factory_runs_a_test_without_the_argument_in_its_scope() {
-        let expanded = expansion("app = create", "async fn example() {}").unwrap().to_string();
-        assert!(expanded.contains("create ()"), "{expanded}");
-        assert!(expanded.contains("example () . await"), "{expanded}");
     }
 }

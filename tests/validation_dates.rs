@@ -340,6 +340,63 @@ async fn references_are_required_calendar_values_never_defaults_or_literal_dates
 }
 
 #[derive(Deserialize, Validate)]
+struct Season {
+    #[validate(date_format("%d/%m/%Y"))]
+    opens_on: String,
+}
+
+#[derive(Deserialize, Validate)]
+#[validate(anyone)]
+struct Stay {
+    #[validate]
+    season: Season,
+    #[validate(date_format("%d/%m/%Y"), after_or_equal(season.opens_on))]
+    starts_on: String,
+    #[validate(date_format("%m-%d-%Y"), after(starts_on))]
+    ends_on: String,
+    booked_on: Date,
+    #[validate(date_format("%d/%m/%Y"), before(booked_on))]
+    reminder: String,
+    #[validate(date_format("%H:%M"))]
+    check_in: String,
+    #[validate(date_format("%H:%M"), before(check_in))]
+    check_out: String,
+}
+
+#[tokio::test]
+async fn comparisons_read_each_field_in_its_own_date_format() {
+    let stay = json!({
+        "season": {"opens_on": "28/01/2026"},
+        "starts_on": "10/02/2026",
+        "ends_on": "03-01-2026",
+        "booked_on": "2026-02-10",
+        "reminder": "09/02/2026",
+        "check_in": "15:00",
+        "check_out": "09:30",
+    });
+    assert_eq!(errors(Stay::declared_rules(), stay).await, json!({}));
+
+    let stay = json!({
+        "season": {"opens_on": "11/01/2026"},
+        "starts_on": "10/01/2026",
+        "ends_on": "01-10-2026",
+        "booked_on": "2026-01-10",
+        "reminder": "01/02/2026",
+        "check_in": "09:00",
+        "check_out": "15:00",
+    });
+    assert_eq!(
+        errors(Stay::declared_rules(), stay).await,
+        json!({
+            "starts_on": ["The starts on field must be a date after or equal to season.opens on."],
+            "ends_on": ["The ends on field must be a date after starts on."],
+            "reminder": ["The reminder field must be a date before booked on."],
+            "check_out": ["The check out field must be a date before check in."]
+        })
+    );
+}
+
+#[derive(Deserialize, Validate)]
 #[validate(anyone)]
 struct Trip {
     #[validate(required, date, today_or_after, label = "departure date")]

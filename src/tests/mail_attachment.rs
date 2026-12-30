@@ -1,6 +1,8 @@
 //! Tests of `mail::attachment` that need an application.
-use bytes::Bytes;
+
 use std::time::Duration;
+
+use bytes::Bytes;
 
 use crate::mail::attachment::*;
 

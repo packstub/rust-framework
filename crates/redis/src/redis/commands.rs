@@ -8,13 +8,10 @@ use crate::time::ZonedDateTimeArithmetic;
 
 fn seconds(ttl: impl Into<ZonedDateTimeArithmetic>) -> u64 {
     let duration = crate::clock::exact_duration(ttl);
-    if duration.is_zero() {
-        0
-    } else {
-        duration
-            .as_secs()
-            .saturating_add(u64::from(duration.subsec_nanos() > 0))
-    }
+
+    duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() > 0))
 }
 
 /// Get the string value of `key` on the default Redis connection, or `None` when the key doesn't exist.

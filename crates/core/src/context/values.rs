@@ -1,18 +1,22 @@
 use std::sync::{Arc, PoisonError};
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::Context;
 use crate::context::Internals;
 
-/// A context's values, both those its log lines carry and hidden ones.
-#[derive(Debug, Clone, Default)]
+/// What a context carries into the jobs and workflows started in it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Values {
-    #[doc(hidden)]
+    /// The values that log lines carry.
     pub logged: Map<String, Value>,
-    pub(super) hidden: Map<String, Value>,
+    pub hidden: Map<String, Value>,
+    /// The language [`lang::set_locale`](crate::lang::set_locale) chose, if it chose one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
 }
 
 /// Adds a value to the current context, such as the user or tenant that a request is for.
@@ -150,12 +154,6 @@ pub fn all() -> Map<String, Value> {
     Context::expect("laravel::context::all()").values().logged.clone()
 }
 
-impl Values {
-    pub const fn hidden(&self) -> &Map<String, Value> {
-        &self.hidden
-    }
-}
-
 impl Context {
     fn add_value(&self, key: &str, value: impl Serialize, hidden: bool) {
         // Serialize before locking because serialization may log and read these values...
@@ -185,7 +183,7 @@ impl Context {
         T::deserialize(values.get(key)?).ok()
     }
 
-    pub(super) fn change_values<R>(&self, change: impl FnOnce(&mut Values) -> R) -> R {
+    pub(crate) fn change_values<R>(&self, change: impl FnOnce(&mut Values) -> R) -> R {
         let mut values = self.state.cold().values.lock().unwrap_or_else(PoisonError::into_inner);
 
         change(Arc::make_mut(&mut values))

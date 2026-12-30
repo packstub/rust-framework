@@ -111,14 +111,14 @@ pub struct ConnectionError {
 }
 
 impl ConnectionError {
-    pub(super) fn new(url: &Url, error: reqwest::Error) -> Self {
+    pub(super) fn new(url: &Url, redact_url: bool, error: reqwest::Error) -> Self {
         let mut reason: &dyn StdError = &error;
         while let Some(source) = reason.source() {
             reason = source;
         }
 
         Self {
-            url: redact(url),
+            url: display_url(url, redact_url),
             reason: reason.to_string(),
             timeout: error.is_timeout(),
             kind: connection_kind(&error),
@@ -127,9 +127,9 @@ impl ConnectionError {
         }
     }
 
-    pub(super) fn faked(url: &Url) -> Self {
+    pub(super) fn faked(url: &Url, redact_url: bool) -> Self {
         Self {
-            url: redact(url),
+            url: display_url(url, redact_url),
             reason: "the connection failed (faked)".to_owned(),
             timeout: false,
             kind: "_OTHER",
@@ -137,9 +137,9 @@ impl ConnectionError {
         }
     }
 
-    pub(super) fn timed_out(url: &Url) -> Self {
+    pub(super) fn timed_out(url: &Url, redact_url: bool) -> Self {
         Self {
-            url: redact(url),
+            url: display_url(url, redact_url),
             reason: "operation timed out".to_owned(),
             timeout: true,
             kind: "timeout",
@@ -363,6 +363,35 @@ pub(super) fn full_url(url: &Url) -> String {
     full.into()
 }
 
+/// The URL with only its scheme and host, omitting credentials, path, query string, and fragment.
+pub(super) fn origin(url: &Url) -> String {
+    match url.origin() {
+        origin @ url::Origin::Tuple(..) => origin.ascii_serialization(),
+        url::Origin::Opaque(_) => "[redacted]".to_owned(),
+    }
+}
+
+/// The URL for logs, debug output, and errors, keeping only its scheme and host when `redact_url`
+/// is set.
+pub(super) fn display_url(url: &Url, redact_url: bool) -> String {
+    if redact_url { origin(url) } else { redact(url) }
+}
+
+/// The URL for a span's `url.full`, keeping only its scheme and host when `redact_url` is set.
+pub(super) fn span_url(url: &Url, redact_url: bool) -> String {
+    if redact_url { origin(url) } else { full_url(url) }
+}
+
+/// Redact an unvalidated URL string for debug output and invalid-URL errors, keeping only its
+/// scheme and host (or `[redacted]`) when `redact_url` is set.
+pub(super) fn redact_raw(raw: &str, redact_url: bool) -> String {
+    if !redact_url {
+        return redact(raw);
+    }
+
+    Url::parse(raw).map_or_else(|_| "[redacted]".to_owned(), |url| origin(&url))
+}
+
 pub(super) fn summarize(body: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(body);
     let text = text.trim();
@@ -404,6 +433,22 @@ mod tests {
             full_url(&Url::parse("https://example.com/orders").unwrap()),
             "https://example.com/orders"
         );
+    }
+
+    #[test]
+    fn origin_redaction_keeps_only_scheme_and_host() {
+        let webhook = Url::parse("https://user:pass@hooks.slack.com/services/T0/B0/SECRET?a=1#frag").unwrap();
+        let custom_port = Url::parse("https://hooks.slack.com:8443/services/T0/B0/SECRET").unwrap();
+
+        assert_eq!(display_url(&webhook, true), "https://hooks.slack.com");
+        assert_eq!(span_url(&webhook, true), "https://hooks.slack.com");
+        assert_eq!(display_url(&custom_port, true), "https://hooks.slack.com:8443");
+        assert_eq!(
+            redact_raw("ftp://hooks.slack.com/services/SECRET", true),
+            "ftp://hooks.slack.com"
+        );
+        assert_eq!(redact_raw("hooks.slack.com/services/SECRET", true), "[redacted]");
+        assert_eq!(redact_raw("data:text/plain,SECRET", true), "[redacted]");
     }
 
     #[test]

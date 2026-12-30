@@ -134,8 +134,8 @@ pub(super) const BUILTINS: &[Builtin] = {
         rule("ends_with", Choices),
         rule("doesnt_start_with", Choices),
         rule("doesnt_end_with", Choices),
-        rule("one_of", Choices),
-        rule("not_one_of", Choices),
+        rule("one_of", ChoiceList),
+        rule("not_one_of", ChoiceList),
         rule("digits_between", Range),
         rule("file", Bare),
         rule("image", Bare),
@@ -145,6 +145,9 @@ pub(super) const BUILTINS: &[Builtin] = {
         rule("max_kilobytes", Count),
     ]
 };
+
+/// `distinct(email)`, which compares one field of a list's items. The bare `distinct` compares whole items.
+pub(super) const DISTINCT_BY: &Builtin = &rule("distinct_by", Arguments::ItemReference);
 
 #[derive(Clone, Copy)]
 pub(super) enum Arguments {
@@ -157,7 +160,9 @@ pub(super) enum Arguments {
     Conditional,
     Reference,
     References,
+    ItemReference,
     Choices,
+    ChoiceList,
     Values,
     Schemes,
     Number,
@@ -180,8 +185,10 @@ impl Arguments {
             Self::Conditional => format!("expected `{name}(other_field, value)`"),
             Self::Reference => format!("expected `{name}(other_field)`"),
             Self::References => format!("expected `{name}(other_field, ...)`"),
+            Self::ItemReference => format!("expected `{name}` or `{name}(item_field)`"),
             Self::Choices => format!("expected `{name}(\"value\", ...)`"),
-            Self::Values => format!("expected `{name}(value, ...)`"),
+            Self::ChoiceList => format!("expected `{name}([value, ...])` or `{name}(CONSTANT)`"),
+            Self::Values => format!("expected `{name}([value, ...])`"),
             Self::Schemes => format!("expected `{name}` or `{name}(\"https\", ...)`"),
             Self::Bounds => format!("expected `{name}(1, 10)`"),
             Self::Places => format!("expected `{name}(2)` or `{name}(2, 4)`"),
@@ -202,7 +209,7 @@ impl Arguments {
         ident: &syn::Ident,
         input: ParseStream<'_>,
         target: Target<'_>,
-    ) -> syn::Result<(TokenStream, Vec<Vec<syn::Ident>>)> {
+    ) -> syn::Result<TokenStream> {
         let rule = quote!(::laravel::validation::Rule);
         let usage = |span| syn::Error::new(span, self.usage(&ident.to_string()));
         let fix = |error: syn::Error| usage(error.span());
@@ -210,7 +217,6 @@ impl Arguments {
             .cursor()
             .group(proc_macro2::Delimiter::Parenthesis)
             .map_or_else(|| input.span(), |(_, group, _)| group.join());
-        let mut refs = Vec::new();
         let tokens = match (self, Shape::parse(input)?) {
             (Self::Bare, Shape::Bare) => quote!(#rule::#ident()),
             (Self::Bare, _) => return Err(usage(span)),
@@ -293,7 +299,6 @@ impl Arguments {
                     return Err(usage(span));
                 }
                 let resolved = reference(&other, target.fields)?;
-                refs.push(other);
                 quote!(#rule::#ident(#resolved))
             }
             (Self::References, Shape::Listed(content)) => {
@@ -311,8 +316,30 @@ impl Arguments {
                     .iter()
                     .map(|other| reference(other, target.fields))
                     .collect::<syn::Result<Vec<_>>>()?;
-                refs.extend(others);
                 quote!(#rule::#ident([#(#resolved),*]))
+            }
+            (Self::ItemReference, Shape::Listed(content)) => {
+                if content.is_empty() {
+                    return Err(usage(span));
+                }
+                let segments = parse_field_ref(&content, &usage)?;
+                content.parse::<Option<Token![,]>>()?;
+                if !content.is_empty() {
+                    return Err(syn::Error::new(
+                        span,
+                        format!(
+                            "`{ident}` compares one field; to compare several, repeat the rule, as in `{ident}(email), {ident}(phone)`"
+                        ),
+                    ));
+                }
+                let (_, item) = super::collection_item(target.ty).ok_or_else(|| {
+                    syn::Error::new(
+                        span,
+                        format!("`{ident}(..)` compares a field of each item, so it requires a `Vec` or map field"),
+                    )
+                })?;
+                let resolved = navigate(&quote!(#item), &segments)?;
+                quote!(#rule::distinct_by(#resolved))
             }
             (Self::Choices, Shape::Listed(content)) => {
                 let choices = strings(&content).map_err(fix)?;
@@ -334,16 +361,28 @@ impl Arguments {
                     return Err(usage(span));
                 }
                 let resolved = reference(&other, target.fields)?;
-                refs.push(other);
                 quote!(#rule::#ident(#resolved, #value))
             }
-            (Self::Values, Shape::Listed(content)) => {
-                let values = content.parse_terminated(Expr::parse, Token![,]).map_err(fix)?;
-                if values.is_empty() {
+            (Self::ChoiceList, Shape::Listed(content)) if !content.peek(syn::token::Bracket) => {
+                let constant: syn::ExprPath = content.parse().map_err(fix)?;
+                content.parse::<Option<Token![,]>>()?;
+                if !content.is_empty() {
                     return Err(usage(span));
                 }
-                let values = values.iter();
-                quote!(#rule::#ident([#(::laravel::validation::__private::value(#values)),*]))
+                quote!(#rule::#ident(#constant))
+            }
+            (Self::ChoiceList | Self::Values, Shape::Listed(content)) => {
+                let values: syn::ExprArray = content.parse().map_err(fix)?;
+                content.parse::<Option<Token![,]>>()?;
+                if values.elems.is_empty() || !content.is_empty() {
+                    return Err(usage(span));
+                }
+                if matches!(self, Self::ChoiceList) {
+                    quote!(#rule::#ident(#values))
+                } else {
+                    let values = values.elems.iter();
+                    quote!(#rule::#ident([#(::laravel::validation::__private::value(#values)),*]))
+                }
             }
             (Self::Lookup | Self::UniqueLookup, Shape::Listed(content)) => {
                 let (table, typed) = if content.peek(LitStr) {
@@ -381,8 +420,8 @@ impl Arguments {
                     return Err(usage(span));
                 }
                 let ty = target.ty;
-                // The constructors record their caller, so spanning them with the rule's name points
-                // database errors at the field's attribute rather than the derive.
+                // The constructors record their caller, so spanning them with the rule's name points...
+                // database errors at the field's attribute rather than the derive...
                 let at = ident.span();
                 let lookup = match (table, typed) {
                     (Some(table), _) => {
@@ -476,7 +515,7 @@ impl Arguments {
             },
             _ => return Err(usage(ident.span())),
         };
-        Ok((tokens, refs))
+        Ok(tokens)
     }
 }
 
@@ -579,6 +618,9 @@ impl VisitMut for RouteModels {
             _ => None,
         };
         let parameter = match call.args.iter().collect::<Vec<_>>()[..] {
+            [] => model
+                .as_ref()
+                .map(|ty| quote!(<#ty as ::laravel::routing::RouteModel>::PARAMETER)),
             [
                 Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Str(parameter),
@@ -621,20 +663,25 @@ fn parse_ignore(input: ParseStream<'_>, typed: Option<&syn::ExprPath>) -> syn::R
         syn::parenthesized!(content in input);
         arguments = strings(&content)?;
     }
-    let (ignore, column) = match (source.to_string().as_str(), &model, arguments.as_slice()) {
-        ("user", None, []) => (quote!(.ignore_user()), None),
-        ("user", None, [column]) => (quote!(.ignore_user()), Some(column)),
-        ("route", None, [parameter]) if typed.is_some() && !parameter.value().is_empty() => {
-            let typed = typed.expect("checked above");
-            (quote!(.__ignore_route_of(#typed, #parameter)), None)
-        }
-        ("route", None, _) => {
+    let (ignore, column) = match (source.to_string().as_str(), &model, typed, arguments.as_slice()) {
+        ("user", None, _, []) => (quote!(.ignore_user()), None),
+        ("user", None, _, [column]) => (quote!(.ignore_user()), Some(column)),
+        ("route", None, Some(typed), []) => (quote!(.__ignore_route_of(#typed, ::core::option::Option::None)), None),
+        ("route", None, Some(typed), [parameter]) if !parameter.value().is_empty() => (
+            quote!(.__ignore_route_of(#typed, ::core::option::Option::Some(#parameter))),
+            None,
+        ),
+        ("route", None, None, _) => {
             return Err(syn::Error::new(
                 source.span(),
                 "name the model that the route parameter binds, as in `route::<Team>(\"team\")`",
             ));
         }
-        ("route", Some(model), [parameter]) if !parameter.value().is_empty() => {
+        ("route", Some(model), _, []) => (
+            quote!(.ignore_route::<#model>(<#model as ::laravel::routing::RouteModel>::PARAMETER)),
+            None,
+        ),
+        ("route", Some(model), _, [parameter]) if !parameter.value().is_empty() => {
             (quote!(.ignore_route::<#model>(#parameter)), None)
         }
         _ => return Err(expected(source.span())),
@@ -790,6 +837,11 @@ fn reference(segments: &[syn::Ident], fields: &[String]) -> syn::Result<TokenStr
             format!("`{first}` isn't a field of this struct; name the Rust field{help}"),
         ));
     }
+    navigate(&quote!(Self), segments)
+}
+
+/// The input path of the field that `segments` reach from the struct `root`, checked at compile time.
+fn navigate(root: &TokenStream, segments: &[syn::Ident]) -> syn::Result<TokenStream> {
     let steps = segments
         .iter()
         .map(|segment| {
@@ -802,7 +854,7 @@ fn reference(segments: &[syn::Ident], fields: &[String]) -> syn::Result<TokenStr
 
     Ok(quote!({
         let mut __laravel_path = ::laravel::validation::__private::FieldPath::new();
-        let __laravel_field = ::laravel::validation::__private::FieldNav::<Self>::NEW;
+        let __laravel_field = ::laravel::validation::__private::FieldNav::<#root>::NEW;
         #(#steps)*
         let _ = __laravel_field;
         __laravel_path.finish()

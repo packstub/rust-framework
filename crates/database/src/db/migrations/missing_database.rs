@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use crate::config::database::{ConnectionConfig, Host, Source};
-use crate::db::sqlx::{self, AssertSqlSafe};
-use crate::db::{AnyConnection, Backend, DatabaseManager, Driver};
+use crate::db::driver::{DatabaseError, DriverOptions};
+use crate::db::{AssertSqlSafe, Connection, DatabaseManager, Driver};
 use crate::{Error, Result};
 
 /// A PostgreSQL or MySQL database that a connection names but that doesn't exist, with what
@@ -21,26 +21,14 @@ pub struct MissingDatabase {
 
 impl MissingDatabase {
     /// The connection's database, when `error` says it doesn't exist. Other errors return `None`.
-    pub(super) fn from_error(connection: &AnyConnection, error: &Error) -> Result<Option<Self>> {
-        let error = error
-            .downcast_ref::<sqlx::Error>()
-            .and_then(sqlx::Error::as_database_error);
-        let missing = match connection.driver() {
-            #[cfg(feature = "database-postgres")]
-            Driver::Postgres => error
-                .and_then(|error| error.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
-                .is_some_and(|error| error.code() == "3D000"),
-            #[cfg(feature = "database-mysql")]
-            Driver::MySql | Driver::MariaDb => error
-                .and_then(|error| error.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
-                .is_some_and(|error| error.number() == 1049),
-            _ => false,
-        };
+    pub(super) fn from_error(connection: &Connection, error: &Error) -> Result<Option<Self>> {
+        let missing = error
+            .downcast_ref::<DatabaseError>()
+            .is_some_and(|err| err.is_missing_database(connection.driver()));
         if !missing {
             return Ok(None);
         }
 
-        // The writer's URL, or a test's own database, replaces the source. The writer's addresses stay.
         let source = connection.writer_source();
         let mut server = connection.configuration().clone();
         if let Some(write) = server.write.as_mut() {
@@ -50,21 +38,26 @@ impl MissingDatabase {
         server.init_sql.clear();
         server.max_connections = 1;
 
-        let (name, source) = match connection.driver() {
+        let resolved = DriverOptions::resolve(&source, Path::new(""), None)?;
+        let (name, source) = match resolved {
             #[cfg(feature = "database-postgres")]
-            Driver::Postgres => {
-                let options = <sqlx::Postgres as Backend>::options(&source, Path::new(""), None)?;
-                let name = database_name(options.get_database())?;
+            DriverOptions::Postgres(options) => {
+                let name = database_name(options.database.as_deref())?;
                 (name, Source::Postgres(options.database("postgres")))
             }
             #[cfg(feature = "database-mysql")]
-            Driver::MySql | Driver::MariaDb => {
-                let options = <sqlx::MySql as Backend>::options(&source, Path::new(""), None)?;
-                let name = database_name(options.get_database())?;
-                // Every MySQL and MariaDB account can open `information_schema`.
-                (name, Source::MySql(options.database("information_schema")))
+            DriverOptions::MySql { options, mariadb } => {
+                let name = database_name(options.database.as_deref())?;
+                let opts = options.database("information_schema");
+                let source = if mariadb {
+                    Source::MariaDb(opts)
+                } else {
+                    Source::MySql(opts)
+                };
+                (name, source)
             }
-            _ => unreachable!("only PostgreSQL and MySQL report a missing database"),
+            #[cfg(feature = "database-sqlite")]
+            DriverOptions::Sqlite(_) => unreachable!("only PostgreSQL and MySQL report a missing database"),
         };
         server.source = source;
 

@@ -17,8 +17,8 @@ pub(super) type Factory =
 
 pub struct Factories(pub(super) HashMap<String, Factory>);
 
-impl std::fmt::Debug for Factories {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Factories {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Factories").finish_non_exhaustive()
     }
 }
@@ -93,9 +93,20 @@ impl Drivers {
         );
         self
     }
+}
 
-    #[doc(hidden)]
-    pub fn register(self, config: &Config) -> Result<Factories, String> {
+/// Framework-only helpers on [`Drivers`].
+pub trait DriversInternals {
+    /// Validates configured custom mail drivers and returns their factories.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the default mailer is missing, a custom driver isn't registered, or failover/queue config is invalid.
+    fn register(self, config: &Config) -> Result<Factories, String>;
+}
+
+impl DriversInternals for Drivers {
+    fn register(self, config: &Config) -> Result<Factories, String> {
         let mail = &config.mail;
         if !mail.mailers.contains_key(&mail.default) {
             return Err(format!("default mailer `{}` isn't defined", mail.default));
